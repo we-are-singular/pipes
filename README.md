@@ -1,5 +1,7 @@
 # `@we-are-singular/pipes`
 
+<img src="assets/logo.jpg" alt="Pipes logo" width="760" />
+
 Embeddable TypeScript durable workflow orchestrator with immutable Immer state, Standard Schema validation, bounded stage transitions, OpenWorkflow execution, and framework-agnostic HTTP control APIs. The core is 100% agent-framework-agnostic: plug in AML, Vercel AI SDK, OpenCode SDK, Playwright, or plain services through dynamic per-step `ctx()` factories.
 
 > **Status:** Closed-source internal library until npm publish (`"private": true` in `package.json`), MIT licensed ([LICENSE](LICENSE)). See [AGENTS.md](AGENTS.md) for architecture invariants and module boundaries.
@@ -115,6 +117,8 @@ export const newsroomWorkflow = newsroom.build([write, review])
 │       └── workflow.ts          # createPipes(), workflow builder & defineWorkflow()
 ├── tests/
 │   └── unit/                    # Pure unit tests mirroring src/core/
+├── assets/
+│   └── logo.jpg                 # Project logo & social preview image (1024x512, 2:1)
 ├── .github/
 │   ├── workflows/ci.yml         # Lint, type-check, V8 coverage & build CI
 │   └── instructions/            # Commit conventions
