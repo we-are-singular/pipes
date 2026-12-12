@@ -1,0 +1,30 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+coverage/
+.astro/
+*.tsbuildinfo
+*.tgz
+
+# Local working docs & scratch state
+SPEC.md
+CONTEXT.md
+TODO.md
+.local/
+.scratch/
+.temp/
+.tmp/
+.cache/
+.pipes/
+
+# Local SQLite & logs
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Environment & OS files
+.env
+.env.local
+.env.*.local
+.DS_Store

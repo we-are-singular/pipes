@@ -1,0 +1,81 @@
+{
+  "name": "@we-are-singular/pipes",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Embeddable TypeScript durable workflow orchestrator with immutable Immer state, OpenWorkflow execution, and framework-agnostic HTTP control APIs.",
+  "license": "MIT",
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "format": "oxfmt .",
+    "format:check": "oxfmt --check .",
+    "check": "tsc --noEmit",
+    "check:unused": "knip",
+    "lint": "oxfmt --check . && tsc --noEmit && oxlint . && knip",
+    "lint:fix": "oxlint --fix .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "husky"
+  },
+  "dependencies": {
+    "@standard-schema/spec": "^1.1.0",
+    "@we-are-singular/logger": "^3.0.0",
+    "hono": "^4.7.0",
+    "hookable": "^6.1.2",
+    "immer": "^10.1.1",
+    "openworkflow": "^0.12.0"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "^21.2.4",
+    "@commitlint/config-conventional": "^21.2.4",
+    "@types/node": "^26.6.6",
+    "@vitest/coverage-v8": "^5.1.2",
+    "fastify": "^5.0.0",
+    "husky": "^9.1.7",
+    "knip": "^6.48.0",
+    "lint-staged": "^17.6.0",
+    "oxfmt": "^0.78.0",
+    "oxlint": "^1.95.0",
+    "oxlint-tsgolint": "^7.0.2009",
+    "postgres": "^4.1.1",
+    "typescript": "^6.0.3",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.2",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "fastify": "^5.0.0",
+    "postgres": "^3.4.0 || ^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "fastify": {
+      "optional": true
+    },
+    "postgres": {
+      "optional": true
+    }
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "npm",
+      "version": ">=11.0.0",
+      "onFail": "ignore"
+    }
+  },
+  "engines": {
+    "node": ">=26 <27"
+  }
+}
