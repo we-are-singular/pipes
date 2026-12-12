@@ -1,0 +1,200 @@
+import { createNoopLogger } from "@we-are-singular/logger"
+import { describe, expect, it } from "vitest"
+import { z } from "zod"
+import { createInitialMachineState } from "../../src/core/reducer.js"
+import { validateInitialState } from "../../src/core/state.js"
+import { executeStepAttempt, type StepAbortReason } from "../../src/core/step-runner.js"
+import { NonRetriableError, createPipes } from "../../src/index.js"
+
+const State = z.object({
+  id: z.string(),
+  value: z.number().default(0),
+  note: z.string().optional(),
+})
+
+describe("core/step-runner", () => {
+  it("evaluates run -> decide -> Immer -> Standard Schema and aggregates generic metrics cleanly", async () => {
+    const pipes = createPipes<{ multiplier: number }>()
+    const wf = pipes.workflow({ id: "calc", state: State, steps: ["compute", "finish"] as const })
+    const compute = wf.step("compute", {
+      output: z.object({ doubled: z.number() }),
+      run: async ({ state, ctx, recordMetrics }) => {
+        recordMetrics({
+          counters: { llmCalls: 1, inputTokens: 120 },
+          spans: [{ name: "llm.draft", durationMs: 40, attrs: { model: "test-model" } }],
+          meta: { traceRef: "tr_1" },
+        })
+        return { doubled: state.value * ctx.multiplier }
+      },
+      decide: ({ output, next, recordMetrics }) => {
+        recordMetrics({
+          counters: { llmCalls: 1, outputTokens: 80 },
+          spans: [{ name: "qa.check", durationMs: 5 }],
+          meta: { passed: true },
+        })
+        return next(draft => {
+          draft.value = output.doubled
+          draft.note = "computed"
+        })
+      },
+    })
+    const built = wf.build([compute, wf.step("finish", { run: () => {} })])
+    const init = await validateInitialState(State, { id: "r1", value: 7 })
+    const machine = createInitialMachineState(built, init)
+
+    const outcome = await executeStepAttempt({
+      workflow: built,
+      step: compute,
+      machine,
+      runId: "run_1",
+      externalKey: "r1",
+      ctx: { multiplier: 3 },
+      logger: createNoopLogger(),
+      signal: new AbortController().signal,
+    })
+
+    expect(outcome.kind).toBe("directive")
+    if (outcome.kind === "directive") {
+      expect(outcome.directive).toEqual({ kind: "next" })
+      expect(outcome.state).toEqual({ id: "r1", value: 21, note: "computed" })
+      expect(outcome.metrics?.counters).toEqual({ llmCalls: 2, inputTokens: 120, outputTokens: 80 })
+      expect(outcome.metrics?.spans).toHaveLength(2)
+      expect(outcome.metrics?.meta).toEqual({ traceRef: "tr_1", passed: true })
+    }
+    // Critical invariant: crossing JSON serialization must preserve the exact outcome cleanly.
+    expect(JSON.parse(JSON.stringify(outcome))).toEqual(outcome)
+  })
+
+  it("handles direct steps returning partial state patches, void, and rejects invalid outputs/directives", async () => {
+    const pipes = createPipes()
+    const wf = pipes.workflow({ id: "direct", state: State, steps: ["patch", "badOut", "badDirect"] as const })
+    const patchStep = wf.step("patch", { run: () => ({ value: 42 }) })
+    const badOutStep = wf.step("badOut", {
+      output: z.object({ ok: z.boolean() }),
+      run: () => ({ ok: "nope" as unknown as boolean }),
+      decide: ({ next }) => next(),
+    })
+    const badDirectStep = wf.step("badDirect", {
+      run: () => 123 as unknown as void,
+    })
+    const built = wf.build([patchStep, badOutStep, badDirectStep])
+    const init = await validateInitialState(State, { id: "r1" })
+
+    const okRes = await executeStepAttempt({
+      workflow: built,
+      step: patchStep,
+      machine: createInitialMachineState(built, init, { startAt: "patch" }),
+      runId: "run_1",
+      externalKey: null,
+      ctx: {},
+      logger: createNoopLogger(),
+      signal: new AbortController().signal,
+    })
+    expect(okRes.kind === "directive" && okRes.state.value).toBe(42)
+
+    const badOutRes = await executeStepAttempt({
+      workflow: built,
+      step: badOutStep,
+      machine: createInitialMachineState(built, init, { startAt: "badOut" }),
+      runId: "run_1",
+      externalKey: null,
+      ctx: {},
+      logger: createNoopLogger(),
+      signal: new AbortController().signal,
+    })
+    expect(badOutRes).toMatchObject({ kind: "failed", error: { code: "output_validation_failed", retryable: false } })
+
+    const badDirectRes = await executeStepAttempt({
+      workflow: built,
+      step: badDirectStep,
+      machine: createInitialMachineState(built, init, { startAt: "badDirect" }),
+      runId: "run_1",
+      externalKey: null,
+      ctx: {},
+      logger: createNoopLogger(),
+      signal: new AbortController().signal,
+    })
+    expect(badDirectRes).toMatchObject({ kind: "failed", error: { code: "invalid_directive", retryable: false } })
+  })
+
+  it("owns retries via retryPolicy and aborts retries immediately on NonRetriableError", async () => {
+    const pipes = createPipes()
+    const wf = pipes.workflow({ id: "retry-test", state: State, steps: ["flaky", "fatal"] as const })
+    const flaky = wf.step("flaky", {
+      retryPolicy: { maximumAttempts: 3, initialIntervalMs: 500, backoffCoefficient: 2 },
+      run: () => {
+        throw new Error("upstream 503")
+      },
+    })
+    const fatal = wf.step("fatal", {
+      retryPolicy: { maximumAttempts: 3, initialIntervalMs: 500 },
+      run: () => {
+        throw new NonRetriableError("Lead does not exist", { code: "not_found" })
+      },
+    })
+    const built = wf.build([flaky, fatal])
+    const init = await validateInitialState(State, { id: "r1" })
+
+    const out1 = await executeStepAttempt({
+      workflow: built,
+      step: flaky,
+      machine: createInitialMachineState(built, init, { startAt: "flaky" }),
+      runId: "run_1",
+      externalKey: null,
+      ctx: {},
+      logger: createNoopLogger(),
+      signal: new AbortController().signal,
+    })
+    expect(out1).toMatchObject({ kind: "infra_retry", delayMs: 500, error: { retryable: true } })
+
+    const outFatal = await executeStepAttempt({
+      workflow: built,
+      step: fatal,
+      machine: createInitialMachineState(built, init, { startAt: "fatal" }),
+      runId: "run_1",
+      externalKey: null,
+      ctx: {},
+      logger: createNoopLogger(),
+      signal: new AbortController().signal,
+    })
+    expect(outFatal).toMatchObject({ kind: "failed", error: { code: "not_found", retryable: false } })
+  })
+
+  it("classifies shutdown, cancel, lease_lost, and timeout aborts accurately", async () => {
+    const pipes = createPipes()
+    const wf = pipes.workflow({ id: "abort-test", state: State, steps: ["work"] as const })
+    const work = wf.step("work", {
+      retryPolicy: { maximumAttempts: 2, initialIntervalMs: 100 },
+      run: async ({ signal }) => {
+        signal.throwIfAborted()
+      },
+    })
+    const built = wf.build([work])
+    const init = await validateInitialState(State, { id: "r1" })
+    const machine = createInitialMachineState(built, init)
+
+    const runWithAbort = async (reason: StepAbortReason) => {
+      const controller = new AbortController()
+      controller.abort(new Error(reason))
+      return executeStepAttempt({
+        workflow: built,
+        step: work,
+        machine,
+        runId: "run_1",
+        externalKey: null,
+        ctx: {},
+        logger: createNoopLogger(),
+        signal: controller.signal,
+        getAbortReason: () => reason,
+      })
+    }
+
+    expect((await runWithAbort("shutdown")).kind).toBe("shutdown_yield")
+    expect(await runWithAbort("cancel")).toMatchObject({ kind: "aborted", reason: "cancel" })
+    expect(await runWithAbort("lease_lost")).toMatchObject({ kind: "aborted", reason: "lease_lost" })
+    expect(await runWithAbort("timeout")).toMatchObject({
+      kind: "infra_retry",
+      error: { code: "step_timeout", retryable: true },
+    })
+  })
+})
