@@ -1,0 +1,157 @@
+import type { StandardSchemaV1 } from "@standard-schema/spec"
+import type { StatePatch, WaitTimeoutPolicy } from "./types.js"
+
+/** Authoring-only brand distinguishing returned control directives from plain state patches or outputs. */
+const PIPE_DIRECTIVE_BRAND = Symbol.for("pipes/directive")
+
+/** Default human/external signal wait timeout: 14 days in milliseconds. */
+export const DEFAULT_WAIT_TIMEOUT_MS = 14 * 24 * 60 * 60 * 1000
+
+/** Branded control directive returned by `step.run()` or `step.decide()`. */
+export type StepDirective<
+  TState extends Record<string, unknown> = Record<string, unknown>,
+  TStepId extends string = string,
+> =
+  | { readonly [PIPE_DIRECTIVE_BRAND]: true; readonly kind: "next"; readonly patch?: StatePatch<TState> }
+  | { readonly [PIPE_DIRECTIVE_BRAND]: true; readonly kind: "done"; readonly patch?: StatePatch<TState> }
+  | {
+      readonly [PIPE_DIRECTIVE_BRAND]: true
+      readonly kind: "goto"
+      readonly to: TStepId
+      readonly patch?: StatePatch<TState>
+      readonly note?: string
+    }
+  | {
+      readonly [PIPE_DIRECTIVE_BRAND]: true
+      readonly kind: "retry"
+      readonly patch?: StatePatch<TState>
+      readonly note?: string
+      readonly delayMs?: number
+    }
+  | {
+      readonly [PIPE_DIRECTIVE_BRAND]: true
+      readonly kind: "wait"
+      readonly signal: string
+      readonly schema?: StandardSchemaV1
+      readonly patch?: StatePatch<TState>
+      readonly meta?: Readonly<Record<string, unknown>>
+      readonly timeoutMs: number
+      readonly onTimeout: WaitTimeoutPolicy<TStepId>
+    }
+  | {
+      readonly [PIPE_DIRECTIVE_BRAND]: true
+      readonly kind: "sleep"
+      readonly durationMs: number
+      readonly patch?: StatePatch<TState>
+    }
+
+export type StepDirectiveKind = StepDirective["kind"]
+
+/** Branded functional control helpers exposed on `StepRunContext` and `StepDecideContext`. */
+export interface StepHelpers<TState extends Record<string, unknown>, TStepId extends string> {
+  /** Merge optional patch and advance to the next step (completes run after the final step). */
+  next(patch?: StatePatch<TState>): StepDirective<TState, TStepId>
+  /** Merge optional patch and complete the workflow run immediately. */
+  done(patch?: StatePatch<TState>): StepDirective<TState, TStepId>
+  /** Jump forward or backward to a named step in this workflow. */
+  goto(
+    to: TStepId,
+    opts?: { readonly patch?: StatePatch<TState>; readonly note?: string }
+  ): StepDirective<TState, TStepId>
+  /** Re-run the current step (up to `maxAttempts`; escalates via `onExhausted`). */
+  retry(opts?: {
+    readonly patch?: StatePatch<TState>
+    readonly note?: string
+    readonly delayMs?: number
+  }): StepDirective<TState, TStepId>
+  /** Pause in `waiting` (0 worker slots) until `client.signal(runId, name, data)` arrives. */
+  waitFor(
+    signal: string,
+    opts?: {
+      readonly schema?: StandardSchemaV1
+      readonly patch?: StatePatch<TState>
+      readonly meta?: Readonly<Record<string, unknown>>
+      readonly timeoutMs?: number
+      readonly onTimeout?: WaitTimeoutPolicy<TStepId>
+    }
+  ): StepDirective<TState, TStepId>
+  /** Park durably for `durationMs` (0 worker slots), then advance to the next step. */
+  sleep(durationMs: number, opts?: { readonly patch?: StatePatch<TState> }): StepDirective<TState, TStepId>
+}
+
+const VALID_KINDS: ReadonlySet<string> = new Set<StepDirectiveKind>(["next", "done", "goto", "retry", "wait", "sleep"])
+
+/** Brand shape shared by all directives (used for type-level exclusion without `any`). */
+export interface BrandedPipeDirective {
+  readonly [PIPE_DIRECTIVE_BRAND]: true
+  readonly kind: StepDirectiveKind
+}
+
+/** Type guard recognizing branded directives returned by `StepHelpers`. */
+export function isPipeDirective<
+  TState extends Record<string, unknown> = Record<string, unknown>,
+  TStepId extends string = string,
+>(value: unknown): value is StepDirective<TState, TStepId> {
+  if (typeof value !== "object" || value === null || Reflect.get(value, PIPE_DIRECTIVE_BRAND) !== true) return false
+  const kind = Reflect.get(value, "kind")
+  return typeof kind === "string" && VALID_KINDS.has(kind)
+}
+
+/** Construct pipeline-typed transition helpers for one step execution. */
+export function createStepHelpers<TState extends Record<string, unknown>, TStepId extends string>(): StepHelpers<
+  TState,
+  TStepId
+> {
+  return {
+    next: patch => ({ [PIPE_DIRECTIVE_BRAND]: true, kind: "next", ...(patch !== undefined ? { patch } : {}) }),
+    done: patch => ({ [PIPE_DIRECTIVE_BRAND]: true, kind: "done", ...(patch !== undefined ? { patch } : {}) }),
+    goto: (to, opts) => ({
+      [PIPE_DIRECTIVE_BRAND]: true,
+      kind: "goto",
+      to,
+      ...(opts?.patch !== undefined ? { patch: opts.patch } : {}),
+      ...(opts?.note !== undefined ? { note: opts.note } : {}),
+    }),
+    retry: opts => {
+      if (opts?.delayMs !== undefined && (!Number.isFinite(opts.delayMs) || opts.delayMs < 0)) {
+        throw new RangeError(`retry delayMs must be a non-negative finite number, received ${opts.delayMs}`)
+      }
+      return {
+        [PIPE_DIRECTIVE_BRAND]: true,
+        kind: "retry",
+        ...(opts?.patch !== undefined ? { patch: opts.patch } : {}),
+        ...(opts?.note !== undefined ? { note: opts.note } : {}),
+        ...(opts?.delayMs !== undefined ? { delayMs: opts.delayMs } : {}),
+      }
+    },
+    waitFor: (signal, opts) => {
+      const normalized = signal.trim()
+      if (!normalized) throw new RangeError("waitFor signal name must be a non-empty string")
+      const timeoutMs = opts?.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        throw new RangeError(`waitFor timeoutMs must be a positive finite number, received ${timeoutMs}`)
+      }
+      return {
+        [PIPE_DIRECTIVE_BRAND]: true,
+        kind: "wait",
+        signal: normalized,
+        timeoutMs,
+        onTimeout: opts?.onTimeout ?? "fail",
+        ...(opts?.schema !== undefined ? { schema: opts.schema } : {}),
+        ...(opts?.patch !== undefined ? { patch: opts.patch } : {}),
+        ...(opts?.meta !== undefined ? { meta: opts.meta } : {}),
+      }
+    },
+    sleep: (durationMs, opts) => {
+      if (!Number.isFinite(durationMs) || durationMs < 0) {
+        throw new RangeError(`sleep durationMs must be a non-negative finite number, received ${durationMs}`)
+      }
+      return {
+        [PIPE_DIRECTIVE_BRAND]: true,
+        kind: "sleep",
+        durationMs,
+        ...(opts?.patch !== undefined ? { patch: opts.patch } : {}),
+      }
+    },
+  }
+}

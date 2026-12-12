@@ -1,0 +1,188 @@
+import type { StandardSchemaV1 } from "@standard-schema/spec"
+import { enablePatches, freeze, produceWithPatches, type Draft, type Patch as ImmerPatch } from "immer"
+import { NonRetriableError } from "./errors.js"
+import type { DeepReadonly, StatePatch } from "./types.js"
+
+enablePatches()
+
+/** Check whether a value is a plain JSON-compatible object (`{}` or `Object.create(null)`). */
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false
+  const proto: unknown = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function notSerializable(message: string, path: string): NonRetriableError {
+  return new NonRetriableError(message, { code: "state_not_serializable", details: { path } })
+}
+
+/**
+ * Recursively verify that a state object can survive JSON/JSONB round-trips without silent
+ * coercion, and return a normalized copy stripped of `undefined` object keys.
+ */
+export function assertJsonSerializable<T extends Record<string, unknown>>(value: T, rootPath = "$"): T {
+  const seen = new WeakSet<object>()
+
+  const walk = (node: unknown, path: string, inArray: boolean): unknown => {
+    if (node === null || typeof node === "string" || typeof node === "boolean") return node
+    if (typeof node === "number") {
+      if (!Number.isFinite(node)) throw notSerializable(`Non-finite number (${String(node)}) at ${path}`, path)
+      return node
+    }
+    if (node === undefined) {
+      if (inArray) throw notSerializable(`Array element at ${path} is undefined`, path)
+      return undefined
+    }
+    if (typeof node !== "object") {
+      throw notSerializable(`Value of type "${typeof node}" is not JSON-serializable at ${path}`, path)
+    }
+
+    if (seen.has(node)) throw notSerializable(`Circular reference detected at ${path}`, path)
+    seen.add(node)
+
+    if (Array.isArray(node)) {
+      return node.map((item, i) => walk(item, `${path}[${i}]`, true))
+    }
+    if (!isPlainObject(node)) {
+      const name = node.constructor?.name || "Object"
+      throw notSerializable(`Instance of "${name}" at ${path} is not JSON-serializable`, path)
+    }
+    if (Object.getOwnPropertySymbols(node).length > 0) {
+      throw notSerializable(`Symbol keys at ${path} are not JSON-serializable`, path)
+    }
+
+    const out: Record<string, unknown> = {}
+    for (const [key, entry] of Object.entries(node)) {
+      if (entry === undefined) continue
+      out[key] = walk(entry, `${path}.${key}`, false)
+    }
+    return out
+  }
+
+  if (!isPlainObject(value))
+    throw notSerializable(`Workflow state at ${rootPath} must be a plain JSON object`, rootPath)
+  return walk(value, rootPath, false) as T
+}
+
+/** Validate a value against a Standard Schema v1 validator (supports sync and async schemas). */
+export async function validateStandardSchema<TOutput>(
+  schema: StandardSchemaV1<unknown, TOutput>,
+  value: unknown,
+  onFailure: (message: string, issues: readonly StandardSchemaV1.Issue[]) => Error
+): Promise<TOutput> {
+  const result = await schema["~standard"].validate(value)
+  if (result.issues) {
+    const summary = result.issues
+      .map(issue => {
+        const path = issue.path
+          ?.map(seg => (typeof seg === "object" && seg !== null && "key" in seg ? String(seg.key) : String(seg)))
+          .join(".")
+        return path ? `${path}: ${issue.message}` : issue.message
+      })
+      .join("; ")
+    throw onFailure(summary || "Schema validation failed", result.issues)
+  }
+  return result.value
+}
+
+function jsonDeepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (typeof a !== typeof b || a === null || b === null) return false
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, i) => jsonDeepEqual(item, b[i]))
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const keysA = Object.keys(a)
+    if (keysA.length !== Object.keys(b).length) return false
+    return keysA.every(key => Object.hasOwn(b, key) && jsonDeepEqual(a[key], b[key]))
+  }
+  return false
+}
+
+/** Mutate an Immer draft in place so it matches `target` with minimal granular patches. */
+function reconcileDraft(draft: Record<string, unknown>, target: Record<string, unknown>): void {
+  for (const key of Object.keys(draft)) {
+    if (!Object.hasOwn(target, key)) delete draft[key]
+  }
+  for (const [key, nextVal] of Object.entries(target)) {
+    const curVal = draft[key]
+    if (jsonDeepEqual(curVal, nextVal)) continue
+    if (isPlainObject(curVal) && isPlainObject(nextVal)) {
+      reconcileDraft(curVal, nextVal)
+    } else {
+      draft[key] = nextVal
+    }
+  }
+}
+
+/** Validate and deeply freeze initial workflow input into canonical immutable JSON state. */
+export async function validateInitialState<TState extends Record<string, unknown>>(
+  schema: StandardSchemaV1<unknown, TState>,
+  input: unknown
+): Promise<DeepReadonly<TState>> {
+  const validated = await validateStandardSchema(
+    schema,
+    input,
+    (msg, issues) =>
+      new NonRetriableError(`Initial state validation failed: ${msg}`, {
+        code: "state_validation_failed",
+        details: issues,
+      })
+  )
+  return freeze(assertJsonSerializable(validated), true) as DeepReadonly<TState>
+}
+
+export interface AppliedStatePatch<TState extends Record<string, unknown>> {
+  readonly state: DeepReadonly<TState>
+  readonly patches: readonly ImmerPatch[]
+}
+
+/**
+ * Apply a `StatePatch` via Immer, verify JSON serializability, `await` Standard Schema validation,
+ * and guarantee that `applyPatches(currentState, patches)` deep-equals the returned `state` even
+ * when the schema applies `.default()` or `.transform()`.
+ */
+export async function applyStatePatch<TState extends Record<string, unknown>>(params: {
+  readonly currentState: DeepReadonly<TState>
+  readonly patch: StatePatch<TState> | undefined
+  readonly schema: StandardSchemaV1<unknown, TState>
+}): Promise<AppliedStatePatch<TState>> {
+  const { currentState, patch, schema } = params
+  if (patch === undefined) return { state: currentState, patches: [] }
+
+  let candidate: TState
+  let immerPatches: ImmerPatch[]
+  if (typeof patch === "function") {
+    ;[candidate, immerPatches] = produceWithPatches(currentState as TState, (draft: Draft<TState>) => {
+      const returned = patch(draft)
+      if (returned !== undefined) return returned as Draft<TState>
+    })
+  } else {
+    if (!isPlainObject(patch)) throw notSerializable("Partial state patch must be a plain object", "$")
+    ;[candidate, immerPatches] = produceWithPatches(currentState as TState, (draft: Draft<TState>) => {
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === undefined) delete (draft as Record<string, unknown>)[key]
+        else (draft as Record<string, unknown>)[key] = value
+      }
+    })
+  }
+
+  assertJsonSerializable(candidate)
+  const validated = await validateStandardSchema(
+    schema,
+    candidate,
+    (msg, issues) =>
+      new NonRetriableError(`State validation failed: ${msg}`, { code: "state_validation_failed", details: issues })
+  )
+  const normalized = assertJsonSerializable(validated)
+
+  if (jsonDeepEqual(candidate, normalized)) {
+    return { state: freeze(normalized, true) as DeepReadonly<TState>, patches: immerPatches }
+  }
+
+  // Schema applied defaults or transforms; reconcile patches so replay matches validated state identically.
+  const [reconciled, reconciledPatches] = produceWithPatches(currentState as TState, (draft: Draft<TState>) => {
+    reconcileDraft(draft, normalized)
+  })
+  return { state: freeze(reconciled, true) as DeepReadonly<TState>, patches: reconciledPatches }
+}
