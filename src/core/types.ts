@@ -1,4 +1,8 @@
+import type { StandardSchemaV1 } from "@standard-schema/spec"
 import type { Draft, Patch as ImmerPatch } from "immer"
+
+/** Declarative Standard Schema v1 validators for `waitFor(...)` signals, keyed by signal name. */
+export type SignalSchemas = Readonly<Record<string, StandardSchemaV1>>
 
 /** Compile-time deep readonly view of workflow state (frozen at runtime by Immer). */
 export type DeepReadonly<T> = T extends (...args: unknown[]) => unknown
@@ -14,7 +18,14 @@ export type StatePatch<TState extends Record<string, unknown>> =
   | Partial<TState>
   | ((draft: Draft<TState>) => void | TState)
 
-export type RunStatus = "pending" | "running" | "waiting" | "sleeping" | "completed" | "failed" | "canceled"
+/** The statuses of a run that still has work ahead of it. */
+export const ACTIVE_RUN_STATUSES = ["pending", "running", "waiting", "sleeping"] as const
+
+/** The statuses of a run that will never move again. */
+export const TERMINAL_RUN_STATUSES = ["completed", "failed", "canceled"] as const
+
+/** Every status a run can be in. Derived from the two lists, so none is declared in only one place. */
+export type RunStatus = (typeof ACTIVE_RUN_STATUSES)[number] | (typeof TERMINAL_RUN_STATUSES)[number]
 
 export type WaitTimeoutPolicy<TStepId extends string = string> = "fail" | "retry" | { readonly goto: TStepId }
 

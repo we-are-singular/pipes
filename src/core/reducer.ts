@@ -1,6 +1,7 @@
-import type { Patch as ImmerPatch } from "immer"
-import { DEFAULT_WAIT_TIMEOUT_MS } from "./directives.js"
-import { PipeError } from "./errors.js"
+import { freeze, type Patch as ImmerPatch } from "immer"
+import { DEFAULT_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS } from "./directives.js"
+import { getErrorMessage, PipeError } from "./errors.js"
+import { assertJsonSerializable } from "./state.js"
 import { DEFAULT_STEP_RETRY_POLICY, type StepBaseConfig } from "./step.js"
 import type {
   DeepReadonly,
@@ -44,7 +45,6 @@ export interface WorkflowMachineState<
   readonly signalName: string | null
   readonly waiting: WaitInfo | null
   readonly waitTimeoutPolicy: WaitTimeoutPolicy<TStepId> | null
-  readonly sleepUntilMs: number | null
   readonly error: RunError | null
   readonly metrics: RunMetrics
 }
@@ -99,6 +99,12 @@ export function buildStepKey(p: {
   return `step:${encodeURIComponent(p.stepId)}:v${p.visit}:a${p.attempt}:w${p.waitEpoch}:i${p.infraAttempt}:e${p.execEpoch}`
 }
 
+/**
+ * `shutdown_yield` parks for this long so `Worker.stop()` can drain; the next claim resumes the step.
+ * Deliberately not the shutdown backoff: it only has to outlast the drain.
+ */
+export const SHUTDOWN_PARK_MS = 1_000
+
 /** Compute deterministic wait key for `step.waitForSignal` and `pipes_signal_buffer` consumption. */
 export function buildWaitKey(p: {
   readonly stepId: string
@@ -120,12 +126,19 @@ export function buildSleepKey(p: {
   return `sleep:${p.reason}:${encodeURIComponent(p.stepId)}:v${p.visit}:a${p.attempt}:i${p.infraAttempt}:e${p.execEpoch}`
 }
 
+/** Maximum finite timestamp supported by ECMAScript `Date` (`±8.64e15` ms from epoch). */
+const MAX_ECMA_TIME_MS = 8.64e15
+
 /** Compute bounded exponential backoff delay for pipes-owned infrastructure retries. */
 export function computeRetryBackoffMs(policy: StepRetryPolicy | undefined, infraAttempt: number): number {
   const initial = policy?.initialIntervalMs ?? DEFAULT_STEP_RETRY_POLICY.initialIntervalMs
   const coeff = policy?.backoffCoefficient ?? DEFAULT_STEP_RETRY_POLICY.backoffCoefficient
   const max = policy?.maximumIntervalMs ?? DEFAULT_STEP_RETRY_POLICY.maximumIntervalMs
-  return Math.min(max, Math.max(0, Math.round(initial * coeff ** Math.max(0, infraAttempt - 1))))
+  const exponent = Number.isFinite(infraAttempt) ? Math.max(0, infraAttempt - 1) : 0
+  const delay = Math.round(initial * coeff ** exponent)
+  if (Number.isNaN(delay) || Number.isNaN(max)) return 0
+  const clamped = Math.max(0, Math.min(max, delay))
+  return Number.isFinite(clamped) ? clamped : DEFAULT_STEP_RETRY_POLICY.maximumIntervalMs
 }
 
 /** Build the initial machine state at run start (optionally starting at `startAt`). */
@@ -156,7 +169,6 @@ export function createInitialMachineState<TState extends Record<string, unknown>
     signalName: null,
     waiting: null,
     waitTimeoutPolicy: null,
-    sleepUntilMs: null,
     error: null,
     metrics: createEmptyRunMetrics(),
   }
@@ -178,11 +190,11 @@ const CLEARED_EPHEMERAL = {
   signalName: null,
   waiting: null,
   waitTimeoutPolicy: null,
-  sleepUntilMs: null,
   error: null,
 } as const
 
-function stepKeyOf(m: WorkflowMachineState<Record<string, unknown>, string>): string {
+/** The engine step name of the step the machine is on. */
+export function stepKeyOf(m: WorkflowMachineState<Record<string, unknown>, string>): string {
   return buildStepKey({
     stepId: m.currentStep!,
     visit: m.visit,
@@ -278,6 +290,7 @@ function parkWaiting<TState extends Record<string, unknown>, TStepIds extends re
   c: HopContext<TState, TStepIds>,
   wait: {
     readonly signal: string
+    readonly stepId?: TStepIds[number]
     readonly meta?: Readonly<Record<string, unknown>>
     readonly timeoutMs: number
     readonly onTimeout: WaitTimeoutPolicy<TStepIds[number]>
@@ -285,16 +298,49 @@ function parkWaiting<TState extends Record<string, unknown>, TStepIds extends re
     readonly note: string
   }
 ): ReducerResult<TState, TStepIds[number]> {
-  const stepId = c.machine.currentStep!
+  const currentStep = c.machine.currentStep!
+  const attributedStep = wait.stepId ?? currentStep
+  if (!Number.isFinite(wait.timeoutMs) || wait.timeoutMs <= 0 || wait.timeoutMs > MAX_WAIT_TIMEOUT_MS) {
+    return failRun(
+      { ...c, state: c.machine.state, patches: null },
+      {
+        code: "invalid_directive",
+        message: `waitFor timeoutMs must be a positive finite number <= ${MAX_WAIT_TIMEOUT_MS}, received ${String(wait.timeoutMs)}`,
+        stepId: attributedStep,
+        retryable: false,
+      },
+      "fail"
+    )
+  }
+  let normalizedMeta: Readonly<Record<string, unknown>> | undefined
+  if (wait.meta !== undefined) {
+    try {
+      normalizedMeta = assertJsonSerializable(wait.meta as Record<string, unknown>, "$.waiting.meta")
+    } catch (error) {
+      return failRun(
+        { ...c, state: c.machine.state, patches: null },
+        {
+          code: error instanceof PipeError ? error.code : "state_not_serializable",
+          message: getErrorMessage(error),
+          stepId: attributedStep,
+          retryable: false,
+        },
+        "fail"
+      )
+    }
+  }
   const nextWaitEpoch = c.machine.waitEpoch + 1
-  const waitKey = buildWaitKey({ stepId, visit: c.machine.visit, waitEpoch: nextWaitEpoch })
+  const waitKey = buildWaitKey({ stepId: currentStep, visit: c.machine.visit, waitEpoch: nextWaitEpoch })
+  const expiresMs = Date.parse(c.timestamp) + wait.timeoutMs
+  const expiresAt =
+    Number.isFinite(expiresMs) && Math.abs(expiresMs) <= MAX_ECMA_TIME_MS ? new Date(expiresMs).toISOString() : null
   const waiting: WaitInfo = {
     signal: wait.signal,
-    stepId,
+    stepId: attributedStep,
     waitKey,
-    ...(wait.meta ? { meta: wait.meta } : {}),
+    ...(normalizedMeta !== undefined ? { meta: normalizedMeta } : {}),
     requestedAt: c.timestamp,
-    expiresAt: new Date(Date.parse(c.timestamp) + wait.timeoutMs).toISOString(),
+    expiresAt,
   }
   return emit(
     c.machine,
@@ -309,7 +355,7 @@ function parkWaiting<TState extends Record<string, unknown>, TStepIds extends re
     },
     {
       stepKey: c.stepKey,
-      toStep: stepId,
+      toStep: currentStep,
       outcome: wait.outcome,
       patches: c.patches,
       note: wait.note,
@@ -320,22 +366,57 @@ function parkWaiting<TState extends Record<string, unknown>, TStepIds extends re
   )
 }
 
+/** Fail the run if one more transition would take it past the workflow's `maxTransitions`. */
+function transitionLimitExceeded<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+  c: HopContext<TState, TStepIds>
+): ReducerResult<TState, TStepIds[number]> | null {
+  if (c.machine.totalTransitions + 1 <= c.workflow.maxTransitions) return null
+  return applyExhaustion(
+    c,
+    c.machine.currentStep!,
+    "cycle_limit_exceeded",
+    `Workflow "${c.workflow.id}" exceeded maxTransitions (${c.workflow.maxTransitions})`,
+    false
+  )
+}
+
 function applyExhaustion<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
   c: HopContext<TState, TStepIds>,
+  ownerStepId: TStepIds[number],
   errorCode: "attempts_exhausted" | "cycle_limit_exceeded",
   reason: string,
   allowEscalation: boolean
 ): ReducerResult<TState, TStepIds[number]> {
-  const stepId = c.machine.currentStep!
-  const policy = allowEscalation ? (c.workflow.stepMap[stepId].onExhausted ?? c.workflow.defaults.onExhausted) : "fail"
+  const policy = allowEscalation
+    ? (c.workflow.stepMap[ownerStepId].onExhausted ?? c.workflow.defaults.onExhausted)
+    : "fail"
 
   if (policy === "fail") {
-    return failRun(c, { code: errorCode, message: reason, stepId, retryable: false }, "exhausted")
+    return failRun(c, { code: errorCode, message: reason, stepId: ownerStepId, retryable: false }, "exhausted")
   }
   if ("waitFor" in policy) {
+    const signal = policy.waitFor.trim()
+    let baseMeta: Record<string, unknown> | undefined
+    if (policy.meta !== undefined) {
+      try {
+        baseMeta = assertJsonSerializable(policy.meta as Record<string, unknown>, "$.waiting.meta")
+      } catch (error) {
+        return failRun(
+          { ...c, state: c.machine.state, patches: null },
+          {
+            code: error instanceof PipeError ? error.code : "state_not_serializable",
+            message: getErrorMessage(error),
+            stepId: ownerStepId,
+            retryable: false,
+          },
+          "fail"
+        )
+      }
+    }
     return parkWaiting(c, {
-      signal: policy.waitFor,
-      meta: { ...policy.meta, exhausted: true, reason },
+      signal,
+      stepId: ownerStepId,
+      meta: { ...baseMeta, exhausted: true, reason },
       timeoutMs: DEFAULT_WAIT_TIMEOUT_MS,
       onTimeout: "fail",
       outcome: "exhausted",
@@ -357,21 +438,30 @@ function enterStep<TState extends Record<string, unknown>, TStepIds extends read
     readonly allowEscalation?: boolean
   }
 ): ReducerResult<TState, TStepIds[number]> {
-  const nextTotal = c.machine.totalTransitions + 1
-  const targetVisit = (c.machine.stepVisits[targetStep] ?? 0) + 1
-  const maxVisits = c.workflow.stepMap[targetStep].maxVisits ?? c.workflow.defaults.maxVisits
-
-  if (nextTotal > c.workflow.maxTransitions) {
-    return applyExhaustion(
-      c,
-      "cycle_limit_exceeded",
-      `Workflow "${c.workflow.id}" exceeded maxTransitions (${c.workflow.maxTransitions})`,
-      false
+  if (!Object.hasOwn(c.workflow.stepMap, targetStep)) {
+    return failRun(
+      { ...c, state: c.machine.state, patches: null },
+      {
+        code: "invalid_directive",
+        message: `Target step "${targetStep}" does not exist in workflow "${c.workflow.id}"`,
+        stepId: c.machine.currentStep,
+        retryable: false,
+      },
+      "fail"
     )
   }
+
+  const nextTotal = c.machine.totalTransitions + 1
+  const prevVisits = Object.hasOwn(c.machine.stepVisits, targetStep) ? (c.machine.stepVisits[targetStep] ?? 0) : 0
+  const targetVisit = prevVisits + 1
+  const maxVisits = c.workflow.stepMap[targetStep].maxVisits ?? c.workflow.defaults.maxVisits
+
+  const limit = transitionLimitExceeded(c)
+  if (limit) return limit
   if (targetVisit > maxVisits) {
     return applyExhaustion(
       c,
+      targetStep,
       "cycle_limit_exceeded",
       `Step "${targetStep}" exceeded maxVisits (${maxVisits})`,
       opts.allowEscalation ?? true
@@ -428,14 +518,8 @@ function resumeCurrentStep<TState extends Record<string, unknown>, TStepIds exte
   }
 ): ReducerResult<TState, TStepIds[number]> {
   const nextTotal = c.machine.totalTransitions + 1
-  if (nextTotal > c.workflow.maxTransitions) {
-    return applyExhaustion(
-      c,
-      "cycle_limit_exceeded",
-      `Workflow "${c.workflow.id}" exceeded maxTransitions (${c.workflow.maxTransitions})`,
-      false
-    )
-  }
+  const limit = transitionLimitExceeded(c)
+  if (limit) return limit
   const stepId = c.machine.currentStep!
   // `waitEpoch` was already bumped on entering `waiting`, guaranteeing a distinct replay stepKey.
   const nextKey = buildStepKey({
@@ -495,7 +579,7 @@ export function reduceStepOutcome<TState extends Record<string, unknown>, TStepI
     return {
       machine: { ...machine, execEpoch, metrics },
       transition: null,
-      action: { kind: "yield_shutdown", sleepKey, durationMs: 1_000 },
+      action: { kind: "yield_shutdown", sleepKey, durationMs: SHUTDOWN_PARK_MS },
     }
   }
 
@@ -519,7 +603,7 @@ export function reduceStepOutcome<TState extends Record<string, unknown>, TStepI
     })
     return emit(
       machine,
-      { status: "sleeping", infraAttempt, sleepUntilMs: outcome.delayMs, error: outcome.error, metrics },
+      { status: "sleeping", infraAttempt, error: outcome.error, metrics },
       {
         stepKey,
         toStep: currentStep,
@@ -549,7 +633,8 @@ export function reduceStepOutcome<TState extends Record<string, unknown>, TStepI
   const c: HopContext<TState, TStepIds> = {
     workflow,
     machine,
-    state: outcome.state as DeepReadonly<TState>,
+    // Re-freeze replayed JSON state so resumed runs enforce the same DeepReadonly contract as fresh runs.
+    state: freeze(outcome.state, true) as DeepReadonly<TState>,
     metrics,
     stepKey,
     patches: outcome.patches,
@@ -568,7 +653,7 @@ export function reduceStepOutcome<TState extends Record<string, unknown>, TStepI
     }
 
     case "goto":
-      if (!workflow.steps.includes(directive.to)) {
+      if (!Object.hasOwn(workflow.stepMap, directive.to)) {
         return failRun(
           { ...c, state: machine.state, patches: null },
           {
@@ -586,19 +671,13 @@ export function reduceStepOutcome<TState extends Record<string, unknown>, TStepI
       const maxAttempts = workflow.stepMap[currentStep].maxAttempts ?? workflow.defaults.maxAttempts
       const nextAttempt = machine.attempt + 1
       const nextTotal = machine.totalTransitions + 1
-      if (nextTotal > workflow.maxTransitions) {
-        return applyExhaustion(
-          c,
-          "cycle_limit_exceeded",
-          `Workflow "${workflow.id}" exceeded maxTransitions (${workflow.maxTransitions})`,
-          false
-        )
-      }
+      const limit = transitionLimitExceeded(c)
+      if (limit) return limit
       if (nextAttempt > maxAttempts) {
         const msg = directive.note
           ? `Step "${currentStep}" exhausted maxAttempts (${maxAttempts}): ${directive.note}`
           : `Step "${currentStep}" exhausted maxAttempts (${maxAttempts})`
-        return applyExhaustion(c, "attempts_exhausted", msg, true)
+        return applyExhaustion(c, currentStep, "attempts_exhausted", msg, true)
       }
 
       const delayMs = directive.delayMs
@@ -637,7 +716,6 @@ export function reduceStepOutcome<TState extends Record<string, unknown>, TStepI
           infraAttempt: 1,
           execEpoch: 0,
           totalTransitions: nextTotal,
-          sleepUntilMs: hasDelay ? directive.delayMs : null,
           metrics,
         },
         {
@@ -674,7 +752,7 @@ export function reduceStepOutcome<TState extends Record<string, unknown>, TStepI
       })
       return emit(
         machine,
-        { ...CLEARED_EPHEMERAL, status: "sleeping", state: c.state, sleepUntilMs: directive.durationMs, metrics },
+        { ...CLEARED_EPHEMERAL, status: "sleeping", state: c.state, metrics },
         { stepKey, toStep: currentStep, outcome: "sleep", patches: c.patches, metrics: c.stepMetrics, timestamp },
         { kind: "sleep", sleepKey, durationMs: directive.durationMs }
       )
@@ -699,7 +777,8 @@ export function reduceSignalReceived<TState extends Record<string, unknown>, TSt
   const c: HopContext<TState, TStepIds> = {
     workflow,
     machine,
-    state: signal.nextState,
+    // Re-freeze replayed signal state so resumed steps see the same DeepReadonly immutability contract.
+    state: freeze(signal.nextState, true),
     metrics: machine.metrics,
     stepKey: machine.waiting?.waitKey ?? null,
     patches: signal.patches,
@@ -707,7 +786,8 @@ export function reduceSignalReceived<TState extends Record<string, unknown>, TSt
     timestamp,
   }
   const note = signal.note ?? signal.name
-  if (signal.goto && signal.goto !== machine.currentStep) {
+  // Route every explicit `goto` (including self-`goto`) through `enterStep` so `stepVisits` and `maxVisits` apply.
+  if (signal.goto !== undefined) {
     return enterStep(c, signal.goto, {
       outcome: "signal_received",
       note,
@@ -781,6 +861,6 @@ export function reduceSleepCompleted<TState extends Record<string, unknown>, TSt
     return nextStep ? enterStep(c, nextStep, { outcome: "next", note: null }) : completeRun(c, "next")
   }
   // `retry`, `infra_retry`, and `shutdown` resume the same step with already-bumped counters.
-  const next: WorkflowMachineState<TState, TStepIds[number]> = { ...machine, status: "running", sleepUntilMs: null }
+  const next: WorkflowMachineState<TState, TStepIds[number]> = { ...machine, status: "running" }
   return { machine: next, transition: null, action: { kind: "execute_step", stepKey: stepKeyOf(next) } }
 }

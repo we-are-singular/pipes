@@ -1,4 +1,5 @@
 import type { StandardSchemaV1 } from "@standard-schema/spec"
+import { NonRetriableError } from "./errors.js"
 import type { StatePatch, WaitTimeoutPolicy } from "./types.js"
 
 /** Authoring-only brand distinguishing returned control directives from plain state patches or outputs. */
@@ -6,6 +7,9 @@ const PIPE_DIRECTIVE_BRAND = Symbol.for("pipes/directive")
 
 /** Default human/external signal wait timeout: 14 days in milliseconds. */
 export const DEFAULT_WAIT_TIMEOUT_MS = 14 * 24 * 60 * 60 * 1000
+
+/** Upper bound on `waitFor` timeouts (100 years) so `expiresAt` always fits within ECMAScript Date range. */
+export const MAX_WAIT_TIMEOUT_MS = 100 * 365 * 24 * 60 * 60 * 1000
 
 /** Branded control directive returned by `step.run()` or `step.decide()`. */
 export type StepDirective<
@@ -32,6 +36,10 @@ export type StepDirective<
       readonly [PIPE_DIRECTIVE_BRAND]: true
       readonly kind: "wait"
       readonly signal: string
+      /**
+       * @deprecated Ignored at runtime. Declare signal schemas on `workflow({ signals })` or
+       * `step({ signals })` instead so every worker validates payloads deterministically on resume.
+       */
       readonly schema?: StandardSchemaV1
       readonly patch?: StatePatch<TState>
       readonly meta?: Readonly<Record<string, unknown>>
@@ -68,6 +76,10 @@ export interface StepHelpers<TState extends Record<string, unknown>, TStepId ext
   waitFor(
     signal: string,
     opts?: {
+      /**
+       * @deprecated Ignored at runtime. Declare signal schemas on `workflow({ signals })` or
+       * `step({ signals })` instead so every worker validates payloads deterministically on resume.
+       */
       readonly schema?: StandardSchemaV1
       readonly patch?: StatePatch<TState>
       readonly meta?: Readonly<Record<string, unknown>>
@@ -114,7 +126,10 @@ export function createStepHelpers<TState extends Record<string, unknown>, TStepI
     }),
     retry: opts => {
       if (opts?.delayMs !== undefined && (!Number.isFinite(opts.delayMs) || opts.delayMs < 0)) {
-        throw new RangeError(`retry delayMs must be a non-negative finite number, received ${opts.delayMs}`)
+        throw new NonRetriableError(
+          `retry delayMs must be a non-negative finite number, received ${String(opts.delayMs)}`,
+          { code: "invalid_directive" }
+        )
       }
       return {
         [PIPE_DIRECTIVE_BRAND]: true,
@@ -125,11 +140,18 @@ export function createStepHelpers<TState extends Record<string, unknown>, TStepI
       }
     },
     waitFor: (signal, opts) => {
-      const normalized = signal.trim()
-      if (!normalized) throw new RangeError("waitFor signal name must be a non-empty string")
+      const normalized = typeof signal === "string" ? signal.trim() : ""
+      if (!normalized) {
+        throw new NonRetriableError("waitFor signal name must be a non-empty string", {
+          code: "invalid_directive",
+        })
+      }
       const timeoutMs = opts?.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS
-      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-        throw new RangeError(`waitFor timeoutMs must be a positive finite number, received ${timeoutMs}`)
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_WAIT_TIMEOUT_MS) {
+        throw new NonRetriableError(
+          `waitFor timeoutMs must be a positive finite number <= ${MAX_WAIT_TIMEOUT_MS}, received ${String(timeoutMs)}`,
+          { code: "invalid_directive" }
+        )
       }
       return {
         [PIPE_DIRECTIVE_BRAND]: true,
@@ -144,7 +166,10 @@ export function createStepHelpers<TState extends Record<string, unknown>, TStepI
     },
     sleep: (durationMs, opts) => {
       if (!Number.isFinite(durationMs) || durationMs < 0) {
-        throw new RangeError(`sleep durationMs must be a non-negative finite number, received ${durationMs}`)
+        throw new NonRetriableError(
+          `sleep durationMs must be a non-negative finite number, received ${String(durationMs)}`,
+          { code: "invalid_directive" }
+        )
       }
       return {
         [PIPE_DIRECTIVE_BRAND]: true,

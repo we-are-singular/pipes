@@ -2,7 +2,7 @@ import type { StandardSchemaV1 } from "@standard-schema/spec"
 import type { LoggerClass } from "@we-are-singular/logger"
 import type { BrandedPipeDirective, StepDirective, StepHelpers } from "./directives.js"
 import { PipeError } from "./errors.js"
-import type { DeepReadonly, ExhaustedPolicy, StatePatch, StepMetrics, StepRetryPolicy } from "./types.js"
+import type { DeepReadonly, ExhaustedPolicy, SignalSchemas, StatePatch, StepMetrics, StepRetryPolicy } from "./types.js"
 
 /** Default uncaught-error retry policy: 1 attempt total (no silent double-billing on LLM steps). */
 export const DEFAULT_STEP_RETRY_POLICY: Readonly<Required<StepRetryPolicy>> = {
@@ -58,16 +58,21 @@ export interface StepDecideContext<
 export interface StepBaseConfig<TStepId extends string> {
   readonly label?: string
   readonly meta?: Readonly<Record<string, unknown>>
-  /** Max consecutive semantic `retry()` calls per step visit (default: workflow default or 3). */
+  /** Max total semantic attempts per step visit, including the initial run (default: workflow default or 3). */
   readonly maxAttempts?: number
   /** Max total visits to this step across one run (default: workflow default or 5). */
   readonly maxVisits?: number
-  /** Escalation policy when `maxAttempts`, `maxVisits`, or `maxTransitions` is exceeded. */
+  /** Escalation policy when `maxAttempts` or `maxVisits` is exceeded (`maxTransitions` is always a hard fail cap). */
   readonly onExhausted?: ExhaustedPolicy<TStepId>
   /** Uncaught-error retry policy (defaults to `{ maximumAttempts: 1 }`). */
   readonly retryPolicy?: StepRetryPolicy
   /** Optional per-step execution timeout in milliseconds. */
   readonly timeoutMs?: number
+  /**
+   * Step-scoped signal payload schemas keyed by signal name. Overrides workflow-level `signals[name]`
+   * for waits parked on this step so any worker node validates deterministically on resume.
+   */
+  readonly signals?: SignalSchemas
 }
 
 export interface SchemaDecidedStepConfig<
@@ -208,6 +213,28 @@ function defError(message: string): PipeError {
   return new PipeError(message, { code: "definition_error" })
 }
 
+/** Validate that declarative signal schema keys are non-empty and carry no leading or trailing whitespace. */
+export function validateSignalSchemas(signals: SignalSchemas | undefined, owner: string): void {
+  if (signals === undefined) return
+  for (const signalName of Object.keys(signals)) {
+    const trimmed = signalName.trim()
+    if (!trimmed) {
+      throw defError(`${owner} signals map contains an empty signal name.`)
+    }
+    if (trimmed !== signalName) {
+      throw defError(`${owner} signals map key "${signalName}" must not have leading or trailing whitespace.`)
+    }
+  }
+}
+
+/** Trim `onExhausted.waitFor` so stored escalation policies match normalized runtime signal names. */
+export function normalizeExhaustedPolicy<TStepId extends string>(
+  policy: ExhaustedPolicy<TStepId> | undefined
+): ExhaustedPolicy<TStepId> | undefined {
+  if (!policy || typeof policy !== "object" || !("waitFor" in policy)) return policy
+  return { ...policy, waitFor: policy.waitFor.trim() }
+}
+
 /** Assert that a step configuration satisfies static invariants. */
 export function validateStepConfig(id: string, config: StepBaseConfig<string> & { readonly run?: unknown }): void {
   if (!id || !STEP_ID_RE.test(id)) throw defError(`Invalid step id "${id}".`)
@@ -221,11 +248,20 @@ export function validateStepConfig(id: string, config: StepBaseConfig<string> & 
   if (config.timeoutMs !== undefined && (!Number.isFinite(config.timeoutMs) || config.timeoutMs <= 0)) {
     throw defError(`Step "${id}" timeoutMs must be a positive finite number.`)
   }
-  if (
-    config.retryPolicy !== undefined &&
-    (!Number.isInteger(config.retryPolicy.maximumAttempts) || config.retryPolicy.maximumAttempts < 1)
-  ) {
-    throw defError(`Step "${id}" retryPolicy.maximumAttempts must be a positive integer.`)
+  if (config.retryPolicy !== undefined) {
+    const { maximumAttempts, initialIntervalMs, backoffCoefficient, maximumIntervalMs } = config.retryPolicy
+    if (!Number.isInteger(maximumAttempts) || maximumAttempts < 1) {
+      throw defError(`Step "${id}" retryPolicy.maximumAttempts must be a positive integer.`)
+    }
+    if (initialIntervalMs !== undefined && (!Number.isFinite(initialIntervalMs) || initialIntervalMs <= 0)) {
+      throw defError(`Step "${id}" retryPolicy.initialIntervalMs must be a positive finite number.`)
+    }
+    if (backoffCoefficient !== undefined && (!Number.isFinite(backoffCoefficient) || backoffCoefficient <= 0)) {
+      throw defError(`Step "${id}" retryPolicy.backoffCoefficient must be a positive finite number.`)
+    }
+    if (maximumIntervalMs !== undefined && (!Number.isFinite(maximumIntervalMs) || maximumIntervalMs <= 0)) {
+      throw defError(`Step "${id}" retryPolicy.maximumIntervalMs must be a positive finite number.`)
+    }
   }
   if (
     config.onExhausted &&
@@ -235,6 +271,7 @@ export function validateStepConfig(id: string, config: StepBaseConfig<string> & 
   ) {
     throw defError(`Step "${id}" onExhausted.waitFor signal name must be non-empty.`)
   }
+  validateSignalSchemas(config.signals, `Step "${id}"`)
 }
 
 /**
@@ -245,5 +282,8 @@ export const defineStep: BoundDefineStep<Record<string, never>> = ((
   config: StepDefinition<Record<string, unknown>, unknown, string, unknown, string>
 ): StepDefinition<Record<string, unknown>, unknown, string, unknown, string> => {
   validateStepConfig(config.id, config)
-  return { ...config }
+  return {
+    ...config,
+    ...(config.onExhausted !== undefined ? { onExhausted: normalizeExhaustedPolicy(config.onExhausted) } : {}),
+  }
 }) as BoundDefineStep<Record<string, never>>

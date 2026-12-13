@@ -1,5 +1,5 @@
 import type { StandardSchemaV1 } from "@standard-schema/spec"
-import { enablePatches, freeze, produceWithPatches, type Draft, type Patch as ImmerPatch } from "immer"
+import { enablePatches, freeze, isDraft, produceWithPatches, type Draft, type Patch as ImmerPatch } from "immer"
 import { NonRetriableError } from "./errors.js"
 import type { DeepReadonly, StatePatch } from "./types.js"
 
@@ -16,12 +16,32 @@ function notSerializable(message: string, path: string): NonRetriableError {
   return new NonRetriableError(message, { code: "state_not_serializable", details: { path } })
 }
 
+function defineOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  })
+}
+
+function hasOwnProtoKey(node: unknown, seen = new Set<object>()): boolean {
+  if (typeof node !== "object" || node === null) return false
+  if (seen.has(node)) return false
+  seen.add(node)
+  if (Array.isArray(node)) return node.some(item => hasOwnProtoKey(item, seen))
+  if (!isPlainObject(node)) return false
+  if (Object.hasOwn(node, "__proto__")) return true
+  return Object.values(node).some(entry => hasOwnProtoKey(entry, seen))
+}
+
 /**
  * Recursively verify that a state object can survive JSON/JSONB round-trips without silent
  * coercion, and return a normalized copy stripped of `undefined` object keys.
  */
 export function assertJsonSerializable<T extends Record<string, unknown>>(value: T, rootPath = "$"): T {
-  const seen = new WeakSet<object>()
+  // Track only the active ancestor stack so aliased non-circular references succeed while real cycles fail.
+  const ancestors = new Set<object>()
 
   const walk = (node: unknown, path: string, inArray: boolean): unknown => {
     if (node === null || typeof node === "string" || typeof node === "boolean") return node
@@ -37,26 +57,36 @@ export function assertJsonSerializable<T extends Record<string, unknown>>(value:
       throw notSerializable(`Value of type "${typeof node}" is not JSON-serializable at ${path}`, path)
     }
 
-    if (seen.has(node)) throw notSerializable(`Circular reference detected at ${path}`, path)
-    seen.add(node)
+    if (ancestors.has(node)) throw notSerializable(`Circular reference detected at ${path}`, path)
+    ancestors.add(node)
+    try {
+      if (Array.isArray(node)) {
+        const out = new Array<unknown>(node.length)
+        for (let i = 0; i < node.length; i += 1) {
+          // Sparse array holes would silently serialize to `null`; reject them like explicit `undefined` items.
+          if (!(i in node)) throw notSerializable(`Array element at ${path}[${i}] is undefined`, `${path}[${i}]`)
+          out[i] = walk(node[i], `${path}[${i}]`, true)
+        }
+        return out
+      }
+      if (!isPlainObject(node)) {
+        const name = node.constructor?.name || "Object"
+        throw notSerializable(`Instance of "${name}" at ${path} is not JSON-serializable`, path)
+      }
+      if (Object.getOwnPropertySymbols(node).length > 0) {
+        throw notSerializable(`Symbol keys at ${path} are not JSON-serializable`, path)
+      }
 
-    if (Array.isArray(node)) {
-      return node.map((item, i) => walk(item, `${path}[${i}]`, true))
+      const out: Record<string, unknown> = {}
+      for (const [key, entry] of Object.entries(node)) {
+        if (entry === undefined) continue
+        // Use defineProperty so own `"__proto__"` keys remain data properties and never alter prototypes.
+        defineOwnProperty(out, key, walk(entry, `${path}.${key}`, false))
+      }
+      return out
+    } finally {
+      ancestors.delete(node)
     }
-    if (!isPlainObject(node)) {
-      const name = node.constructor?.name || "Object"
-      throw notSerializable(`Instance of "${name}" at ${path} is not JSON-serializable`, path)
-    }
-    if (Object.getOwnPropertySymbols(node).length > 0) {
-      throw notSerializable(`Symbol keys at ${path} are not JSON-serializable`, path)
-    }
-
-    const out: Record<string, unknown> = {}
-    for (const [key, entry] of Object.entries(node)) {
-      if (entry === undefined) continue
-      out[key] = walk(entry, `${path}.${key}`, false)
-    }
-    return out
   }
 
   if (!isPlainObject(value))
@@ -104,11 +134,15 @@ function reconcileDraft(draft: Record<string, unknown>, target: Record<string, u
   for (const key of Object.keys(draft)) {
     if (!Object.hasOwn(target, key)) delete draft[key]
   }
+  const plainTarget = !isDraft(draft)
   for (const [key, nextVal] of Object.entries(target)) {
-    const curVal = draft[key]
-    if (jsonDeepEqual(curVal, nextVal)) continue
+    const hasCur = Object.hasOwn(draft, key)
+    const curVal = hasCur ? draft[key] : undefined
+    if (hasCur && jsonDeepEqual(curVal, nextVal)) continue
     if (isPlainObject(curVal) && isPlainObject(nextVal)) {
       reconcileDraft(curVal, nextVal)
+    } else if (plainTarget) {
+      defineOwnProperty(draft, key, nextVal)
     } else {
       draft[key] = nextVal
     }
@@ -159,12 +193,28 @@ export async function applyStatePatch<TState extends Record<string, unknown>>(pa
     })
   } else {
     if (!isPlainObject(patch)) throw notSerializable("Partial state patch must be a plain object", "$")
-    ;[candidate, immerPatches] = produceWithPatches(currentState as TState, (draft: Draft<TState>) => {
-      for (const [key, value] of Object.entries(patch)) {
-        if (value === undefined) delete (draft as Record<string, unknown>)[key]
-        else (draft as Record<string, unknown>)[key] = value
+    if (hasOwnProtoKey(patch)) {
+      // Immer blocks `defineProperty` and `__proto__` setters on drafts, and its nested patch cloner
+      // uses plain assignment. Merge via `defineOwnProperty` and emit a root replacement patch instead.
+      const merged: Record<string, unknown> = {}
+      for (const [key, value] of Object.entries(currentState)) {
+        defineOwnProperty(merged, key, value)
       }
-    })
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === undefined) delete merged[key]
+        else defineOwnProperty(merged, key, value)
+      }
+      ;[candidate, immerPatches] = produceWithPatches(currentState as TState, (_draft: Draft<TState>) => {
+        return merged as Draft<TState>
+      })
+    } else {
+      ;[candidate, immerPatches] = produceWithPatches(currentState as TState, (draft: Draft<TState>) => {
+        for (const [key, value] of Object.entries(patch)) {
+          if (value === undefined) delete (draft as Record<string, unknown>)[key]
+          else (draft as Record<string, unknown>)[key] = value
+        }
+      })
+    }
   }
 
   assertJsonSerializable(candidate)
@@ -182,6 +232,8 @@ export async function applyStatePatch<TState extends Record<string, unknown>>(pa
 
   // Schema applied defaults or transforms; reconcile patches so replay matches validated state identically.
   const [reconciled, reconciledPatches] = produceWithPatches(currentState as TState, (draft: Draft<TState>) => {
+    // Fall back to a root replacement when `__proto__` keys are present because Immer drafts disallow them.
+    if (hasOwnProtoKey(normalized) || hasOwnProtoKey(currentState)) return normalized as Draft<TState>
     reconcileDraft(draft, normalized)
   })
   return { state: freeze(reconciled, true) as DeepReadonly<TState>, patches: reconciledPatches }

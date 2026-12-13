@@ -3,7 +3,7 @@ import { createStepHelpers, isPipeDirective, type StepDirective } from "./direct
 import { NonRetriableError, getErrorMessage, isNonRetriableError } from "./errors.js"
 import { computeRetryBackoffMs, type WorkflowMachineState } from "./reducer.js"
 import { applyStatePatch, assertJsonSerializable, isPlainObject, validateStandardSchema } from "./state.js"
-import { DEFAULT_STEP_RETRY_POLICY, type StepDefinition, type StepRunContext } from "./step.js"
+import { DEFAULT_STEP_RETRY_POLICY, type StepBaseConfig, type StepDefinition, type StepRunContext } from "./step.js"
 import type { DurableStepOutcome, ResolvedDirective, RunError, StatePatch, StepMetrics } from "./types.js"
 import type { WorkflowDefinition } from "./workflow.js"
 
@@ -58,21 +58,57 @@ function finalizeMetrics(
   const finalized: StepMetrics = { ...collected, durationMs }
   try {
     return assertJsonSerializable(finalized as unknown as Record<string, unknown>, "$.metrics") as StepMetrics
-  } catch (err) {
+  } catch (error) {
     if (fallbackOnInvalid) return { durationMs }
-    throw err
+    throw error
   }
 }
 
-function inferAbortReason(signal: AbortSignal): StepAbortReason | null {
-  if (!signal.aborted) return null
-  const reason: unknown = signal.reason
-  const text = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : ""
-  if (text.includes("shutdown")) return "shutdown"
-  if (text.includes("lease_lost")) return "lease_lost"
-  if (text.includes("cancel")) return "cancel"
-  if (text.includes("timeout") || (reason instanceof Error && reason.name === "TimeoutError")) return "timeout"
-  return null
+/**
+ * Non-directive `DurableStepOutcome` variants produced when a step attempt does not complete normally.
+ * Independent of `TState`/`TStepId`, so a classified failure is assignable to every outcome type.
+ */
+export type StepFailureOutcome = Exclude<
+  DurableStepOutcome<Record<string, unknown>, string>,
+  { readonly kind: "directive" }
+>
+
+/**
+ * Classify a thrown error into a `DurableStepOutcome` using the step's retry policy and abort state.
+ * Shared by `executeStepAttempt` and the runtime (so failures around a step, e.g. a throwing `ctx()`
+ * factory, follow the same retry, `NonRetriableError`, and abort rules as failures inside the step).
+ */
+export function classifyStepFailure(params: {
+  readonly error: unknown
+  readonly step: StepBaseConfig<string> & { readonly id: string }
+  readonly infraAttempt: number
+  readonly abortReason: StepAbortReason | null
+  readonly metrics: StepMetrics | null
+}): StepFailureOutcome {
+  const { error, step, infraAttempt, abortReason, metrics } = params
+  if (abortReason === "shutdown") return { kind: "shutdown_yield", metrics }
+  if (abortReason === "cancel" || abortReason === "lease_lost") {
+    return { kind: "aborted", reason: abortReason, metrics }
+  }
+
+  const isTimeout = abortReason === "timeout"
+  const nonRetriable = !isTimeout && isNonRetriableError(error)
+  const code = isTimeout ? "step_timeout" : nonRetriable ? error.code : "uncaught_error"
+  const message = getErrorMessage(error)
+  const maxAttempts = step.retryPolicy?.maximumAttempts ?? DEFAULT_STEP_RETRY_POLICY.maximumAttempts
+
+  if (!nonRetriable && infraAttempt < maxAttempts) {
+    const retryError: RunError = { code, message, stepId: step.id, retryable: true }
+    return {
+      kind: "infra_retry",
+      delayMs: computeRetryBackoffMs(step.retryPolicy, infraAttempt),
+      error: retryError,
+      metrics,
+    }
+  }
+
+  const fatalError: RunError = { code, message, stepId: step.id, retryable: false }
+  return { kind: "failed", error: fatalError, metrics }
 }
 
 /**
@@ -168,15 +204,29 @@ export async function executeStepAttempt<
       case "retry":
         resolved = { kind: "retry", note: directive.note ?? null, delayMs: directive.delayMs ?? null }
         break
-      case "wait":
+      case "wait": {
+        const meta =
+          directive.meta !== undefined
+            ? assertJsonSerializable(directive.meta as Record<string, unknown>, "$.waiting.meta")
+            : undefined
         resolved = {
           kind: "wait",
           signal: directive.signal,
-          ...(directive.meta ? { meta: directive.meta } : {}),
+          ...(meta !== undefined ? { meta } : {}),
           timeoutMs: directive.timeoutMs,
           onTimeout: directive.onTimeout,
         }
+        const hasDeclarative =
+          (step.signals !== undefined && Object.hasOwn(step.signals, directive.signal)) ||
+          (workflow.signals !== undefined && Object.hasOwn(workflow.signals, directive.signal))
+        if (directive.schema && !hasDeclarative) {
+          logger.warn(
+            `Inline waitFor("${directive.signal}", { schema }) is ignored across resumes; declare it in workflow or step "signals" instead.`,
+            { signal: directive.signal }
+          )
+        }
         break
+      }
       case "sleep":
         resolved = { kind: "sleep", durationMs: directive.durationMs }
         break
@@ -191,30 +241,13 @@ export async function executeStepAttempt<
     }
   } catch (error) {
     const metrics = finalizeMetrics(collectedMetrics, startedAtMs, nowMs, true)
-    const abortReason = signal.aborted ? (params.getAbortReason?.() ?? inferAbortReason(signal)) : null
-
-    if (abortReason === "shutdown") return { kind: "shutdown_yield", metrics }
-    if (abortReason === "cancel" || abortReason === "lease_lost") {
-      return { kind: "aborted", reason: abortReason, metrics }
-    }
-
-    const isTimeout = abortReason === "timeout"
-    const nonRetriable = !isTimeout && isNonRetriableError(error)
-    const code = isTimeout ? "step_timeout" : nonRetriable ? error.code : "uncaught_error"
-    const message = getErrorMessage(error)
-    const maxAttempts = step.retryPolicy?.maximumAttempts ?? DEFAULT_STEP_RETRY_POLICY.maximumAttempts
-
-    if (!nonRetriable && machine.infraAttempt < maxAttempts) {
-      const retryError: RunError = { code, message, stepId: step.id, retryable: true }
-      return {
-        kind: "infra_retry",
-        delayMs: computeRetryBackoffMs(step.retryPolicy, machine.infraAttempt),
-        error: retryError,
-        metrics,
-      }
-    }
-
-    const fatalError: RunError = { code, message, stepId: step.id, retryable: false }
-    return { kind: "failed", error: fatalError, metrics }
+    const abortReason = signal.aborted ? (params.getAbortReason?.() ?? null) : null
+    return classifyStepFailure({
+      error,
+      step,
+      infraAttempt: machine.infraAttempt,
+      abortReason,
+      metrics,
+    })
   }
 }

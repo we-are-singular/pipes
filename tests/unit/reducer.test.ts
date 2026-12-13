@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { z } from "zod"
+import { MAX_WAIT_TIMEOUT_MS } from "../../src/core/directives.js"
 import {
   buildSleepKey,
   buildStepKey,
@@ -372,5 +373,309 @@ describe("core/reducer", () => {
     expect(
       buildSleepKey({ reason: "sleep", stepId: "phase:1", visit: 1, attempt: 1, infraAttempt: 1, execEpoch: 0 })
     ).toBe("sleep:sleep:phase%3A1:v1:a1:i1:e0")
+
+    // Defensive clamping against negative or non-finite retry policy values.
+    expect(computeRetryBackoffMs({ maximumAttempts: 3, maximumIntervalMs: -100 }, 1)).toBe(0)
+    expect(computeRetryBackoffMs({ maximumAttempts: 3, initialIntervalMs: -500 }, 1)).toBe(0)
+    expect(
+      computeRetryBackoffMs(
+        { maximumAttempts: 3, initialIntervalMs: 1_000, backoffCoefficient: 10, maximumIntervalMs: 5_000 },
+        10_000
+      )
+    ).toBe(5_000)
+  })
+
+  it("deeply freezes replayed step and signal states", async () => {
+    const NestedState = z.object({
+      id: z.string(),
+      nested: z.object({ items: z.array(z.number()) }),
+    })
+    const pipes = createPipes()
+    const spec = pipes.workflow({ id: "freeze-test", state: NestedState, steps: ["a", "b"] as const })
+    const wf = spec.build([
+      spec.step("a", { run: ({ next }) => next() }),
+      spec.step("b", { run: ({ next }) => next() }),
+    ])
+    const init = await validateInitialState(NestedState, { id: "r1", nested: { items: [1] } })
+    const m0 = createInitialMachineState(wf, init)
+
+    // Simulate JSON-deserialized replay state (mutable plain object).
+    const replayedStepState = JSON.parse('{"id":"r1","nested":{"items":[1,2]}}') as z.infer<typeof NestedState>
+    const afterStep = reduceStepOutcome(
+      wf,
+      m0,
+      {
+        kind: "directive",
+        directive: { kind: "wait", signal: "go", timeoutMs: 5_000, onTimeout: "fail" },
+        state: replayedStepState,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(Object.isFrozen(afterStep.machine.state)).toBe(true)
+    expect(Object.isFrozen(afterStep.machine.state.nested.items)).toBe(true)
+    expect(() => {
+      ;(afterStep.machine.state as { id: string }).id = "mutated"
+    }).toThrow(TypeError)
+    expect(() => {
+      ;(afterStep.machine.state.nested.items as number[]).push(3)
+    }).toThrow(TypeError)
+
+    const replayedSignalState = JSON.parse('{"id":"r1","nested":{"items":[1,2,3]}}') as z.infer<typeof NestedState>
+    const afterSignal = reduceSignalReceived(
+      wf,
+      afterStep.machine,
+      { name: "go", data: null, nextState: replayedSignalState, patches: [] },
+      TS
+    )
+    expect(Object.isFrozen(afterSignal.machine.state)).toBe(true)
+    expect(Object.isFrozen(afterSignal.machine.state.nested)).toBe(true)
+    expect(() => {
+      ;(afterSignal.machine.state.nested.items as number[]).push(4)
+    }).toThrow(TypeError)
+  })
+
+  it("attributes maxVisits escalation policy and stepId to targetStep, not currentStep", async () => {
+    const pipes = createPipes()
+    const spec = pipes.workflow({ id: "visits", state: State, steps: ["a", "b"] as const })
+    const wfWait = spec.build([
+      spec.step("a", { onExhausted: "fail", run: ({ next }) => next() }),
+      spec.step("b", {
+        maxVisits: 1,
+        onExhausted: { waitFor: "  help  ", meta: { team: "ops" } },
+        run: ({ next }) => next(),
+      }),
+    ])
+    const init = await validateInitialState(State, { id: "a1" })
+    const m0 = createInitialMachineState(wfWait, init) // a: visit 1
+    const m1 = reduceStepOutcome(
+      wfWait,
+      m0,
+      { kind: "directive", directive: { kind: "goto", to: "b", note: null }, state: init, patches: [], metrics: null },
+      TS
+    ).machine // b: visit 1
+    const m2 = reduceStepOutcome(
+      wfWait,
+      m1,
+      { kind: "directive", directive: { kind: "goto", to: "a", note: null }, state: init, patches: [], metrics: null },
+      TS
+    ).machine // a: visit 2
+
+    // Entering b a second time exceeds b.maxVisits (1) -> uses b's onExhausted policy and attributes stepId "b".
+    const escalated = reduceStepOutcome(
+      wfWait,
+      m2,
+      { kind: "directive", directive: { kind: "goto", to: "b", note: null }, state: init, patches: [], metrics: null },
+      TS
+    )
+    expect(escalated.machine.status).toBe("waiting")
+    expect(escalated.machine.waiting?.signal).toBe("help")
+    expect(escalated.machine.waiting?.stepId).toBe("b")
+    expect(escalated.machine.waiting?.meta).toMatchObject({ team: "ops", exhausted: true })
+
+    // Conversely, if a has waitFor escalation and b has "fail", b's "fail" policy applies with stepId "b".
+    const wfFail = spec.build([
+      spec.step("a", { onExhausted: { waitFor: "wrong_signal" }, run: ({ next }) => next() }),
+      spec.step("b", { maxVisits: 1, onExhausted: "fail", run: ({ next }) => next() }),
+    ])
+    const f1 = reduceStepOutcome(
+      wfFail,
+      createInitialMachineState(wfFail, init),
+      { kind: "directive", directive: { kind: "goto", to: "b", note: null }, state: init, patches: [], metrics: null },
+      TS
+    ).machine
+    const f2 = reduceStepOutcome(
+      wfFail,
+      f1,
+      { kind: "directive", directive: { kind: "goto", to: "a", note: null }, state: init, patches: [], metrics: null },
+      TS
+    ).machine
+    const failed = reduceStepOutcome(
+      wfFail,
+      f2,
+      { kind: "directive", directive: { kind: "goto", to: "b", note: null }, state: init, patches: [], metrics: null },
+      TS
+    )
+    expect(failed.machine.status).toBe("failed")
+    expect(failed.machine.error).toMatchObject({ code: "cycle_limit_exceeded", stepId: "b", retryable: false })
+  })
+
+  it("fails cleanly on unknown target steps and enforces maxVisits for Object.prototype step names", async () => {
+    const wf = makeWorkflow()
+    const init = await validateInitialState(State, { id: "a1" })
+    const m = createInitialMachineState(wf, init)
+    const waiting = reduceStepOutcome(
+      wf,
+      m,
+      {
+        kind: "directive",
+        directive: { kind: "wait", signal: "go", timeoutMs: 5_000, onTimeout: { goto: "toString" as "review" } },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    ).machine
+
+    const badSignalGoto = reduceSignalReceived(
+      wf,
+      waiting,
+      { name: "go", data: null, nextState: init, patches: [], goto: "toString" as "review" },
+      TS
+    )
+    expect(badSignalGoto.machine.status).toBe("failed")
+    expect(badSignalGoto.machine.error?.code).toBe("invalid_directive")
+
+    const badTimeoutGoto = reduceWaitTimeout(wf, waiting, TS)
+    expect(badTimeoutGoto.machine.status).toBe("failed")
+    expect(badTimeoutGoto.machine.error?.code).toBe("invalid_directive")
+
+    // Step IDs colliding with Object.prototype keys must still enforce maxVisits.
+    const pipes = createPipes()
+    const protoSpec = pipes.workflow({ id: "proto-names", state: State, steps: ["start", "toString"] as const })
+    const protoWf = protoSpec.build([
+      protoSpec.step("start", { run: ({ next }) => next() }),
+      protoSpec.step("toString", { maxVisits: 1, run: ({ next }) => next() }),
+    ])
+    const p0 = createInitialMachineState(protoWf, init)
+    const p1 = reduceStepOutcome(
+      protoWf,
+      p0,
+      { kind: "directive", directive: { kind: "next" }, state: init, patches: [], metrics: null },
+      TS
+    ).machine
+    expect(p1.currentStep).toBe("toString")
+    expect(p1.stepVisits.toString).toBe(1)
+
+    const p2 = reduceStepOutcome(
+      protoWf,
+      p1,
+      {
+        kind: "directive",
+        directive: { kind: "goto", to: "toString", note: "again" },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(p2.machine.status).toBe("failed")
+    expect(p2.machine.error).toMatchObject({ code: "cycle_limit_exceeded", stepId: "toString" })
+  })
+
+  it("routes signal self-goto through enterStep so stepVisits and maxVisits apply", async () => {
+    const wf = makeWorkflow({ writeMaxVisits: 2 })
+    const init = await validateInitialState(State, { id: "a1" })
+    const m0 = createInitialMachineState(wf, init, { startAt: "write" })
+
+    const wait1 = reduceStepOutcome(
+      wf,
+      m0,
+      {
+        kind: "directive",
+        directive: { kind: "wait", signal: "retry_write", timeoutMs: 5_000, onTimeout: "fail" },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    ).machine
+
+    const reentered = reduceSignalReceived(
+      wf,
+      wait1,
+      { name: "retry_write", data: { rev: 2 }, nextState: init, patches: [], goto: "write" },
+      TS
+    )
+    expect(reentered.machine.status).toBe("running")
+    expect(reentered.machine.currentStep).toBe("write")
+    expect(reentered.machine.visit).toBe(2)
+    expect(reentered.machine.stepVisits.write).toBe(2)
+    expect(reentered.machine.waitEpoch).toBe(0)
+    expect(reentered.machine.signalData).toEqual({ rev: 2 })
+
+    const wait2 = reduceStepOutcome(
+      wf,
+      reentered.machine,
+      {
+        kind: "directive",
+        directive: { kind: "wait", signal: "retry_write", timeoutMs: 5_000, onTimeout: "fail" },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    ).machine
+
+    const capped = reduceSignalReceived(
+      wf,
+      wait2,
+      { name: "retry_write", data: { rev: 3 }, nextState: init, patches: [], goto: "write" },
+      TS
+    )
+    expect(capped.machine.status).toBe("failed")
+    expect(capped.machine.error).toMatchObject({ code: "cycle_limit_exceeded", stepId: "write" })
+  })
+
+  it("rejects out-of-range wait timeoutMs and non-JSON wait/onExhausted meta cleanly", async () => {
+    const wf = makeWorkflow()
+    const init = await validateInitialState(State, { id: "a1" })
+    const m = createInitialMachineState(wf, init)
+
+    const badTimeout = reduceStepOutcome(
+      wf,
+      m,
+      {
+        kind: "directive",
+        directive: { kind: "wait", signal: "go", timeoutMs: MAX_WAIT_TIMEOUT_MS + 1, onTimeout: "fail" },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(badTimeout.machine.status).toBe("failed")
+    expect(badTimeout.machine.error?.code).toBe("invalid_directive")
+
+    const badWaitMeta = reduceStepOutcome(
+      wf,
+      m,
+      {
+        kind: "directive",
+        directive: {
+          kind: "wait",
+          signal: "go",
+          meta: { at: new Date() },
+          timeoutMs: 5_000,
+          onTimeout: "fail",
+        },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(badWaitMeta.machine.status).toBe("failed")
+    expect(badWaitMeta.machine.error?.code).toBe("state_not_serializable")
+
+    const badExhaustedWf = makeWorkflow({
+      writeMaxAttempts: 1,
+      onExhausted: { waitFor: "help", meta: { fn: () => {} } },
+    })
+    const badExhausted = reduceStepOutcome(
+      badExhaustedWf,
+      createInitialMachineState(badExhaustedWf, init, { startAt: "write" }),
+      {
+        kind: "directive",
+        directive: { kind: "retry", note: null, delayMs: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(badExhausted.machine.status).toBe("failed")
+    expect(badExhausted.machine.error?.code).toBe("state_not_serializable")
   })
 })

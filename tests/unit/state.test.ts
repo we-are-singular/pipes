@@ -131,6 +131,112 @@ describe("core/state", () => {
     const obj: Record<string, unknown> = { id: "a1" }
     obj.self = obj
     expect(() => assertJsonSerializable(obj)).toThrow(NonRetriableError)
+
+    const cyclicArr: unknown[] = [1]
+    cyclicArr.push(cyclicArr)
+    expect(() => assertJsonSerializable({ items: cyclicArr })).toThrow(NonRetriableError)
+
     expect(() => assertJsonSerializable(null as unknown as Record<string, unknown>)).toThrow(NonRetriableError)
+  })
+
+  it("allows aliased non-circular object and array references", async () => {
+    const sharedAddress = { city: "Lisbon", zip: "1000-001" }
+    const sharedTags = ["news", "metro"]
+    const normalized = assertJsonSerializable({
+      home: sharedAddress,
+      office: sharedAddress,
+      primaryTags: sharedTags,
+      backupTags: sharedTags,
+    })
+    expect(normalized).toEqual({
+      home: { city: "Lisbon", zip: "1000-001" },
+      office: { city: "Lisbon", zip: "1000-001" },
+      primaryTags: ["news", "metro"],
+      backupTags: ["news", "metro"],
+    })
+
+    const initial = await validateInitialState(ArticleState, { id: "a1" })
+    const patched = await applyStatePatch({
+      currentState: initial,
+      patch: { tags: sharedTags },
+      schema: ArticleState,
+    })
+    expect(patched.state.tags).toEqual(["news", "metro"])
+  })
+
+  it("rejects sparse array holes as undefined array elements", () => {
+    // oxlint-disable-next-line no-sparse-arrays
+    const sparse = [1, , 3]
+    try {
+      assertJsonSerializable({ items: sparse })
+      expect.unreachable("expected assertJsonSerializable to reject sparse array")
+    } catch (err) {
+      expect(err).toBeInstanceOf(NonRetriableError)
+      expect((err as NonRetriableError).code).toBe("state_not_serializable")
+      expect((err as NonRetriableError).details).toEqual({ path: "$.items[1]" })
+    }
+
+    const emptySlots = new Array<number>(2)
+    try {
+      assertJsonSerializable({ items: emptySlots })
+      expect.unreachable("expected assertJsonSerializable to reject empty array slots")
+    } catch (err) {
+      expect(err).toBeInstanceOf(NonRetriableError)
+      expect((err as NonRetriableError).code).toBe("state_not_serializable")
+      expect((err as NonRetriableError).details).toEqual({ path: "$.items[0]" })
+    }
+  })
+
+  it("preserves own __proto__ keys without altering object prototypes", async () => {
+    const raw = JSON.parse('{"id":"a1","__proto__":{"polluted":true}}') as Record<string, unknown>
+    const normalized = assertJsonSerializable(raw)
+
+    expect(Object.getPrototypeOf(normalized)).toBe(Object.prototype)
+    expect("polluted" in normalized).toBe(false)
+    expect(Object.hasOwn(normalized, "__proto__")).toBe(true)
+    expect(Object.getOwnPropertyDescriptor(normalized, "__proto__")?.value).toEqual({ polluted: true })
+
+    // Verify applyStatePatch and schema-transform reconciliation keep prototypes intact too.
+    const passthroughWithDefault: StandardSchemaV1<unknown, Record<string, unknown>> = {
+      "~standard": {
+        version: 1,
+        vendor: "test-proto",
+        validate(value) {
+          const obj = value as Record<string, unknown>
+          const out: Record<string, unknown> = {}
+          for (const [k, v] of Object.entries(obj)) {
+            Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true })
+          }
+          out.reconciled = true
+          return { value: out }
+        },
+      },
+    }
+
+    const initial = await validateInitialState(passthroughWithDefault, { id: "a1" })
+    const patch = JSON.parse('{"__proto__":{"polluted":true},"nested":{"__proto__":{"innerPolluted":true}}}') as Record<
+      string,
+      unknown
+    >
+    const applied = await applyStatePatch({
+      currentState: initial,
+      patch,
+      schema: passthroughWithDefault,
+    })
+
+    expect(Object.getPrototypeOf(applied.state)).toBe(Object.prototype)
+    expect("polluted" in applied.state).toBe(false)
+    expect(Object.hasOwn(applied.state, "__proto__")).toBe(true)
+    expect(Object.getOwnPropertyDescriptor(applied.state, "__proto__")?.value).toEqual({ polluted: true })
+
+    const nested = applied.state.nested as Record<string, unknown>
+    expect(Object.getPrototypeOf(nested)).toBe(Object.prototype)
+    expect("innerPolluted" in nested).toBe(false)
+    expect(Object.hasOwn(nested, "__proto__")).toBe(true)
+
+    const replayed = applyPatches(initial, applied.patches)
+    expect(Object.getPrototypeOf(replayed)).toBe(Object.prototype)
+    expect("polluted" in replayed).toBe(false)
+    expect(Object.hasOwn(replayed, "__proto__")).toBe(true)
   })
 })

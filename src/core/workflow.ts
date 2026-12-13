@@ -3,6 +3,8 @@ import type { BrandedPipeDirective } from "./directives.js"
 import { PipeError } from "./errors.js"
 import {
   defineStep,
+  normalizeExhaustedPolicy,
+  validateSignalSchemas,
   validateStepConfig,
   type BoundDefineStep,
   type DecidedStepConfig,
@@ -11,7 +13,14 @@ import {
   type StepBaseConfig,
   type StepDefinition,
 } from "./step.js"
-import type { DeepReadonly, ExhaustedPolicy, WorkflowGraph, WorkflowGraphEdge, WorkflowGraphNode } from "./types.js"
+import type {
+  DeepReadonly,
+  ExhaustedPolicy,
+  SignalSchemas,
+  WorkflowGraph,
+  WorkflowGraphEdge,
+  WorkflowGraphNode,
+} from "./types.js"
 
 const WORKFLOW_ID_RE = /^[a-z0-9][a-z0-9._-]{0,119}$/i
 
@@ -38,6 +47,8 @@ export interface WorkflowSpecOptions<
   readonly maxTransitions?: number
   /** Optional entity lock key derived from initial state to serialize concurrent runs per entity. */
   readonly concurrencyKey?: (state: DeepReadonly<TState>) => string | null
+  /** Declarative signal payload schemas keyed by signal name, validated deterministically on any worker node. */
+  readonly signals?: SignalSchemas
   readonly defaults?: Partial<WorkflowDefaults<TStepIds[number]>>
   readonly meta?: Readonly<Record<string, unknown>>
 }
@@ -53,6 +64,7 @@ export interface WorkflowSpec<
   readonly steps: TStepIds
   readonly maxTransitions: number
   readonly concurrencyKey?: (state: DeepReadonly<TState>) => string | null
+  readonly signals?: SignalSchemas
   readonly defaults: WorkflowDefaults<TStepIds[number]>
   readonly meta?: Readonly<Record<string, unknown>>
   toGraph(): WorkflowGraph
@@ -66,6 +78,14 @@ export interface WorkflowDefinition<
 > extends WorkflowSpec<TState, TStepIds> {
   readonly stepMap: Readonly<Record<TStepIds[number], StepDefinition<TState, TAppCtx, TStepIds[number], unknown>>>
 }
+
+/**
+ * Any `WorkflowSpec`, whatever its state type and step ids. The state type only appears in
+ * contravariant positions (`concurrencyKey`), so a concrete spec is not assignable to the defaulted
+ * `WorkflowSpec`, and erasing it takes `any`.
+ */
+// oxlint-disable-next-line typescript/no-explicit-any
+export type AnyWorkflowSpec = WorkflowSpec<any, any>
 
 type MissingSteps<Declared extends string, Provided extends string> = Exclude<Declared, Provided>
 
@@ -188,7 +208,7 @@ export function definePipeWorkflowSpec<
   const defaults: WorkflowDefaults<TStepIds[number]> = {
     maxAttempts: options.defaults?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
     maxVisits: options.defaults?.maxVisits ?? DEFAULT_MAX_VISITS,
-    onExhausted: options.defaults?.onExhausted ?? "fail",
+    onExhausted: normalizeExhaustedPolicy(options.defaults?.onExhausted) ?? "fail",
   }
   if (!Number.isInteger(defaults.maxAttempts) || defaults.maxAttempts < 1) {
     throw defError(`Workflow "${options.id}" defaults.maxAttempts must be a positive integer.`)
@@ -197,6 +217,7 @@ export function definePipeWorkflowSpec<
     throw defError(`Workflow "${options.id}" defaults.maxVisits must be a positive integer.`)
   }
   validateExhaustedPolicy(defaults.onExhausted, stepSet, `Workflow "${options.id}" defaults`)
+  validateSignalSchemas(options.signals, `Workflow "${options.id}"`)
 
   const steps = [...options.steps] as unknown as TStepIds
   const baseSpec: WorkflowSpec<TState, TStepIds> = {
@@ -206,6 +227,7 @@ export function definePipeWorkflowSpec<
     steps,
     maxTransitions,
     ...(options.concurrencyKey ? { concurrencyKey: options.concurrencyKey } : {}),
+    ...(options.signals ? { signals: { ...options.signals } } : {}),
     defaults,
     ...(options.meta ? { meta: { ...options.meta } } : {}),
     toGraph: () => buildWorkflowGraph({ id: options.id, version, maxTransitions, steps, meta: options.meta }),
@@ -215,16 +237,21 @@ export function definePipeWorkflowSpec<
     ...baseSpec,
     step(id: TStepIds[number], config: Record<string, unknown>) {
       if (!stepSet.has(id)) throw defError(`Step "${id}" is not declared in workflow "${options.id}".`)
-      const fullConfig = { ...config, id } as unknown as StepDefinition<
+      const rawConfig = { ...config, id } as unknown as StepDefinition<
         TState,
         TAppCtx,
         TStepIds[number],
         unknown,
         typeof id
       >
-      validateStepConfig(id, fullConfig)
-      validateExhaustedPolicy(fullConfig.onExhausted, stepSet, `Step "${id}" in workflow "${options.id}"`)
-      return fullConfig
+      validateStepConfig(id, rawConfig)
+      validateExhaustedPolicy(rawConfig.onExhausted, stepSet, `Step "${id}" in workflow "${options.id}"`)
+      return {
+        ...rawConfig,
+        ...(rawConfig.onExhausted !== undefined
+          ? { onExhausted: normalizeExhaustedPolicy(rawConfig.onExhausted) }
+          : {}),
+      }
     },
     build(providedSteps: readonly StepDefinition<TState, TAppCtx, TStepIds[number], unknown, TStepIds[number]>[]) {
       const provided = new Map<string, StepDefinition<TState, TAppCtx, TStepIds[number], unknown>>()
@@ -233,7 +260,10 @@ export function definePipeWorkflowSpec<
         if (provided.has(step.id)) throw defError(`Duplicate step "${step.id}" in workflow "${options.id}".build().`)
         validateStepConfig(step.id, step)
         validateExhaustedPolicy(step.onExhausted, stepSet, `Step "${step.id}" in workflow "${options.id}"`)
-        provided.set(step.id, { ...step })
+        provided.set(step.id, {
+          ...step,
+          ...(step.onExhausted !== undefined ? { onExhausted: normalizeExhaustedPolicy(step.onExhausted) } : {}),
+        })
       }
       const missing = steps.filter(id => !provided.has(id))
       if (missing.length > 0) {
@@ -268,6 +298,7 @@ export interface InlineWorkflowOptions<
   readonly steps: TSteps
   readonly maxTransitions?: number
   readonly concurrencyKey?: (state: DeepReadonly<TState>) => string | null
+  readonly signals?: SignalSchemas
   readonly defaults?: Partial<WorkflowDefaults<TSteps[number]["id"]>>
   readonly meta?: Readonly<Record<string, unknown>>
 }

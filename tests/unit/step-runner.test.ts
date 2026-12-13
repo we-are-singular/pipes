@@ -197,4 +197,45 @@ describe("core/step-runner", () => {
       error: { code: "step_timeout", retryable: true },
     })
   })
+
+  it("fails immediately without infra_retry on invalid directive arguments or non-JSON wait meta", async () => {
+    const pipes = createPipes()
+    const wf = pipes.workflow({
+      id: "directive-errors",
+      state: State,
+      steps: ["badRetry", "badWaitTimeout", "badSleep", "badMeta"] as const,
+    })
+    const retryPolicy = { maximumAttempts: 3, initialIntervalMs: 100 }
+    const badRetry = wf.step("badRetry", { retryPolicy, run: ({ retry }) => retry({ delayMs: -1 }) })
+    const badWaitTimeout = wf.step("badWaitTimeout", {
+      retryPolicy,
+      run: ({ waitFor }) => waitFor("approval", { timeoutMs: 1e16 }),
+    })
+    const badSleep = wf.step("badSleep", { retryPolicy, run: ({ sleep }) => sleep(-10) })
+    const badMeta = wf.step("badMeta", {
+      retryPolicy,
+      run: ({ waitFor }) => waitFor("approval", { meta: { at: new Date() } }),
+    })
+    const built = wf.build([badRetry, badWaitTimeout, badSleep, badMeta])
+    const init = await validateInitialState(State, { id: "r1" })
+
+    for (const [step, expectedCode] of [
+      [badRetry, "invalid_directive"],
+      [badWaitTimeout, "invalid_directive"],
+      [badSleep, "invalid_directive"],
+      [badMeta, "state_not_serializable"],
+    ] as const) {
+      const outcome = await executeStepAttempt({
+        workflow: built,
+        step,
+        machine: createInitialMachineState(built, init, { startAt: step.id }),
+        runId: "run_1",
+        externalKey: null,
+        ctx: {},
+        logger: createNoopLogger(),
+        signal: new AbortController().signal,
+      })
+      expect(outcome).toMatchObject({ kind: "failed", error: { code: expectedCode, retryable: false } })
+    }
+  })
 })
