@@ -40,7 +40,7 @@ export interface PipeClient {
 | `listHistory(runId, page?)` | `Page<`[`TransitionRecord`](/docs/reference/models/#transitionrecord)`>` | Throws `run_not_found` (`404`) if missing. Ordered by `seq` ascending. |
 | `signal(runId, name, data?, options?)` | [`SignalReceipt`](#option-and-return-types) | Buffers durably, attempts immediate delivery for up to `200 ms`, and returns `status: "delivered"` (`delivered: true`) if the run woke immediately; otherwise leaves it `"pending"` (`delivered: false`). Throws `run_finished` (`410`) on terminal runs, except idempotent replays of an already-recorded key (which return the original outcome with `duplicate: true`; differing content throws `409 idempotency_conflict`). |
 | `cancel(runId)` | [`PipeRun`](/docs/reference/models/#piperun) | Durably transitions an active run to `"canceled"`, notifies active workers (locally and over PostgreSQL `LISTEN`/`NOTIFY` when enabled), and emits [`"workflow:cancel"`](/docs/reference/hooks/#split-node-cancel-behavior). Idempotent if already `"canceled"`; throws `run_finished` (`409`) if `"completed"` or `"failed"`. |
-| `retry(runId, options?)` | [`PipeRun`](/docs/reference/models/#piperun) | Creates a new run with `retriedFromRunId: runId`, cloning `source.state` (optionally patched) and `source.externalKey` from a `"failed"` or `"canceled"` run (throws `409 run_not_retryable` for active or `"completed"` runs). In-process, omitting `startAt` defaults to `source.currentStep` (`startAt: null` starts from `steps[0]`). |
+| `retry(runId, options?)` | [`PipeRun`](/docs/reference/models/#piperun) | Creates a new run with `retriedFromRunId: runId`, cloning `source.state` (optionally patched) and `source.externalKey` from a `"failed"` or `"canceled"` run (throws `409 run_not_retryable` for active or `"completed"` runs). Omitting `startAt` defaults to `source.currentStep` (`startAt: null` starts from `steps[0]`, and `startAt: "<stepId>"` starts at that step) across both in-process and HTTP clients. |
 | `waitForRun(runId, options?)` | [`PipeRun`](/docs/reference/models/#piperun) | Polls until `options.until(run)` returns `true`, or until `status` is `"completed"`, `"failed"`, or `"canceled"` when `until` is omitted. Throws [`PipeError`](/docs/reference/errors/#pipeerror) (`run_wait_timeout`, `details: { runId, timeoutMs, status }`) when the deadline expires. |
 
 <Aside type="caution" title="Important trigger, signal, and retry caveats">
@@ -48,7 +48,6 @@ export interface PipeClient {
   - **Plain-object patches only (`signal` and `retry`):** `SignalOptions.patch` and `RetryOptions.patch` accept plain objects (`Record<string, unknown>`) only — Immer draft callbacks `(draft) => ...` are not supported outside step handlers.
   - **`undefined` values in patches:** `client.signal(..., { patch: { key: undefined } })` strips `undefined` properties during JSON serialization before storage, so a signal patch **cannot delete keys**. By contrast, in-process `client.retry(runId, { patch: { key: undefined } })` applies the patch immediately, which **deletes** `key` (subject to `workflow.state` validation). Over HTTP, `JSON.stringify` drops `undefined` keys before sending.
   - **Signal name trimming asymmetry:** [`waitFor(signal)`](/docs/reference/directives/#stephelpers) trims leading and trailing whitespace, whereas `client.signal(runId, name, ...)` does **not** trim `name`. Sending `" approve "` when a step waits on `"approve"` buffers without waking the run.
-  - **HTTP `retry()` `startAt` default:** Over HTTP ([`POST /v1/runs/:runId/retry`](/docs/reference/http-endpoints/#12-post-runsrunidretry)), omitting `startAt` restarts at the **first step** (`steps[0]`), whereas in-process `PipeClient.retry(runId)` defaults `undefined` to `source.currentStep`. Pass an explicit `startAt` when calling `retry()` through `createHttpPipeClient` to control the starting step.
 </Aside>
 
 ## Workflow inspection types
@@ -117,7 +116,7 @@ export interface SignalReceipt {
 }
 
 export interface RetryOptions {
-  /** Step the new run starts at (default in-process: source run's currentStep). */
+  /** Step the new run starts at (default: source run's currentStep; pass null to restart from steps[0]). */
   readonly startAt?: string | null
   /** Plain JSON object applied to the source run's final state before the new run starts. */
   readonly patch?: Record<string, unknown>

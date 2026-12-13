@@ -2,7 +2,7 @@ import type { StarlightUserConfig } from "@astrojs/starlight/types"
 
 /**
  * Four top-level Starlight documentation areas rendered by DocsSidebar's area switcher:
- * Learn, Adapters, Cookbook, and Reference (40 documentation slugs).
+ * Learn, Adapters, Cookbook, and Reference (41 documentation slugs).
  */
 export const docsSidebar: NonNullable<StarlightUserConfig["sidebar"]> = [
   {
@@ -15,6 +15,7 @@ export const docsSidebar: NonNullable<StarlightUserConfig["sidebar"]> = [
           { label: "Quick Start", slug: "docs/getting-started" },
           { label: "Recommended project layout", slug: "docs/project-layout" },
           { label: "FAQ", slug: "docs/faq" },
+          { label: "Changelog", slug: "docs/changelog" },
         ],
       },
       {

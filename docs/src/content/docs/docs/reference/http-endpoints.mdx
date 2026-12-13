@@ -290,7 +290,7 @@ Creates a new run (`retriedFromRunId: runId`) from a `"failed"` or `"canceled"` 
     "note": "Manual operator retry"
   }
   ```
-- **`startAt` over HTTP:** Omitting `startAt` (or sending `startAt: null`) over HTTP starts the new run from the **first step** (`steps[0]`), unlike in-process [`PipeClient.retry(runId)`](/docs/reference/pipe-client/#method-semantics) where `undefined` defaults to `source.currentStep`. Pass an explicit `startAt` when resuming at a specific step.
+- **`startAt` semantics:** Omitting `startAt` resumes at `source.currentStep` (matching in-process [`PipeClient.retry(runId)`](/docs/reference/pipe-client/#method-semantics)); sending `startAt: null` restarts from the first step (`steps[0]`); sending `startAt: "<stepId>"` starts at that step.
 - **Status:**
   - `201` — new run created
   - `400` — `invalid_request`, [`state_validation_failed`](/docs/reference/errors/#step-and-run-execution-errors), [`state_not_serializable`](/docs/reference/errors/#step-and-run-execution-errors)

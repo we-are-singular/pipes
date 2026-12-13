@@ -1,4 +1,4 @@
-export const DEFAULT_SITE_URL = "https://we-are-singular.github.io"
+export const DEFAULT_SITE_URL = "https://pipes.we-are-singular.com"
 
 export const siteMeta = {
   name: "Pipes — Durable TypeScript Workflows",
@@ -28,7 +28,7 @@ export const siteMeta = {
 export const siteMetadata = siteMeta
 
 /**
- * Authoritative ordering of all 40 documentation slugs across the four sidebar areas
+ * Authoritative ordering of all 41 documentation slugs across the four sidebar areas
  * (Learn -> Adapters -> Cookbook -> Reference), used by `/llms.txt` and `/docs/llms.txt`.
  */
 export const sectionOrder = [
@@ -37,6 +37,7 @@ export const sectionOrder = [
   "docs/getting-started",
   "docs/project-layout",
   "docs/faq",
+  "docs/changelog",
   // Learn — Core concepts
   "docs/concepts",
   "docs/workflows-and-state",

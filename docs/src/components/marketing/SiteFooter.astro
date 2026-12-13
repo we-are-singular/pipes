@@ -39,6 +39,13 @@ const { homeHref = withBase() } = Astro.props
       >
         GitHub
       </a>
+      <span aria-hidden="true">·</span>
+      <a
+        href={withBase("docs/changelog/")}
+        class="font-semibold text-[var(--home-ink)] no-underline hover:underline hover:underline-offset-4"
+      >
+        Changelog
+      </a>
     </p>
   </div>
 </footer>
