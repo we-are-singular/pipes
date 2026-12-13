@@ -109,8 +109,10 @@ export function createPipeRouter({ client, logger, maxBodyBytes, ready }: PipeRo
   app.post("/runs/:runId/cancel", async c => ok(await client.cancel(c.req.param("runId"))))
   app.post("/runs/:runId/retry", async c => {
     const body = await readJsonObject(c.req.raw)
+    // Preserve `undefined` (resume `source.currentStep`) vs `null` (restart at `steps[0]`).
+    const startAt = body.startAt === null ? null : optionalString(body.startAt, "startAt")
     const run = await client.retry(c.req.param("runId"), {
-      startAt: optionalString(body.startAt, "startAt") ?? null,
+      startAt,
       patch: optionalObject(body.patch, "patch"),
       note: optionalString(body.note, "note"),
     })

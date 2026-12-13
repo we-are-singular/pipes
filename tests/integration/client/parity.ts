@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { AnyWorkflowDefinition, PipeClient, PipeRun } from "../../../src/index.js"
+import { z } from "zod"
+import {
+  createPipes,
+  NonRetriableError,
+  type AnyWorkflowDefinition,
+  type PipeClient,
+  type PipeRun,
+} from "../../../src/index.js"
 import { workerWorkflows } from "../http/helpers.js"
 import { waitForStatus } from "../runtime/helpers.js"
 
@@ -28,6 +35,29 @@ async function rejection(promise: Promise<unknown>): Promise<unknown> {
 /** True while the run is going: the only time it can be canceled, or refused a retry. */
 const running = (run: PipeRun): boolean => run.status === "running"
 
+/** A 2-step workflow where step 1 succeeds and step 2 fails, to verify retry `startAt` semantics. */
+function stagedFailingWorkflow(): AnyWorkflowDefinition<any> {
+  const pipes = createPipes()
+  const staged = pipes.workflow({
+    id: "staged",
+    state: z.object({ prepared: z.number().int().default(0) }),
+    steps: ["prepare", "charge"] as const,
+  })
+  return staged.build([
+    staged.step("prepare", {
+      run: ({ next }) =>
+        next(draft => {
+          draft.prepared += 1
+        }),
+    }),
+    staged.step("charge", {
+      run: () => {
+        throw new NonRetriableError("Charge failed.", { code: "charge_failed" })
+      },
+    }),
+  ])
+}
+
 /**
  * Everything a `PipeClient` must do, stated once and run against every transport: in process, over the
  * Node adapter, and over Fastify. A client is a client, wherever the worker is.
@@ -37,7 +67,7 @@ export function defineClientParitySuite(harness: ClientHarness): void {
     let client: PipeClient
 
     beforeEach(async () => {
-      client = await harness.open(workerWorkflows())
+      client = await harness.open([...workerWorkflows(), stagedFailingWorkflow()])
     })
 
     afterEach(async () => {
@@ -52,6 +82,7 @@ export function defineClientParitySuite(harness: ClientHarness): void {
         ["gated", ["gate"]],
         ["failing", ["boom"]],
         ["holder", ["hold"]],
+        ["staged", ["prepare", "charge"]],
       ])
       expect(listed[0]?.graph.steps.map(step => step.id)).toEqual(["count", "record"])
 
@@ -310,6 +341,73 @@ export function defineClientParitySuite(harness: ClientHarness): void {
         name: "PipeError",
         code: "run_not_found",
         status: 404,
+      })
+    })
+
+    it("retries a multi-step failed run at currentStep when startAt is omitted, steps[0] on null, or a named step", async () => {
+      const failed = (await client.trigger("staged", { state: {} })).run
+      expect(await client.waitForRun(failed.id)).toMatchObject({
+        status: "failed",
+        currentStep: "charge",
+        state: { prepared: 1 },
+        error: { code: "charge_failed", stepId: "charge", retryable: false },
+      })
+
+      // Omitted startAt resumes at the failed step (`source.currentStep`), without re-running step 1.
+      const resumed = await client.retry(failed.id)
+      expect(resumed).toMatchObject({
+        status: "pending",
+        retriedFromRunId: failed.id,
+        currentStep: "charge",
+        state: { prepared: 1 },
+      })
+      expect(await client.waitForRun(resumed.id)).toMatchObject({
+        status: "failed",
+        currentStep: "charge",
+        state: { prepared: 1 },
+      })
+      expect((await client.listSteps(resumed.id)).data.map(step => step.stepId)).toEqual(["charge"])
+
+      // Explicit `startAt: null` restarts from `steps[0]`.
+      const restarted = await client.retry(failed.id, { startAt: null })
+      expect(restarted).toMatchObject({
+        status: "pending",
+        retriedFromRunId: failed.id,
+        currentStep: "prepare",
+        state: { prepared: 1 },
+      })
+      expect(await client.waitForRun(restarted.id)).toMatchObject({
+        status: "failed",
+        currentStep: "charge",
+        state: { prepared: 2 },
+      })
+      expect((await client.listSteps(restarted.id)).data.map(step => step.stepId)).toEqual(["prepare", "charge"])
+
+      // Explicit named step starts at that step.
+      const explicit = await client.retry(failed.id, { startAt: "prepare" })
+      expect(explicit).toMatchObject({
+        status: "pending",
+        retriedFromRunId: failed.id,
+        currentStep: "prepare",
+        state: { prepared: 1 },
+      })
+      expect(await client.waitForRun(explicit.id)).toMatchObject({
+        status: "failed",
+        currentStep: "charge",
+        state: { prepared: 2 },
+      })
+      expect((await client.listSteps(explicit.id)).data.map(step => step.stepId)).toEqual(["prepare", "charge"])
+
+      // Invalid startAt values are rejected.
+      expect(await rejection(client.retry(failed.id, { startAt: "" }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
+      expect(await rejection(client.retry(failed.id, { startAt: "nowhere" }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
       })
     })
 

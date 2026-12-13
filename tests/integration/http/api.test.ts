@@ -1,7 +1,15 @@
 import { createLogger } from "@we-are-singular/logger"
 import { createServer as createNetServer } from "node:net"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { PipeApi, PipeServer, type PipeClient } from "../../../src/index.js"
+import { z } from "zod"
+import {
+  createPipes,
+  NonRetriableError,
+  PipeApi,
+  PipeServer,
+  type AnyWorkflowDefinition,
+  type PipeClient,
+} from "../../../src/index.js"
 import { pollUntil, tempSqliteFile } from "../runtime/helpers.js"
 import { apiSpecs, AUTH, bearer, json, post, TOKEN, workerWorkflows } from "./helpers.js"
 
@@ -33,9 +41,12 @@ describe("http/PipeApi", () => {
     worker = null
   })
 
-  async function startWorker(database?: string): Promise<PipeServer<any>> {
+  async function startWorker(
+    database?: string,
+    workflows: readonly AnyWorkflowDefinition<any>[] = workerWorkflows()
+  ): Promise<PipeServer<any>> {
     worker = new PipeServer<any>({
-      workflows: workerWorkflows(),
+      workflows,
       ...(database === undefined ? {} : { database: { sqlite: database } }),
       logger: { level: "silent" },
     })
@@ -567,6 +578,114 @@ describe("http/PipeApi", () => {
       expect(badRetry.status).toBe(400)
       expect(badRetry.body.error.code).toBe("state_validation_failed")
       expect((await call(`/v1/runs/missing/retry`)).status).toBe(404)
+    })
+
+    it("preserves three-way startAt semantics on POST /v1/runs/:runId/retry", async () => {
+      const pipes = createPipes()
+      const staged = pipes.workflow({
+        id: "staged",
+        state: z.object({ prepared: z.number().int().default(0) }),
+        steps: ["prepare", "charge"] as const,
+      })
+      const stagedWorkflow = staged.build([
+        staged.step("prepare", {
+          run: ({ next }) =>
+            next(draft => {
+              draft.prepared += 1
+            }),
+        }),
+        staged.step("charge", {
+          run: () => {
+            throw new NonRetriableError("Charge failed.", { code: "charge_failed" })
+          },
+        }),
+      ])
+      const api = apiWithBearer(await startWorker(undefined, [...workerWorkflows(), stagedWorkflow]))
+      const call = async (path: string, body?: unknown) => {
+        const response = await api.request(path, post(body, bearer()))
+        return { status: response.status, body: await json(response) }
+      }
+
+      const failedId = (await trigger(api, "staged", { state: {} })).body.data.id
+      expect(await waitForRun(api, failedId, terminal)).toMatchObject({
+        status: "failed",
+        currentStep: "charge",
+        state: { prepared: 1 },
+      })
+
+      // Empty `{}` body omits `startAt` and resumes at `source.currentStep` ("charge").
+      const resumed = await call(`/v1/runs/${failedId}/retry`, {})
+      expect(resumed.status).toBe(201)
+      expect(resumed.body.data).toMatchObject({
+        status: "pending",
+        retriedFromRunId: failedId,
+        currentStep: "charge",
+        state: { prepared: 1 },
+      })
+      expect(await waitForRun(api, resumed.body.data.id, terminal)).toMatchObject({
+        status: "failed",
+        currentStep: "charge",
+        state: { prepared: 1 },
+      })
+
+      // Omitted body behaves identically to `{}` and resumes at `source.currentStep`.
+      const resumedNoBody = await call(`/v1/runs/${failedId}/retry`)
+      expect(resumedNoBody.status).toBe(201)
+      expect(resumedNoBody.body.data).toMatchObject({
+        status: "pending",
+        retriedFromRunId: failedId,
+        currentStep: "charge",
+        state: { prepared: 1 },
+      })
+      expect(await waitForRun(api, resumedNoBody.body.data.id, terminal)).toMatchObject({
+        status: "failed",
+        currentStep: "charge",
+        state: { prepared: 1 },
+      })
+
+      // Explicit `startAt: null` restarts at `steps[0]` ("prepare").
+      const restarted = await call(`/v1/runs/${failedId}/retry`, { startAt: null })
+      expect(restarted.status).toBe(201)
+      expect(restarted.body.data).toMatchObject({
+        status: "pending",
+        retriedFromRunId: failedId,
+        currentStep: "prepare",
+        state: { prepared: 1 },
+      })
+      expect(await waitForRun(api, restarted.body.data.id, terminal)).toMatchObject({
+        status: "failed",
+        currentStep: "charge",
+        state: { prepared: 2 },
+      })
+
+      // Explicit `startAt: "prepare"` starts at that step.
+      const explicit = await call(`/v1/runs/${failedId}/retry`, { startAt: "prepare" })
+      expect(explicit.status).toBe(201)
+      expect(explicit.body.data).toMatchObject({
+        status: "pending",
+        retriedFromRunId: failedId,
+        currentStep: "prepare",
+        state: { prepared: 1 },
+      })
+      expect(await waitForRun(api, explicit.body.data.id, terminal)).toMatchObject({
+        status: "failed",
+        currentStep: "charge",
+        state: { prepared: 2 },
+      })
+
+      // Invalid `startAt` values return 400 `invalid_request`.
+      const nonString = await call(`/v1/runs/${failedId}/retry`, { startAt: 123 })
+      expect(nonString.status).toBe(400)
+      expect(nonString.body.error).toMatchObject({
+        code: "invalid_request",
+        message: '"startAt" must be a string.',
+      })
+      const emptyString = await call(`/v1/runs/${failedId}/retry`, { startAt: "" })
+      expect(emptyString.status).toBe(400)
+      expect(emptyString.body.error.code).toBe("invalid_request")
+      const unknownStep = await call(`/v1/runs/${failedId}/retry`, { startAt: "nowhere" })
+      expect(unknownStep.status).toBe(400)
+      expect(unknownStep.body.error.code).toBe("invalid_request")
     })
 
     it("answers an unknown route with 404 and an unexpected failure with an opaque 500", async () => {
