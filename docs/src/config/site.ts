@@ -1,4 +1,4 @@
-export const DEFAULT_SITE_URL = "https://pipes.we-are-singular.com"
+export const DEFAULT_SITE_URL = "https://pipes.wearesingular.com"
 
 export const siteMeta = {
   name: "Pipes — Durable TypeScript Workflows",

@@ -63,7 +63,7 @@ jobs:
           elif [ -n "$PAGES_ORIGIN" ]; then
             site_url="$PAGES_ORIGIN"
           else
-            site_url="https://pipes.we-are-singular.com"
+            site_url="https://pipes.wearesingular.com"
           fi
 
           if [ -n "$DOCS_SITE_BASE" ]; then

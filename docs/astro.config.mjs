@@ -11,7 +11,7 @@ import remarkBasePath from "./src/plugins/remark-base-path.mjs"
 import { sitemapAliasPlugin } from "./src/plugins/sitemap-alias.mjs"
 
 const base = process.env.SITE_BASE ?? "/"
-const site = (process.env.SITE_URL ?? "https://pipes.we-are-singular.com").replace(/\/$/, "")
+const site = (process.env.SITE_URL ?? "https://pipes.wearesingular.com").replace(/\/$/, "")
 
 export default defineConfig({
   base,
