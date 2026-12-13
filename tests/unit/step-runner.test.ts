@@ -1,7 +1,7 @@
 import { createNoopLogger } from "@we-are-singular/logger"
 import { describe, expect, it } from "vitest"
 import { z } from "zod"
-import { createInitialMachineState } from "../../src/core/reducer.js"
+import { createInitialMachineState, reduceStepOutcome, reduceWaitTimeout } from "../../src/core/reducer.js"
 import { validateInitialState } from "../../src/core/state.js"
 import { executeStepAttempt, type StepAbortReason } from "../../src/core/step-runner.js"
 import { NonRetriableError, createPipes } from "../../src/index.js"
@@ -237,5 +237,72 @@ describe("core/step-runner", () => {
       })
       expect(outcome).toMatchObject({ kind: "failed", error: { code: expectedCode, retryable: false } })
     }
+  })
+
+  it("threads timedOutSignal into both step.run() and step.decide()", async () => {
+    const pipes = createPipes()
+    const wf = pipes.workflow({ id: "timeout-ctx", state: State, steps: ["gate"] as const })
+    const observed: {
+      phase: "run" | "decide"
+      signalName: string | null
+      timedOutSignal: string | null
+    }[] = []
+    const gate = wf.step("gate", {
+      run: ({ signalName, timedOutSignal }) => {
+        observed.push({ phase: "run", signalName, timedOutSignal })
+        return { timedOut: timedOutSignal !== null }
+      },
+      decide: ({ output, signalName, timedOutSignal, next }) => {
+        observed.push({ phase: "decide", signalName, timedOutSignal })
+        return next({ note: output.timedOut ? `timed_out:${timedOutSignal}` : "fresh" })
+      },
+    })
+    const built = wf.build([gate])
+    const init = await validateInitialState(State, { id: "r1" })
+    const initialMachine = createInitialMachineState(built, init)
+
+    const initialOutcome = await executeStepAttempt({
+      workflow: built,
+      step: gate,
+      machine: initialMachine,
+      runId: "run_1",
+      externalKey: null,
+      ctx: {},
+      logger: createNoopLogger(),
+      signal: new AbortController().signal,
+    })
+    expect(initialOutcome).toMatchObject({ kind: "directive", state: { note: "fresh" } })
+
+    const waited = reduceStepOutcome(
+      built,
+      initialMachine,
+      {
+        kind: "directive",
+        directive: { kind: "wait", signal: "approval", timeoutMs: 5_000, onTimeout: "retry" },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      "2026-12-12T00:00:00.000Z"
+    )
+    const timedOutMachine = reduceWaitTimeout(built, waited.machine, "2026-12-12T00:00:05.000Z").machine
+
+    const retryOutcome = await executeStepAttempt({
+      workflow: built,
+      step: gate,
+      machine: timedOutMachine,
+      runId: "run_1",
+      externalKey: null,
+      ctx: {},
+      logger: createNoopLogger(),
+      signal: new AbortController().signal,
+    })
+    expect(retryOutcome).toMatchObject({ kind: "directive", state: { note: "timed_out:approval" } })
+    expect(observed).toEqual([
+      { phase: "run", signalName: null, timedOutSignal: null },
+      { phase: "decide", signalName: null, timedOutSignal: null },
+      { phase: "run", signalName: null, timedOutSignal: "approval" },
+      { phase: "decide", signalName: null, timedOutSignal: "approval" },
+    ])
   })
 })

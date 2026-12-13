@@ -38,6 +38,8 @@ export interface StepRunContext<
   readonly signalData: unknown
   /** Signal name that woke this step from `waitFor(...)`, or `null`. */
   readonly signalName: string | null
+  /** Signal name whose `waitFor(...)` timed out before this step entered or resumed, or `null`. */
+  readonly timedOutSignal: string | null
   /** Standard Web `AbortSignal` fired on timeout, cancel, shutdown, or lease loss. */
   readonly signal: AbortSignal
   /** Record or merge step telemetry (additive counters, spans, metadata). */

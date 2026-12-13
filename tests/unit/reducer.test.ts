@@ -678,4 +678,191 @@ describe("core/reducer", () => {
     expect(badExhausted.machine.status).toBe("failed")
     expect(badExhausted.machine.error?.code).toBe("state_not_serializable")
   })
+
+  it("sets timedOutSignal on wait timeout retry/goto and clears it on normal hops", async () => {
+    const wf = makeWorkflow()
+    const init = await validateInitialState(State, { id: "a1" })
+    const initial = createInitialMachineState(wf, init, { startAt: "write" })
+    expect(initial.timedOutSignal).toBeNull()
+
+    // 1) onTimeout: "retry" sets timedOutSignal on same-step re-entry and clears signalName/signalData.
+    const waitedRetry = reduceStepOutcome(
+      wf,
+      initial,
+      {
+        kind: "directive",
+        directive: { kind: "wait", signal: "editor_decision", timeoutMs: 5_000, onTimeout: "retry" },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(waitedRetry.machine.timedOutSignal).toBeNull()
+
+    const timedOutRetry = reduceWaitTimeout(wf, waitedRetry.machine, TS)
+    expect(timedOutRetry.machine.status).toBe("running")
+    expect(timedOutRetry.machine.currentStep).toBe("write")
+    expect(timedOutRetry.machine.timedOutSignal).toBe("editor_decision")
+    expect(timedOutRetry.machine.signalName).toBeNull()
+    expect(timedOutRetry.machine.signalData).toBeUndefined()
+    expect(timedOutRetry.transition?.outcome).toBe("wait_timeout")
+
+    // Preserved across infrastructure retries and shutdown yields for the same wake.
+    const infraRetried = reduceStepOutcome(
+      wf,
+      timedOutRetry.machine,
+      {
+        kind: "infra_retry",
+        delayMs: 500,
+        error: { code: "uncaught_error", message: "transient", stepId: "write", retryable: true },
+        metrics: null,
+      },
+      TS
+    )
+    expect(infraRetried.machine.timedOutSignal).toBe("editor_decision")
+    expect(reduceSleepCompleted(wf, infraRetried.machine, "infra_retry", TS).machine.timedOutSignal).toBe(
+      "editor_decision"
+    )
+
+    const yielded = reduceStepOutcome(wf, timedOutRetry.machine, { kind: "shutdown_yield", metrics: null }, TS)
+    expect(yielded.machine.timedOutSignal).toBe("editor_decision")
+    expect(reduceSleepCompleted(wf, yielded.machine, "shutdown", TS).machine.timedOutSignal).toBe("editor_decision")
+
+    // Cleared on normal hops: next, goto, semantic retry, wait, sleep, done.
+    const afterNext = reduceStepOutcome(
+      wf,
+      timedOutRetry.machine,
+      { kind: "directive", directive: { kind: "next" }, state: init, patches: [], metrics: null },
+      TS
+    )
+    expect(afterNext.machine.currentStep).toBe("review")
+    expect(afterNext.machine.timedOutSignal).toBeNull()
+
+    const afterGoto = reduceStepOutcome(
+      wf,
+      timedOutRetry.machine,
+      {
+        kind: "directive",
+        directive: { kind: "goto", to: "research", note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(afterGoto.machine.timedOutSignal).toBeNull()
+
+    const afterSemanticRetry = reduceStepOutcome(
+      wf,
+      timedOutRetry.machine,
+      {
+        kind: "directive",
+        directive: { kind: "retry", note: null, delayMs: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(afterSemanticRetry.machine.timedOutSignal).toBeNull()
+
+    const afterSleep = reduceStepOutcome(
+      wf,
+      timedOutRetry.machine,
+      { kind: "directive", directive: { kind: "sleep", durationMs: 100 }, state: init, patches: [], metrics: null },
+      TS
+    )
+    expect(afterSleep.machine.timedOutSignal).toBeNull()
+
+    const afterDone = reduceStepOutcome(
+      wf,
+      timedOutRetry.machine,
+      { kind: "directive", directive: { kind: "done" }, state: init, patches: [], metrics: null },
+      TS
+    )
+    expect(afterDone.machine.timedOutSignal).toBeNull()
+
+    // Re-waiting clears timedOutSignal, and receiving a real signal keeps timedOutSignal null.
+    const reWaited = reduceStepOutcome(
+      wf,
+      timedOutRetry.machine,
+      {
+        kind: "directive",
+        directive: { kind: "wait", signal: "editor_decision", timeoutMs: 5_000, onTimeout: "fail" },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(reWaited.machine.timedOutSignal).toBeNull()
+
+    const signalResumed = reduceSignalReceived(
+      wf,
+      reWaited.machine,
+      { name: "editor_decision", data: { ok: true }, nextState: init, patches: null },
+      TS
+    )
+    expect(signalResumed.machine.signalName).toBe("editor_decision")
+    expect(signalResumed.machine.timedOutSignal).toBeNull()
+
+    const signalGoto = reduceSignalReceived(
+      wf,
+      reWaited.machine,
+      { name: "editor_decision", data: { ok: true }, nextState: init, patches: null, goto: "review" },
+      TS
+    )
+    expect(signalGoto.machine.signalName).toBe("editor_decision")
+    expect(signalGoto.machine.timedOutSignal).toBeNull()
+
+    // 2) onTimeout: { goto } sets timedOutSignal on target step and clears it on the next hop.
+    const waitedGoto = reduceStepOutcome(
+      wf,
+      initial,
+      {
+        kind: "directive",
+        directive: { kind: "wait", signal: "approval", timeoutMs: 5_000, onTimeout: { goto: "review" } },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    const timedOutGoto = reduceWaitTimeout(wf, waitedGoto.machine, TS)
+    expect(timedOutGoto.machine.currentStep).toBe("review")
+    expect(timedOutGoto.machine.timedOutSignal).toBe("approval")
+    expect(timedOutGoto.machine.signalName).toBeNull()
+
+    const afterGotoHop = reduceStepOutcome(
+      wf,
+      timedOutGoto.machine,
+      {
+        kind: "directive",
+        directive: { kind: "goto", to: "research", note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(afterGotoHop.machine.timedOutSignal).toBeNull()
+
+    // 3) onTimeout: "fail" clears timedOutSignal on failure.
+    const waitedFail = reduceStepOutcome(
+      wf,
+      initial,
+      {
+        kind: "directive",
+        directive: { kind: "wait", signal: "approval", timeoutMs: 5_000, onTimeout: "fail" },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    const timedOutFail = reduceWaitTimeout(wf, waitedFail.machine, TS)
+    expect(timedOutFail.machine.status).toBe("failed")
+    expect(timedOutFail.machine.timedOutSignal).toBeNull()
+  })
 })

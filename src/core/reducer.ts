@@ -43,6 +43,7 @@ export interface WorkflowMachineState<
   readonly stepVisits: Readonly<Record<string, number>>
   readonly signalData: unknown
   readonly signalName: string | null
+  readonly timedOutSignal: string | null
   readonly waiting: WaitInfo | null
   readonly waitTimeoutPolicy: WaitTimeoutPolicy<TStepId> | null
   readonly error: RunError | null
@@ -167,6 +168,7 @@ export function createInitialMachineState<TState extends Record<string, unknown>
     stepVisits: { [startStep]: 1 },
     signalData: undefined,
     signalName: null,
+    timedOutSignal: null,
     waiting: null,
     waitTimeoutPolicy: null,
     error: null,
@@ -188,6 +190,7 @@ interface HopContext<TState extends Record<string, unknown>, TStepIds extends re
 const CLEARED_EPHEMERAL = {
   signalData: undefined,
   signalName: null,
+  timedOutSignal: null,
   waiting: null,
   waitTimeoutPolicy: null,
   error: null,
@@ -435,6 +438,7 @@ function enterStep<TState extends Record<string, unknown>, TStepIds extends read
     readonly note: string | null
     readonly signalData?: unknown
     readonly signalName?: string | null
+    readonly timedOutSignal?: string | null
     readonly allowEscalation?: boolean
   }
 ): ReducerResult<TState, TStepIds[number]> {
@@ -482,6 +486,7 @@ function enterStep<TState extends Record<string, unknown>, TStepIds extends read
     stepVisits: { ...c.machine.stepVisits, [targetStep]: targetVisit },
     signalData: opts.signalData,
     signalName: opts.signalName ?? null,
+    timedOutSignal: opts.timedOutSignal ?? null,
     metrics: c.metrics,
   }
   const nextKey = buildStepKey({
@@ -515,6 +520,7 @@ function resumeCurrentStep<TState extends Record<string, unknown>, TStepIds exte
     readonly note: string
     readonly signalData?: unknown
     readonly signalName?: string | null
+    readonly timedOutSignal?: string | null
   }
 ): ReducerResult<TState, TStepIds[number]> {
   const nextTotal = c.machine.totalTransitions + 1
@@ -542,6 +548,7 @@ function resumeCurrentStep<TState extends Record<string, unknown>, TStepIds exte
       totalTransitions: nextTotal,
       signalData: opts.signalData,
       signalName: opts.signalName ?? null,
+      timedOutSignal: opts.timedOutSignal ?? null,
     },
     {
       stepKey: c.stepKey,
@@ -831,11 +838,16 @@ export function reduceWaitTimeout<TState extends Record<string, unknown>, TStepI
     )
   }
   if (policy === "retry") {
-    return resumeCurrentStep(c, { outcome: "wait_timeout", note: `Retry after timeout waiting for "${waitSignal}"` })
+    return resumeCurrentStep(c, {
+      outcome: "wait_timeout",
+      note: `Retry after timeout waiting for "${waitSignal}"`,
+      timedOutSignal: waitSignal,
+    })
   }
   return enterStep(c, policy.goto, {
     outcome: "wait_timeout",
     note: `Redirected after timeout waiting for "${waitSignal}"`,
+    timedOutSignal: waitSignal,
   })
 }
 

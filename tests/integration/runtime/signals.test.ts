@@ -60,13 +60,16 @@ describe("runtime/signals", () => {
         return next({ decision: `${approval.decision} by ${approval.by}` })
       },
     })
+    const escalateSeen: { signalName: string | null; timedOutSignal: string | null }[] = []
     const escalate =
       withEscalation &&
       wf.step("escalate", {
-        run: ({ next }) =>
-          next(draft => {
+        run: ({ next, signalName, timedOutSignal }) => {
+          escalateSeen.push({ signalName, timedOutSignal })
+          return next(draft => {
             draft.trace.push("escalate")
-          }),
+          })
+        },
       })
     const workflows = [
       wf.build([
@@ -88,10 +91,10 @@ describe("runtime/signals", () => {
         ...(escalate ? [escalate] : []),
       ]),
     ]
-    return { workflows, seen }
+    return { workflows, seen, escalateSeen }
   }
 
-  const waitForWait = (client: PipeServer<any>["client"], runId: string) =>
+  const untilWaiting = (client: PipeServer<any>["client"], runId: string) =>
     waitForStatus(client, runId, run => run.status === "waiting")
 
   it("parks on waitFor(), then resumes with the validated signal payload", async () => {
@@ -108,7 +111,7 @@ describe("runtime/signals", () => {
     await server.start()
     const { run } = await server.client.trigger("review", { state: {} })
 
-    const parked = await waitForWait(server.client, run.id)
+    const parked = await untilWaiting(server.client, run.id)
     expect(parked.waiting).toMatchObject({ signal: "approval", stepId: "review" })
     expect(parked.state).toEqual({ n: 0, trace: ["draft"] })
     expect(seen).toEqual([{ attempt: 1, visit: 1, signalName: null }])
@@ -191,7 +194,7 @@ describe("runtime/signals", () => {
     server = new PipeServer({ logger: { level: "silent" }, workflows })
     await server.start()
     const { run } = await server.client.trigger("review", { state: {} })
-    await waitForWait(server.client, run.id)
+    await untilWaiting(server.client, run.id)
     const payload = { decision: "approve" as const, by: "ceo" }
 
     const first = await server.client.signal(run.id, "approval", payload, { idempotencyKey: "sign-off-1" })
@@ -225,7 +228,7 @@ describe("runtime/signals", () => {
     server = new PipeServer({ logger: { level: "silent" }, workflows })
     await server.start()
     const { run } = await server.client.trigger("review", { state: {} })
-    await waitForWait(server.client, run.id)
+    await untilWaiting(server.client, run.id)
     const payload = { decision: "approve" as const, by: "board" }
     const first = await server.client.signal(run.id, "approval", payload, { idempotencyKey: "sign-off-2" })
     await server.client.waitForRun(run.id)
@@ -241,7 +244,7 @@ describe("runtime/signals", () => {
     server = new PipeServer({ logger: { level: "silent" }, workflows })
     await server.start()
     const { run } = await server.client.trigger("review", { state: {} })
-    await waitForWait(server.client, run.id)
+    await untilWaiting(server.client, run.id)
 
     await server.client.signal(
       run.id,
@@ -298,7 +301,7 @@ describe("runtime/signals", () => {
   })
 
   it("follows onTimeout.goto when the wait times out", async () => {
-    const { workflows } = buildReview({ timeoutMs: 300, onTimeout: { goto: "escalate" } })
+    const { workflows, escalateSeen } = buildReview({ timeoutMs: 300, onTimeout: { goto: "escalate" } })
     server = new PipeServer({ logger: { level: "silent" }, workflows })
     await server.start()
     const { run } = await server.client.trigger("review", { state: {} })
@@ -306,6 +309,7 @@ describe("runtime/signals", () => {
     const done = await server.client.waitForRun(run.id)
 
     expect(done).toMatchObject({ status: "completed", error: null, state: { n: 0, trace: ["draft", "escalate"] } })
+    expect(escalateSeen).toEqual([{ signalName: null, timedOutSignal: "approval" }])
     expect((await server.client.listHistory(run.id)).data.map(t => [t.outcome, t.toStep])).toEqual([
       ["created", "draft"],
       ["next", "review"],
@@ -315,12 +319,99 @@ describe("runtime/signals", () => {
     ])
   })
 
+  it("exposes timedOutSignal on onTimeout: 'retry' re-entry and keeps it null on initial entry and signal resume", async () => {
+    const pipes = createPipes()
+    const wf = pipes.workflow({
+      id: "retry-timeout",
+      state: ReviewState,
+      steps: ["review", "publish"] as const,
+      signals: { approval: Approval },
+    })
+    const seen: {
+      attempt: number
+      visit: number
+      signalName: string | null
+      timedOutSignal: string | null
+    }[] = []
+    const publishSeen: { signalName: string | null; timedOutSignal: string | null }[] = []
+
+    const workflows = [
+      wf.build([
+        wf.step("review", {
+          run: ({ waitFor, signalName, signalData, timedOutSignal, next, attempt, visit }) => {
+            seen.push({ attempt, visit, signalName, timedOutSignal })
+            if (signalName === null) {
+              if (timedOutSignal !== null) {
+                return waitFor("approval", {
+                  patch: draft => {
+                    draft.trace.push(`timed_out:${timedOutSignal}`)
+                  },
+                  timeoutMs: 10_000,
+                  onTimeout: "fail",
+                })
+              }
+              return waitFor("approval", { timeoutMs: 250, onTimeout: "retry" })
+            }
+            const approval = signalData as { decision: string; by: string }
+            return next({ decision: `${approval.decision} by ${approval.by}` })
+          },
+        }),
+        wf.step("publish", {
+          run: ({ next, signalName, timedOutSignal }) => {
+            publishSeen.push({ signalName, timedOutSignal })
+            return next(draft => {
+              draft.trace.push("published")
+            })
+          },
+        }),
+      ]),
+    ]
+
+    server = new PipeServer({ logger: { level: "silent" }, workflows })
+    await server.start()
+    const { run } = await server.client.trigger("retry-timeout", { state: {} })
+
+    // Wait until the first wait times out and the step re-parks after handling `timedOutSignal`.
+    const reparked = await server.client.waitForRun(run.id, {
+      until: candidate =>
+        candidate.status === "waiting" &&
+        Array.isArray(candidate.state.trace) &&
+        candidate.state.trace.includes("timed_out:approval"),
+      pollIntervalMs: 25,
+    })
+    expect(reparked.waiting).toMatchObject({ signal: "approval", stepId: "review" })
+
+    await server.client.signal(run.id, "approval", { decision: "approve", by: "reviewer" })
+    const done = await server.client.waitForRun(run.id)
+
+    expect(done).toMatchObject({
+      status: "completed",
+      error: null,
+      state: { n: 0, trace: ["timed_out:approval", "published"], decision: "approve by reviewer" },
+    })
+    expect(seen).toEqual([
+      { attempt: 1, visit: 1, signalName: null, timedOutSignal: null },
+      { attempt: 1, visit: 1, signalName: null, timedOutSignal: "approval" },
+      { attempt: 1, visit: 1, signalName: "approval", timedOutSignal: null },
+    ])
+    expect(publishSeen).toEqual([{ signalName: null, timedOutSignal: null }])
+    expect((await server.client.listHistory(run.id)).data.map(t => [t.outcome, t.toStep])).toEqual([
+      ["created", "review"],
+      ["wait", "review"],
+      ["wait_timeout", "review"],
+      ["wait", "review"],
+      ["signal_received", "review"],
+      ["next", "publish"],
+      ["next", null],
+    ])
+  })
+
   it("fails the run when a signal payload does not satisfy the wait's schema", async () => {
     const { workflows } = buildReview()
     server = new PipeServer({ logger: { level: "silent" }, workflows })
     await server.start()
     const { run } = await server.client.trigger("review", { state: {} })
-    await waitForWait(server.client, run.id)
+    await untilWaiting(server.client, run.id)
 
     // Valid JSON, but not a decision the schema knows.
     await server.client.signal(run.id, "approval", { decision: "maybe" })
@@ -363,9 +454,9 @@ describe("runtime/signals", () => {
     const numRun = await server.client.trigger("gated", { state: {}, startAt: "step_num" })
     const strRun = await server.client.trigger("gated", { state: {}, startAt: "step_str" })
     const badRun = await server.client.trigger("gated", { state: {}, startAt: "step_num" })
-    await waitForWait(server.client, numRun.run.id)
-    await waitForWait(server.client, strRun.run.id)
-    await waitForWait(server.client, badRun.run.id)
+    await untilWaiting(server.client, numRun.run.id)
+    await untilWaiting(server.client, strRun.run.id)
+    await untilWaiting(server.client, badRun.run.id)
     await server.stop()
 
     // Fresh server instance resumes all three runs and validates deterministically from declarative schemas.
@@ -388,7 +479,7 @@ describe("runtime/signals", () => {
     server = new PipeServer({ logger: { level: "silent" }, workflows })
     await server.start()
     const { run } = await server.client.trigger("review", { state: {} })
-    await waitForWait(server.client, run.id)
+    await untilWaiting(server.client, run.id)
 
     const attempts = await Promise.all([
       server.client.signal(run.id, "  ").catch((error: unknown) => error),
@@ -430,7 +521,7 @@ describe("runtime/signals", () => {
     server = new PipeServer({ database, workflows, logger: { level: "silent" } })
     await server.start()
     const { run } = await server.client.trigger("review", { state: {} })
-    await waitForWait(server.client, run.id)
+    await untilWaiting(server.client, run.id)
     await server.stop()
 
     // Buffer the signal straight into the store: no sender, no wake-up attempt.
@@ -465,7 +556,7 @@ describe("runtime/signals", () => {
     server = new PipeServer({ database, workflows, logger: { level: "silent" } })
     await server.start()
     const { run } = await server.client.trigger("review", { state: {} })
-    await waitForWait(server.client, run.id)
+    await untilWaiting(server.client, run.id)
     await server.stop()
 
     // Insert an already-expired signal straight into the buffer.
@@ -526,7 +617,7 @@ describe("runtime/signals", () => {
     await server.start()
 
     const { run } = await server.client.trigger("proto-safe", { state: {} })
-    await waitForWait(server.client, run.id)
+    await untilWaiting(server.client, run.id)
     await server.client.signal(run.id, "toString", { raw: "ok" })
 
     expect(await server.client.waitForRun(run.id)).toMatchObject({

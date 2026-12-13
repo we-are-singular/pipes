@@ -142,6 +142,7 @@ export async function executeStepAttempt<
     visit: machine.visit,
     signalData: machine.signalData,
     signalName: machine.signalName,
+    timedOutSignal: machine.timedOutSignal,
     signal,
     recordMetrics: partial => {
       collectedMetrics = mergeStepMetrics(collectedMetrics, partial)
