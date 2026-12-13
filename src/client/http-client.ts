@@ -254,10 +254,15 @@ export function createHttpPipeClient(options: HttpPipeClientOptions): PipeClient
 
     async waitForRun(runId, wait: WaitForRunOptions = {}) {
       const timeoutMs = wait.timeoutMs ?? DEFAULT_WAIT_RUN_TIMEOUT_MS
+      const hasCustomCondition = wait.until !== undefined
       let lastStatus: string | null = null
+      let lastStep: string | null | undefined = undefined
       return pollUntilFinished(async remainingMs => {
         if (remainingMs <= 0 && lastStatus !== null) {
-          throw runWaitTimeoutError(runId, timeoutMs, lastStatus)
+          throw runWaitTimeoutError(runId, timeoutMs, lastStatus, {
+            currentStep: lastStep,
+            hasCustomCondition,
+          })
         }
         // Bound each poll request by the remaining wait budget when `remainingMs > 0`; on an initial
         // poll with `timeoutMs <= 0`, allow one bounded read so already-finished runs still resolve.
@@ -266,10 +271,15 @@ export function createHttpPipeClient(options: HttpPipeClientOptions): PipeClient
         try {
           const run = await getRun(runId, pollTimeoutMs)
           lastStatus = run.status
+          lastStep = run.currentStep
           return run
         } catch (error) {
           if (cappedByWait && error instanceof PipeError && error.code === "api_timeout") {
-            throw runWaitTimeoutError(runId, timeoutMs, lastStatus, error)
+            throw runWaitTimeoutError(runId, timeoutMs, lastStatus, {
+              cause: error,
+              currentStep: lastStep,
+              hasCustomCondition,
+            })
           }
           throw error
         }

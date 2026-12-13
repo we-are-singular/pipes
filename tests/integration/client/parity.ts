@@ -338,5 +338,43 @@ export function defineClientParitySuite(harness: ClientHarness): void {
       })
       await client.cancel(held.id)
     })
+
+    it("waits for a custom until predicate and times out when it is not satisfied", async () => {
+      const { run } = await client.trigger("gated", { state: {} })
+      const waiting = await client.waitForRun(run.id, {
+        until: candidate => candidate.status === "waiting",
+        pollIntervalMs: 10,
+      })
+      expect(waiting).toMatchObject({ id: run.id, status: "waiting", waiting: { signal: "approval", stepId: "gate" } })
+
+      // Already satisfies `until`: answered on the first poll without waiting for `pollIntervalMs`.
+      const immediateStart = Date.now()
+      expect(
+        await client.waitForRun(run.id, {
+          until: candidate => candidate.status === "waiting",
+          timeoutMs: 1_000,
+          pollIntervalMs: 10_000,
+        })
+      ).toMatchObject({ id: run.id, status: "waiting" })
+      expect(Date.now() - immediateStart).toBeLessThan(1_000)
+
+      // Predicate never satisfied before deadline: rejects with `run_wait_timeout` reporting status and step.
+      const timedOut = await rejection(
+        client.waitForRun(run.id, {
+          until: candidate => candidate.status === "completed",
+          timeoutMs: 60,
+          pollIntervalMs: 10,
+        })
+      )
+      expect(timedOut).toMatchObject({
+        name: "PipeError",
+        code: "run_wait_timeout",
+        message: `Run "${run.id}" did not satisfy the condition within 60ms (status "waiting", step "gate").`,
+        details: { runId: run.id, timeoutMs: 60, status: "waiting", currentStep: "gate" },
+      })
+
+      await client.signal(run.id, "approval", { decision: "ok" })
+      expect(await client.waitForRun(run.id)).toMatchObject({ status: "completed", state: { decision: "ok" } })
+    })
   })
 }

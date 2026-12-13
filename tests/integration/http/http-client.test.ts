@@ -235,5 +235,22 @@ describe("createHttpPipeClient hardening", () => {
       code: "run_wait_timeout",
       details: { runId: "busy-run", timeoutMs: 0, status: "running" },
     })
+
+    // Custom `until` predicate works identically on timeoutMs: 0 for both matching and non-matching runs.
+    expect(await client.waitForRun("busy-run", { until: run => run.status === "running", timeoutMs: 0 })).toMatchObject(
+      {
+        id: "busy-run",
+        status: "running",
+      }
+    )
+    const unmatched = await client
+      .waitForRun("done-run", { until: run => run.status === "waiting", timeoutMs: 0 })
+      .catch((cause: unknown) => cause)
+    expect(unmatched).toMatchObject({
+      name: "PipeError",
+      code: "run_wait_timeout",
+      message: 'Run "done-run" did not satisfy the condition within 0ms (status "completed").',
+      details: { runId: "done-run", timeoutMs: 0, status: "completed" },
+    })
   })
 })

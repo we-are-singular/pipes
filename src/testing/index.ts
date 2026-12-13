@@ -1,5 +1,4 @@
-import { PipeError } from "../core/errors.js"
-import type { PipeRun } from "../core/types.js"
+import type { PipeRun, RunStatus } from "../core/types.js"
 import type { PipeClient, RetryOptions, SignalOptions, SignalReceipt, TriggerOptions } from "../runtime/client.js"
 import { PIPE_HOOK_NAMES, type PipeHookName, type PipeHooks, type PipeHookRegistry } from "../runtime/hooks.js"
 import { resolveLogger, type PipeLogger } from "../runtime/logger.js"
@@ -123,30 +122,14 @@ class TestPipeServer<TAppCtx = Record<string, never>> {
     return this.client.retry(runId, options)
   }
 
-  /** Resolve with the run as soon as it satisfies `condition`. */
-  async waitFor(runId: string, condition: (run: PipeRun) => boolean, options: WaitOptions = {}): Promise<PipeRun> {
-    const timeoutMs = options.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS
-    const deadline = Date.now() + timeoutMs
-    for (;;) {
-      const run = await this.client.getRun(runId)
-      if (condition(run)) return run
-      if (Date.now() >= deadline) {
-        throw new PipeError(
-          `Run "${runId}" did not satisfy the condition within ${timeoutMs}ms ` +
-            `(status "${run.status}", step "${String(run.currentStep)}").`,
-          {
-            code: "run_wait_timeout",
-            details: { runId, timeoutMs, status: run.status, currentStep: run.currentStep },
-          }
-        )
-      }
-      await new Promise(resolve => setTimeout(resolve, RUN_POLL_MS))
-    }
-  }
-
-  /** Resolve as soon as the run is parked on a `waitFor()`. */
-  waitForWait(runId: string, options?: WaitOptions): Promise<PipeRun> {
-    return this.waitFor(runId, run => run.status === "waiting", options)
+  /** Resolve with the run as soon as it reaches `target` status or satisfies `target(run)`. */
+  waitFor(runId: string, target: RunStatus | ((run: PipeRun) => boolean), options: WaitOptions = {}): Promise<PipeRun> {
+    const until = typeof target === "string" ? (run: PipeRun) => run.status === target : target
+    return this.client.waitForRun(runId, {
+      until,
+      timeoutMs: options.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS,
+      pollIntervalMs: RUN_POLL_MS,
+    })
   }
 
   /** Resolve once the run is `completed`, `failed`, or `canceled`, with its final state. */

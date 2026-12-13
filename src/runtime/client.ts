@@ -99,6 +99,8 @@ export interface WaitForRunOptions {
   readonly timeoutMs?: number
   /** How often to re-read the run (default: 100ms). */
   readonly pollIntervalMs?: number
+  /** Predicate checked after each poll; resolves once it returns `true` (default: run reaches a terminal status). */
+  readonly until?: (run: PipeRun) => boolean
 }
 
 /**
@@ -119,7 +121,7 @@ export interface PipeClient {
   signal(runId: string, name: string, data?: unknown, options?: SignalOptions): Promise<SignalReceipt>
   cancel(runId: string): Promise<PipeRun>
   retry(runId: string, options?: RetryOptions): Promise<PipeRun>
-  /** Resolve with the run once it is `completed`, `failed`, or `canceled`. */
+  /** Resolve with the run once `options.until` returns true, or once it is `completed`, `failed`, or `canceled` by default. */
   waitForRun(runId: string, options?: WaitForRunOptions): Promise<PipeRun>
 }
 
@@ -605,19 +607,32 @@ export function runWaitTimeoutError(
   runId: string,
   timeoutMs: number,
   status: string | null,
-  cause?: unknown
+  options: {
+    readonly cause?: unknown
+    readonly currentStep?: string | null
+    readonly hasCustomCondition?: boolean
+  } = {}
 ): PipeError {
-  return new PipeError(`Run "${runId}" did not finish within ${timeoutMs}ms${status ? ` (status "${status}")` : ""}.`, {
+  const { cause, currentStep, hasCustomCondition = false } = options
+  const action = hasCustomCondition ? "satisfy the condition" : "finish"
+  const context =
+    status === null
+      ? ""
+      : currentStep === undefined
+        ? ` (status "${status}")`
+        : ` (status "${status}", step "${String(currentStep)}")`
+  return new PipeError(`Run "${runId}" did not ${action} within ${timeoutMs}ms${context}.`, {
     code: "run_wait_timeout",
     ...(cause === undefined ? {} : { cause }),
-    details: { runId, timeoutMs, status },
+    details: { runId, timeoutMs, status, ...(currentStep === undefined ? {} : { currentStep }) },
   })
 }
 
 /**
- * Re-read a run until it has finished (`completed`, `failed`, or `canceled`), giving up once `timeoutMs`
- * has passed. Always performs at least one read (even when `timeoutMs <= 0`) and hands `read` the
- * remaining wait budget in milliseconds so remote transports can cap each request to the deadline.
+ * Re-read a run until `options.until` returns true (or, by default, the run has reached a terminal status:
+ * `completed`, `failed`, or `canceled`), giving up once `timeoutMs` has passed. Always performs at least
+ * one read (even when `timeoutMs <= 0`) and hands `read` the remaining wait budget in milliseconds so
+ * remote transports can cap each request to the deadline.
  */
 export async function pollUntilFinished(
   read: (remainingMs: number) => Promise<PipeRun>,
@@ -625,13 +640,20 @@ export async function pollUntilFinished(
 ): Promise<PipeRun> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_RUN_TIMEOUT_MS
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_WAIT_RUN_POLL_MS
+  const hasCustomCondition = options.until !== undefined
+  const done = options.until ?? ((run: PipeRun) => isTerminalRun(run.status))
   const deadline = Date.now() + timeoutMs
   for (;;) {
     const remainingBeforeRead = Math.max(0, deadline - Date.now())
     const run = await read(remainingBeforeRead)
-    if (isTerminalRun(run.status)) return run
+    if (done(run)) return run
     const remaining = deadline - Date.now()
-    if (remaining <= 0) throw runWaitTimeoutError(run.id, timeoutMs, run.status)
+    if (remaining <= 0) {
+      throw runWaitTimeoutError(run.id, timeoutMs, run.status, {
+        currentStep: run.currentStep,
+        hasCustomCondition,
+      })
+    }
     await delay(Math.min(pollIntervalMs, remaining))
   }
 }

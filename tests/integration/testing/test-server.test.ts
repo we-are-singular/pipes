@@ -37,8 +37,9 @@ describe("testing/createTestServer", () => {
     test = await createTestServer({ workflows: buildWorkflows() })
 
     const run = await test.trigger("gated", {})
-    const parked = await test.waitForWait(run.id)
+    const parked = await test.waitFor(run.id, "waiting")
     expect(parked.waiting?.signal).toBe("approval")
+    expect((await test.waitFor(run.id, candidate => candidate.waiting?.signal === "approval")).id).toBe(run.id)
 
     await test.signal(run.id, "approval", { decision: "approved" })
 
@@ -96,7 +97,7 @@ describe("testing/createTestServer", () => {
   it("fails a wait with a message that says what the run was doing", async () => {
     test = await createTestServer({ workflows: buildWorkflows() })
     const run = await test.trigger("gated", {})
-    await test.waitForWait(run.id)
+    await test.waitFor(run.id, "waiting")
 
     await expect(
       test.waitFor(run.id, candidate => candidate.status === "completed", { timeoutMs: 300 })
@@ -108,7 +109,7 @@ describe("testing/createTestServer", () => {
     )
     const fast = await test.trigger("single", {})
     await test.waitForEnd(fast.id)
-    await expect(test.waitForWait(fast.id, { timeoutMs: 150 })).rejects.toSatisfy(
+    await expect(test.waitFor(fast.id, "waiting", { timeoutMs: 150 })).rejects.toSatisfy(
       (error: unknown) => error instanceof PipeError && error.code === "run_wait_timeout"
     )
     await expect(test.waitForHook("workflow:fail", { timeoutMs: 200 })).rejects.toThrow(
@@ -141,7 +142,7 @@ describe("testing/createTestServer", () => {
     })
 
     const run = await test.trigger("gated", {})
-    await test.waitForWait(run.id)
+    await test.waitFor(run.id, "waiting")
 
     const canceled = await test.cancel(run.id)
     expect(canceled.status).toBe("canceled")
@@ -150,7 +151,7 @@ describe("testing/createTestServer", () => {
     const retried = await test.retry(run.id)
     expect(retried.id).not.toBe(run.id)
     expect(retried.retriedFromRunId).toBe(run.id)
-    await test.waitForWait(retried.id)
+    await test.waitFor(retried.id, "waiting")
 
     await test.signal(retried.id, "approval", { decision: "approved-on-retry" })
     const completed = await test.waitForEnd(retried.id)
