@@ -1,6 +1,6 @@
 # Working in this repository
 
-`@we-are-singular/pipes` is an embeddable, pure TypeScript durable workflow orchestrator built as a single ESM library (Node 26+, MIT licensed, closed-source until npm publish).
+`@we-are-singular/pipes` is an embeddable, pure TypeScript durable workflow orchestrator built as a single ESM library (Node 26+, MIT licensed, published publicly on npm).
 
 Read the matching document before making architectural or contract changes:
 
@@ -12,7 +12,7 @@ Read the matching document before making architectural or contract changes:
 
 - Use Node 26 (`.nvmrc`) and npm. `npm install` installs dependencies and configures Husky Git hooks.
 - Run `npm run format`, `npm run lint`, `npm test`, `npm run test:coverage`, and `npm run build` before finishing changes.
-- `SPEC.md`, `CONTEXT.md`, `TODO.md`, `.local/`, `.scratch/`, `.temp/`, `.tmp/`, `.cache/`, `coverage/`, and `dist/` are `.gitignored`. Never commit untracked scratch notes or remove `"private": true` without explicit release approval.
+- `SPEC.md`, `CONTEXT.md`, `TODO.md`, `.local/`, `.scratch/`, `.temp/`, `.tmp/`, `.cache/`, `coverage/`, and `dist/` are `.gitignored`. Never commit untracked scratch notes.
 
 ## Module boundaries
 
@@ -43,5 +43,6 @@ Read the matching document before making architectural or contract changes:
 - `npm run lint` runs `oxfmt --check .`, `tsc --noEmit`, type-aware `oxlint .`, and `knip`.
 - `npm test` runs Vitest deterministically; `npm run test:coverage` writes V8 reports (`text`, `json-summary`, `lcov`) to `coverage/`.
 - `npm run build` compiles `src/` into `dist/` via `tsconfig.build.json`.
+- Releases run locally from `main` via `npm run release` (`release-it` configured in `.release-it.json`), running `npm run release:check`, updating `docs/src/content/docs/docs/changelog.md` via `scripts/update-changelog.mjs`, bumping `package.json`/`package-lock.json`, tagging `v<version>`, and publishing publicly to npm (`npm run release:dry` previews a release without mutating git or npm).
 - Follow Conventional Commits validated by `commitlint.config.js`: `type(scope): subject` using scopes `core`, `runtime`, `http`, `client`, `testing`, `docs`, `examples`, `deps`, `root` (optional for `build`, `ci`, `docs`, `tools`, `style`, `revert`, `release`).
 - Never add `Co-Authored-By` or AI attribution trailers to commits.

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://unpkg.com/release-it@21/schema/release-it.json",
+  "hooks": {
+    "before:init": ["npm run release:check"],
+    "after:bump": [
+      "node scripts/update-changelog.mjs ${version}",
+      "npm run format -- docs/src/content/docs/docs/changelog.md",
+      "git add docs/src/content/docs/docs/changelog.md",
+      "npm install --package-lock-only --ignore-scripts",
+      "git add package-lock.json",
+      "npm run build"
+    ]
+  },
+  "git": {
+    "commitMessage": "release: v${version}",
+    "requireBranch": "main",
+    "requireCleanWorkingDir": true,
+    "tagAnnotation": "Release v${version}",
+    "tagMatch": "v[0-9]*",
+    "tagName": "v${version}",
+    "push": true
+  },
+  "github": {
+    "release": false
+  },
+  "npm": {
+    "publish": true
+  }
+}

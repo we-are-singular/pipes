@@ -4,7 +4,7 @@
 
 Embeddable TypeScript durable workflow orchestrator with immutable Immer state, Standard Schema validation, bounded stage transitions, OpenWorkflow execution, and framework-agnostic HTTP control APIs. The core is 100% agent-framework-agnostic: plug in AML, Vercel AI SDK, OpenCode SDK, Playwright, or plain services through dynamic per-step `ctx()` factories.
 
-> **Status:** Closed-source internal library until npm publish (`"private": true` in `package.json`), MIT licensed ([LICENSE](LICENSE)). See [AGENTS.md](AGENTS.md) for architecture invariants and module boundaries.
+**Documentation:** [pipes.we-are-singular.com](https://pipes.we-are-singular.com) · **Changelog:** [Release notes](https://pipes.we-are-singular.com/docs/changelog/) · **License:** MIT ([LICENSE](LICENSE)) · **Contributor guide:** [AGENTS.md](AGENTS.md)
 
 ## Key decisions
 
@@ -153,6 +153,10 @@ Each is its own package under [`examples/`](examples/README.md), and each has an
 | `npm run test:watch`    | Run Vitest in interactive watch mode                                            |
 | `npm run test:coverage` | Run Vitest with V8 coverage (`text`, `json-summary`, and `lcov` in `coverage/`) |
 | `npm run build`         | Emit ESM JavaScript and `.d.ts` declarations to `dist/`                         |
+| `npm run changelog`     | Prepend a release section to the docs changelog (`<version> [--dry-run]`)       |
+| `npm run release:check` | Run lint, tests, build, `publint --strict`, and docs type-check                 |
+| `npm run release:dry`   | Preview a local `release-it` run without committing, tagging, or publishing     |
+| `npm run release`       | Bump version, update changelog, tag, push, and publish to npm via `release-it`  |
 
 The PostgreSQL suites run when `TEST_DATABASE_URL` is set, and are skipped otherwise. `docker compose -f ops/docker-compose.yml up -d --wait` starts one.
 
@@ -193,4 +197,5 @@ The PostgreSQL suites run when `TEST_DATABASE_URL` is set, and are skipped other
 
 - **Commits:** Enforced by `commitlint` + Husky `commit-msg` (`type(scope): subject`, lowercase imperative subject). Allowed scopes: `core`, `runtime`, `http`, `client`, `testing`, `docs`, `examples`, `deps`, `root` (`build`, `ci`, `docs`, `tools`, `style`, `revert`, and `release` may omit scope). See [.github/instructions/git-conventions.instructions.md](.github/instructions/git-conventions.instructions.md).
 - **Hooks:** `pre-commit` runs `lint-staged` (`oxlint --fix` + `oxfmt`); `commit-msg` runs `commitlint`; `pre-push` runs `format:check`, `lint`, `test`, and `build`.
-- **License:** MIT ([LICENSE](LICENSE)). Package stays `"private": true` until ready for npm publication.
+- **Releases:** Managed locally with `release-it` (`.release-it.json`). Run `npm run release:dry` to preview and `npm run release` from a clean `main` branch to publish. See the [changelog](https://pipes.we-are-singular.com/docs/changelog/).
+- **License:** MIT ([LICENSE](LICENSE)).

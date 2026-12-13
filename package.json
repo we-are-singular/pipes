@@ -1,9 +1,29 @@
 {
   "name": "@we-are-singular/pipes",
   "version": "0.1.0",
-  "private": true,
   "description": "Embeddable TypeScript durable workflow orchestrator with immutable Immer state, OpenWorkflow execution, and framework-agnostic HTTP control APIs.",
+  "keywords": [
+    "durable",
+    "immer",
+    "openworkflow",
+    "orchestrator",
+    "postgresql",
+    "sqlite",
+    "standard-schema",
+    "state-machine",
+    "typescript",
+    "workflow"
+  ],
+  "homepage": "https://pipes.we-are-singular.com",
+  "bugs": {
+    "url": "https://github.com/we-are-singular/pipes/issues"
+  },
   "license": "MIT",
+  "author": "We Are Singular",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/we-are-singular/pipes.git"
+  },
   "files": [
     "assets/logo.jpg",
     "dist",
@@ -38,6 +58,9 @@
       "import": "./dist/http/hono.js"
     }
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
@@ -49,6 +72,10 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "changelog": "node scripts/update-changelog.mjs",
+    "release:check": "npm run lint && npm test && npm run build && npx publint --strict && npm run check --prefix docs",
+    "release": "release-it",
+    "release:dry": "release-it --dry-run",
     "prepare": "husky",
     "prepack": "node scripts/pack-manifest.mjs clean",
     "postpack": "node scripts/pack-manifest.mjs restore"
@@ -76,6 +103,7 @@
     "oxlint": "^1.95.0",
     "oxlint-tsgolint": "^7.0.2009",
     "postgres": "^4.1.1",
+    "release-it": "^21.2.0",
     "typescript": "^6.0.3",
     "vite": "^8.3.8",
     "vitest": "^5.1.2",
