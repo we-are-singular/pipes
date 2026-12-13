@@ -1,0 +1,172 @@
+---
+title: Worker lifecycle & shutdown
+description: Operate PipeServer with atomic startup and rollback, health and readiness probes, Kubernetes/ECS graceful shutdown budgets, worker tuning, ctx() disposal, and safe rolling deploys.
+---
+
+import { Aside, CardGrid, LinkCard, Steps } from "@astrojs/starlight/components"
+
+[`PipeServer`](/docs/reference/pipe-server/) manages database connections, cancel notifications, worker claim loops, per-step `ctx()` lifecycles, and optional HTTP listeners as one atomic lifecycle.
+
+```ts
+import { pipes, orderWorkflow } from "./workflows/index.js"
+
+const server = new pipes.PipeServer({
+  workflows: [orderWorkflow],
+  database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
+  uniqueExternalKey: true,
+  handleSignals: true,
+  ctx: async ({ runId, stepId, signal, logger }) => {
+    const session = await openUpstreamSession({ runId, stepId, signal, logger })
+    return {
+      session,
+      async [Symbol.asyncDispose]() {
+        await session.close()
+      },
+    }
+  },
+  worker: {
+    concurrency: 8,
+    leaseDurationMs: 60_000,
+    cancelCheckMs: 15_000,
+    stepTimeoutMs: 300_000,
+    shutdownMs: 20_000,
+  },
+})
+
+await server.start()
+```
+
+Construct a server with `new pipes.PipeServer(...)` (from [`createPipes<TAppCtx>()`](/docs/reference/workflows/), which enforces `ctx` at compile time when `TAppCtx` is non-empty) or `new PipeServer<TAppCtx>(...)`. Omitting `database` defaults to SQLite `":memory:"`.
+
+## Atomic `start()` and rollback
+
+`server.start()` brings up subsystems in strict order and rolls back every already-opened resource in reverse order if any step fails:
+
+<Steps>
+
+1. Opens database pool(s) and runs schema migrations (when `database.runMigrations` is `true`, the default; see [Database & migrations](/docs/deploying/database/)).
+2. Connects PostgreSQL `LISTEN`/`NOTIFY` for cross-node cancellation (logs a warning and falls back to `cancelCheckMs` polling if unavailable).
+3. Initializes `server.client` and starts the worker loop (`concurrency`, `leaseDurationMs`).
+4. Binds the HTTP control plane (`server.address`) if `http` is configured.
+5. Starts maintenance timers (`cancelCheckMs` cancel polling and 1-second buffered-signal delivery), installs optional `SIGINT`/`SIGTERM` handlers (`handleSignals: true`), and emits [`server:ready`](/docs/deploying/hooks/).
+
+</Steps>
+
+Calling `start()` on a running server is a no-op. Concurrent `start()` or `stop()` calls share one promise, and interleaved `start()`/`stop()` calls serialize in call order.
+
+## Health and readiness probes
+
+Pipes exposes runtime state and auth-exempt probe endpoints for container orchestrators:
+
+- **`server.isRunning`** is `true` between `start()` resolving and `stop()` beginning; **`server.address`** returns `{ host, port, url }` when `options.http` is active.
+- **`server.api(options)`** returns a fail-closed [`PipeApi`](/docs/reference/pipe-api/) bound to the running server (throws [`server_not_started`](/docs/reference/errors/) before `start()` or after `stop()`).
+- **[`GET /v1/health`](/docs/reference/http-endpoints/)** returns `200 { "status": "ok" }` (auth-exempt **liveness** probe).
+- **[`GET /v1/ready`](/docs/reference/http-endpoints/)** pings the database and returns `200 { "status": "ready", "worker": { "running": true, "activeRuns": N } }` or `503` when the database is unreachable or the worker is not running (auth-exempt **readiness** probe).
+
+```yaml
+# Kubernetes Deployment snippet
+spec:
+  terminationGracePeriodSeconds: 45
+  containers:
+    - name: pipes-worker
+      livenessProbe:
+        httpGet: { path: /v1/health, port: 8080 }
+        initialDelaySeconds: 5
+        periodSeconds: 15
+      readinessProbe:
+        httpGet: { path: /v1/ready, port: 8080 }
+        initialDelaySeconds: 5
+        periodSeconds: 10
+```
+
+## Graceful shutdown (`stop()`, grace periods, and `handleSignals`)
+
+`server.stop()` drains in-flight work without losing progress or spending retry attempts:
+
+1. Stops maintenance timers and detaches installed signal handlers.
+2. Closes every `PipeApi` bound to this server (both `options.http` and `server.api(...)`) so no new HTTP requests enter.
+3. Emits [`server:stopping`](/docs/deploying/hooks/) and fires every active step's `AbortSignal`.
+4. Aborted steps yield cleanly: Pipes parks the run for 1 second so another worker (or this node after restart) resumes without consuming `attempt` or `infraAttempt`.
+5. Waits up to `worker.shutdownMs` (default `30_000ms`) for in-flight steps to finish yielding, closes the control bus and database pools, flushes the logger (5-second cap; see [Logging](/docs/deploying/logging/)), and emits [`server:stopped`](/docs/deploying/hooks/).
+
+If in-flight steps do not yield before `worker.shutdownMs` elapses, Pipes logs an error and finishes closing resources; any stuck runs are recovered automatically by another worker once `worker.leaseDurationMs` expires.
+
+<Aside type="caution" title="Size shutdownMs below orchestrator grace periods and watch handleSignals">
+  - **Kubernetes / ECS headroom:** `worker.shutdownMs` defaults to `30_000ms`—matching Kubernetes' default `terminationGracePeriodSeconds: 30` with zero headroom for HTTP drain, database pool close, and the 5-second logger flush before `SIGKILL`. Lower `worker.shutdownMs` (for example, `20_000ms`) or raise `terminationGracePeriodSeconds` (for example, `45`).
+  - **`handleSignals: true` exits the process:** Pipes installs one-shot `SIGINT`/`SIGTERM` handlers that await `server.stop()`, detach themselves, and **re-raise the signal** (a second signal forces immediate exit). Keep `handleSignals: false` (the default) when embedded in a web server that owns process shutdown, and call `await server.stop()` from your app's shutdown hook.
+</Aside>
+
+## Worker tuning
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `worker.concurrency` | `4` | Max active runs executing concurrently on this node. Parked (`waiting`/`sleeping`) runs consume `0` slots. |
+| `worker.leaseDurationMs` | `60_000` | Run lease and `concurrencyKey` lock expiry window (ms) before another node takes over after a hard crash. |
+| `worker.stepTimeoutMs` | `300_000` | Default per-attempt timeout (ms). Set `0` to disable; overridden per step by `step.timeoutMs`. |
+| `worker.cancelCheckMs` | `15_000` | Fallback database poll interval (ms) for durable cancellations if `LISTEN`/`NOTIFY` is unavailable or disabled. |
+| `worker.shutdownMs` | `30_000` | Maximum drain time (ms) `server.stop()` waits for aborted steps to yield before closing connections. |
+
+See [`PipeServerOptions`](/docs/reference/pipe-server/) for validation rules and every option field.
+
+## Per-step `ctx()` lifecycle and `[Symbol.asyncDispose]`
+
+`PipeServer` calls [`ctx(info)`](/docs/reference/pipe-server/) **once per executed step attempt**—after [`step:before`](/docs/deploying/hooks/), never held open across `waitFor()`/`sleep()` parks or memoized replays:
+
+```ts
+interface PipeCtxInfo {
+  readonly runId: string
+  readonly workflowId: string
+  readonly stepId: string
+  readonly externalKey: string | null
+  readonly signal: AbortSignal
+  readonly logger: LoggerClass
+}
+```
+
+- **Automatic cleanup (top-level only):** Pipes checks and awaits `[Symbol.asyncDispose]()` **only on the top-level object** returned by `ctx()`, in a `finally` block after completion, failure, or abort. Nested clients inside that object are not auto-disposed unless forwarded. Disposal errors log a warning without masking the step outcome.
+- **Factory errors:** Exceptions thrown by `ctx()` follow the step's `retryPolicy` and [`NonRetriableError`](/docs/reference/errors/) rules. Clean up partial resources inside `ctx()` before throwing.
+- **Abort propagation:** `info.signal` (shared with `step.run`) aborts with [`PipeError`](/docs/reference/errors/) (`code: "run_aborted"`) on cancel, shutdown, or lease loss, or an `Error` on step timeout. **Never swallow abort errors** in `try/catch`.
+
+```ts
+ctx: () => {
+  const fulfillment = createFulfillmentClient()
+  return {
+    fulfillment,
+    async [Symbol.asyncDispose]() {
+      await fulfillment.close()
+    },
+  }
+}
+```
+
+## Safe rolling deploys and `workflow.version`
+
+`PipeServer` registers one active definition per `workflow.id`. When a run parked on [`waitFor()`](/docs/reference/directives/) or [`sleep()`](/docs/reference/directives/) wakes on a newly deployed worker, it executes against the newly registered definition:
+
+- **Keep state schemas additive:** Make new state fields optional or backed by `.default(...)` so persisted JSON state from earlier deploys validates cleanly on resume.
+- **Preserve step IDs and signal names:** Keep existing step IDs and wait signal names intact until all parked runs using them complete or cancel.
+- **Track releases with `workflow.version`:** Bump `workflow.version` on changes so `PipeRun.workflowVersion` records which definition started each run.
+- **Isolate breaking shifts with a new workflow ID:** When you need an incompatible schema or graph rewrite while long-lived runs are still parked, deploy the new definition under a distinct ID (for example, `"order-fulfillment-v2"`) alongside the old definition until v1 runs drain.
+
+<CardGrid>
+  <LinkCard
+    title="Topologies & scaling"
+    href="/docs/deploying/topologies/"
+    description="Embedded, standalone, and multi-node split deployments with entity locks and crash takeover."
+  />
+  <LinkCard
+    title="Database & migrations"
+    href="/docs/deploying/database/"
+    description="Schema migrations, advisory locks, PostgreSQL privileges, and connection budgeting."
+  />
+  <LinkCard
+    title="Logging"
+    href="/docs/deploying/logging/"
+    description="Per-step child loggers, safe error redaction, and the 5-second shutdown flush."
+  />
+  <LinkCard
+    title="PipeServer reference"
+    href="/docs/reference/pipe-server/"
+    description="Complete PipeServerOptions, DatabaseConfig, and PipeCtxFactory API reference."
+  />
+</CardGrid>

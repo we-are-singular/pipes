@@ -9,11 +9,14 @@ import { Aside, Badge, Steps } from "@astrojs/starlight/components"
 import TopologyDiagram from "../../../../components/docs/TopologyDiagram.astro"
 
 <div class="cookbook-intro">
-  <p>Split your HTTP control plane from your execution fleet: scale stateless <code>PipeApi</code> instances independently of N <code>PipeServer</code> worker replicas over one PostgreSQL database.</p>
+  <p>Split your HTTP control plane from your execution fleet: scale stateless <code>PipeApi</code> instances independently of N <code>PipeServer</code> worker replicas over one <a href="https://www.postgresql.org/">PostgreSQL</a> database.</p>
   <div class="cookbook-intro__badges">
-    <Badge text="PostgreSQL required" variant="note" />
+    <Badge text="PostgreSQL" variant="note" />
+    <Badge text="Multi-node" variant="note" />
   </div>
 </div>
+
+[PostgreSQL](https://www.postgresql.org/) provides transactional step leases, cross-node `concurrencyKey` mutual exclusion, and `LISTEN`/`NOTIFY` instant cancellation so any number of API and worker pods can coordinate safely without a separate message broker.
 
 <TopologyDiagram />
 
@@ -21,7 +24,7 @@ Walkthrough of [`examples/postgres-workers`](https://github.com/we-are-singular/
 
 ## Goal
 
-- Isolate the site-publishing contract (`Publish`, `signals: { released: Release }`, [`concurrencyKey`](/docs/reference/workflows-and-steps/)) with [`createPipes()`](/docs/reference/workflows-and-steps/) in `src/workflows/spec.ts`.
+- Isolate the site-publishing contract (`Publish`, `signals: { released: Release }`, [`concurrencyKey`](/docs/reference/workflows/)) with [`createPipes()`](/docs/reference/workflows/) in `src/workflows/spec.ts`.
 - Run `src/api.ts` via [`PipeApi.open()`](/docs/reference/pipe-api/) importing only `spec.ts` so API containers never load worker loops or step SDKs.
 - Run N independent `src/worker.ts` replicas ([`PipeServer`](/docs/reference/pipe-server/) with `handleSignals: true`), claiming steps exclusively and enforcing per-site `concurrencyKey` mutual exclusion across nodes.
 - Propagate [`client.cancel(runId)`](/docs/reference/pipe-client/) from API pods to active workers in milliseconds and recover automatically after `SIGKILL` once `worker.leaseDurationMs` expires.
@@ -314,21 +317,21 @@ ok  the API and the surviving worker stopped cleanly on SIGTERM
 4. **Instant cancel and crash takeover.** [`POST /v1/runs/:id/cancel`](/docs/reference/http-endpoints/) marks the run canceled in PostgreSQL and notifies workers immediately (falling back to `worker.cancelCheckMs` polling). After `SIGKILL`, a surviving replica takes over once `worker.leaseDurationMs` expires; on `SIGTERM`, `handleSignals: true` drains or yields active steps before re-raising `SIGTERM`.
 </Steps>
 
-Behind PgBouncer or another transaction pooler, set `database.listenUrl` on [`DatabaseConfig`](/docs/reference/pipe-server/) to a direct session-mode PostgreSQL URL for instant cancels, or set `database.listen: false` to rely on `worker.cancelCheckMs` polling. See [Database operations](/docs/reference/database-operations/) and [Storage backends](/docs/adapters/storage/).
+Behind PgBouncer or another transaction pooler, set `database.listenUrl` on [`DatabaseConfig`](/docs/reference/pipe-server/) to a direct session-mode PostgreSQL URL for instant cancels, or set `database.listen: false` to rely on `worker.cancelCheckMs` polling. See [Database & migrations](/docs/deploying/database/) and [PostgreSQL adapter](/docs/adapters/postgresql/).
 
 ## Failure and security notes
 
 - **At-least-once execution after `SIGKILL`.** If a worker dies mid-step before committing, a surviving replica re-runs that step once `worker.leaseDurationMs` expires. Key external side effects in `build` and `release` by `runId` or `commit`.
 - **Non-loopback token guard.** `src/api.ts` exits with code `2` when `HOST` is non-loopback and `PIPES_TOKEN` is unset. Inject a high-entropy `PIPES_TOKEN` from a secrets manager and terminate TLS in front of the API.
-- **Startup migrations and `runMigrations: false`.** Concurrent replicas boot safely with the default `runMigrations: true`. Pipes ships no standalone migration CLI: for a pre-deploy step, open and close [`openPipeClient()`](/docs/reference/pipe-client/) once before rolling pods. `database.runMigrations: false` skips only the underlying workflow engine's migrations; Pipes' own store still checks its migration table on startup (see [Database operations](/docs/reference/database-operations/)).
+- **Startup migrations and `runMigrations: false`.** Concurrent replicas boot safely with the default `runMigrations: true`. Pipes ships no standalone migration CLI: for a pre-deploy step, open and close [`openPipeClient()`](/docs/reference/pipe-client/) once before rolling pods. `database.runMigrations: false` skips only the underlying workflow engine's migrations; Pipes' own store still checks its migration table on startup (see [Database & migrations](/docs/deploying/database/)).
 - **Lease sizing.** Default `worker.leaseDurationMs` is `60_000` ms (renewed automatically while alive). Shorter leases speed up takeover (`PIPE_LEASE_MS=2000` in smoke), while overly short leases risk spurious handoffs during GC pauses.
 
 <Aside type="caution" title="Connection sizing and consistent uniqueExternalKey">
-  Each `PipeApi.open()` and `PipeServer` opens a store pool (`database.maxConnections`, default `10`), an execution-engine pool, and a cancel-notification connection (`PipeServer` holds one dedicated listener connection while `listen: true`). Size `maxConnections` across API + worker replicas to stay below PostgreSQL's `max_connections` — see [Database operations](/docs/reference/database-operations/). Pass [`uniqueExternalKey: true`](/docs/reference/pipe-server/) consistently on every `PipeApi.open()` and `PipeServer` sharing the database.
+  Each `PipeApi.open()` and `PipeServer` opens a store pool (`database.maxConnections`, default `10`), an execution-engine pool, and a cancel-notification connection (`PipeServer` holds one dedicated listener connection while `listen: true`). Size `maxConnections` across API + worker replicas to stay below PostgreSQL's `max_connections` — see [Database & migrations](/docs/deploying/database/). Pass [`uniqueExternalKey: true`](/docs/reference/pipe-server/) consistently on every `PipeApi.open()` and `PipeServer` sharing the database.
 </Aside>
 
 ## Related docs
 
-- [Runtime & deployment topologies](/docs/runtime-and-topologies/) · [Storage backends](/docs/adapters/storage/) · [HTTP control plane](/docs/http-api/) · [Remote client & parity](/docs/remote-client/) · [Signals & human-in-the-loop](/docs/signals/)
-- Reference: [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/) · [PipeApi](/docs/reference/pipe-api/) · [HTTP endpoints](/docs/reference/http-endpoints/) · [Database operations](/docs/reference/database-operations/)
+- [Topologies & scaling](/docs/deploying/topologies/) · [Database & migrations](/docs/deploying/database/) · [PostgreSQL adapter](/docs/adapters/postgresql/) · [HTTP API](/docs/http-api/) · [Remote client](/docs/remote-client/) · [Signals & waits](/docs/signals/)
+- Reference: [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/) · [PipeApi](/docs/reference/pipe-api/) · [HTTP /v1 endpoints](/docs/reference/http-endpoints/)
 - Example source: [`examples/postgres-workers`](https://github.com/we-are-singular/pipes/tree/main/examples/postgres-workers)

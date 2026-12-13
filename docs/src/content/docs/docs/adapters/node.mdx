@@ -5,11 +5,11 @@ description: Serve PipeApi with the built-in api.listen() TCP server, PipeServer
 
 import { Aside } from "@astrojs/starlight/components"
 
-Bridge `node:http` and `node:https` to [`PipeApi`](/docs/reference/pipe-api/) with zero extra dependencies—either through the built-in TCP server (`api.listen()`, [`PipeServer({ http })`](/docs/reference/pipe-server/)) or by mounting `toNodeHandler(api)` onto an existing server.
+Node.js includes built-in [`node:http`](https://nodejs.org/api/http.html) and `node:https` server modules for serving HTTP traffic with zero third-party web framework dependencies. `@we-are-singular/pipes/http/node` bridges those modules to [`PipeApi`](/docs/reference/pipe-api/)—either through the built-in TCP server (`api.listen()`, [`PipeServer({ http })`](/docs/reference/pipe-server/)) or by mounting `toNodeHandler(api)` onto an existing server.
 
 ## Built-in TCP server (`api.listen()` and `PipeServer({ http })`)
 
-Open a stateless [`PipeApi`](/docs/reference/pipe-api/) (passing pure [`WorkflowSpec`](/docs/reference/workflows-and-steps/) modules, [`DatabaseConfig`](/docs/adapters/storage/), and [`PipeAuth`](/docs/reference/pipe-api/)) and call `api.listen()`:
+Open a stateless [`PipeApi`](/docs/reference/pipe-api/) (passing pure [`WorkflowSpec`](/docs/reference/workflows/) modules, [`DatabaseConfig`](/docs/reference/pipe-server/), and [`PipeAuth`](/docs/reference/pipe-api/)) and call `api.listen()`:
 
 ```ts
 import { PipeApi } from "@we-are-singular/pipes"
@@ -220,7 +220,7 @@ Behind a TLS-terminating proxy (nginx, Envoy, Caddy, or a cloud load balancer):
 ## References
 
 - [Adapters overview](/docs/adapters/)
-- [HTTP control plane](/docs/http-api/)
+- [HTTP API](/docs/http-api/)
 - [PipeApi reference](/docs/reference/pipe-api/)
-- [HTTP endpoints](/docs/reference/http-endpoints/)
-- [Remote client & parity](/docs/remote-client/)
+- [HTTP /v1 endpoints](/docs/reference/http-endpoints/)
+- [Remote client](/docs/remote-client/)

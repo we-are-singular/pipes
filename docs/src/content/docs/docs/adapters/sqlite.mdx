@@ -1,0 +1,124 @@
+---
+title: SQLite
+description: Configure zero-dependency SQLite storage with Node.js 26's built-in node:sqlite module for in-memory tests and durable single-host WAL deployments.
+---
+
+import { Aside } from "@astrojs/starlight/components"
+
+[SQLite](https://www.sqlite.org/) is a self-contained, embedded relational database engine that runs in-process with zero external services. Pipes uses Node.js 26's built-in [`node:sqlite`](https://nodejs.org/api/sqlite.html) module to persist both the OpenWorkflow engine state and the [`pipes_*` tables](/docs/deploying/database/) with no extra dependencies.
+
+## Zero-config `:memory:` vs durable WAL file
+
+[`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`openPipeClient()`](/docs/reference/pipe-client/) each accept a SQLite [`DatabaseConfig`](/docs/reference/pipe-server/) as `undefined`, a path string, or an explicit options object:
+
+```ts
+import { mkdirSync } from "node:fs"
+import { PipeServer, type DatabaseConfig } from "@we-are-singular/pipes"
+import { triageWorkflow } from "./workflows/steps.js"
+
+// 1. Omitted or ":memory:" -> isolated in-memory SQLite (namespace: "default")
+const ephemeral: DatabaseConfig = ":memory:"
+
+// 2. Shorthand file path -> durable WAL SQLite (namespace: "default")
+const fileShorthand: DatabaseConfig = "./pipes.db"
+
+// 3. Explicit SQLite options with a custom namespace
+mkdirSync(".pipes", { recursive: true })
+const sqliteExplicit: DatabaseConfig = {
+  sqlite: ".pipes/billing.db",
+  namespace: "billing",
+}
+
+const server = new PipeServer({
+  workflows: [triageWorkflow],
+  database: sqliteExplicit,
+})
+```
+
+### In-memory mode (`:memory:`)
+
+Omitting `database` or passing `":memory:"` / `{ sqlite: ":memory:" }` starts an ephemeral in-memory database that requires no disk I/O and cleans up automatically when closed. It is the fastest choice for local prototypes and unit/integration suites (see [Testing workflows](/docs/testing/) and [`createTestServer`](/docs/reference/testing/)).
+
+<Aside type="caution" title="In-memory SQLite is isolated per call">
+  Each `PipeServer`, `PipeApi.open()`, or `openPipeClient()` call with `":memory:"` creates its own private database. To serve HTTP against an in-memory server, call `server.api(...)` on the running server rather than `PipeApi.open()`.
+</Aside>
+
+### Durable WAL file (`{ sqlite: "./pipes.db" }`)
+
+Passing a file path opens SQLite in **WAL (Write-Ahead Logging)** mode with a **5-second `busy_timeout`** and serialized immediate writes.
+
+- **Create parent directories first:** `node:sqlite` does not auto-create missing folders. Passing `.pipes/pipes.db` when `.pipes/` does not exist fails startup with [`PipeError`](/docs/reference/errors/) `database_unavailable` (`SQLITE_CANTOPEN`). Either store the file in an existing folder (such as `./pipes.db`) or call `mkdirSync(".pipes", { recursive: true })` before `server.start()`.
+- **Migrations run automatically:** Pipes initializes and migrates the engine and `pipes_*` schema automatically on open (see [Database & migrations](/docs/deploying/database/)).
+
+## Configuration options and validation
+
+Validation runs eagerly and throws [`PipeError`](/docs/reference/errors/) (`code: "invalid_config"`) before opening any file:
+
+| Field | Default | Validation / Contract |
+| --- | --- | --- |
+| `sqlite` | `":memory:"` | Non-empty file path or `":memory:"`. Rejects URL schemes (`sqlite://`, `mysql://`). |
+| `namespace` | `"default"` | 1–100 chars (`^[a-z0-9][a-z0-9._-]{0,99}$/i`). Isolates runs, [signals](/docs/signals/), [`concurrencyKey`](/docs/workflows/) locks, `uniqueExternalKey`, and cancel delivery. |
+
+### `namespace` isolation
+
+Multiple logical services or tenants can share one SQLite file cleanly by setting distinct `namespace` values. Queries, signals, `concurrencyKey` serialization, `uniqueExternalKey` uniqueness, and cancellation checks are all scoped to the configured `namespace`.
+
+## Restart recovery
+
+A WAL file persists run state, step attempts, transitions, pending [signals](/docs/signals/), and `sleep()` / `waitFor()` deadlines to local disk. When a `PipeServer` restarts against the same SQLite file:
+
+- Completed steps are not re-executed; replay resumes from the last committed step outcome.
+- Runs waiting on a signal or durable sleep keep their deadlines and resume when the signal arrives or the timer expires.
+- In-flight steps interrupted by a crash are reclaimed after `worker.leaseDurationMs` expires (see [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/)).
+
+## `uniqueExternalKey` safety
+
+Passing `uniqueExternalKey: true` to [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), or [`openPipeClient()`](/docs/reference/pipe-client/) creates a partial unique index on `(namespace_id, workflow_id, external_key)` where `external_key IS NOT NULL AND retried_from_run_id IS NULL`:
+
+- **Scoped per `namespace` and `workflowId`:** Separate workflows or namespaces can reuse the same `externalKey`.
+- **Retried runs are exempt:** [`client.retry()`](/docs/reference/pipe-client/) preserves the original `externalKey` across retries without conflict.
+- **Additive:** Enabling creates the index if absent; instances using the default `uniqueExternalKey: false` never drop it.
+- **Fail-fast on duplicates:** Pre-existing duplicate non-retried keys fail startup with [`PipeError`](/docs/reference/errors/) `duplicate_external_key` (`409`). Deduplicate rows before enabling.
+
+## Single-host boundaries and graduating to PostgreSQL
+
+SQLite is designed for **single-host** deployments. Keep these limits in mind:
+
+| Capability | SQLite `:memory:` | SQLite WAL file |
+| --- | --- | --- |
+| **Survives restart** | No | Yes (local disk) |
+| **Multi-node workers** | No | **No — single host only** |
+| **Writer concurrency** | Single process, in-memory | WAL mode, 5 s `busy_timeout`, serialized immediate writes |
+| **Clock authority** | Local Node.js clock | Local Node.js clock |
+| **Cancel delivery** | Immediate in-process | Immediate in-process; `worker.cancelCheckMs` poll (15 s default) for sibling local processes |
+
+- **Local disk only:** Never place a SQLite database on NFS, SMB, EFS, or multi-host container volumes—SQLite file locking breaks over network filesystems.
+- **Prefer one process per host:** Serving `server.api(...)` inside the same Node.js process delivers [`client.cancel()`](/docs/cancellation/) immediately. Sibling OS processes pointing at the same local file cannot push live cancel events and rely on `worker.cancelCheckMs` polling.
+
+Graduate to [PostgreSQL](/docs/adapters/postgresql/) when you need any of the following:
+
+- Multiple worker nodes with exclusive row-level claiming and automatic crash takeover ([Topologies & scaling](/docs/deploying/topologies/)).
+- Stateless `PipeApi.open()` replicas scaled independently from `PipeServer` workers.
+- Instant cross-node cancellation via `LISTEN`/`NOTIFY`.
+- Centralized database clock authority (`clock_timestamp()`) across hosts for signal expiry and `concurrencyKey` leases.
+
+Because workflow definitions are backend-agnostic, switching from SQLite to PostgreSQL only requires installing `postgres` and changing `database` in [`DatabaseConfig`](/docs/reference/pipe-server/).
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| [`PipeError`](/docs/reference/errors/) `invalid_config` | Invalid `namespace` or URL scheme (`sqlite://`) passed to `sqlite`. | Pass a plain path (`"./pipes.db"`) or `":memory:"` and a valid `namespace`. |
+| `PipeError` `database_unavailable` (`SQLITE_CANTOPEN`) | Parent directory for the SQLite file does not exist or is not writable. | Create the folder first with `mkdirSync(..., { recursive: true })` or use `./pipes.db`. |
+| `PipeError` `duplicate_external_key` (`409`) | Duplicate non-retried `(namespace_id, workflow_id, external_key)` rows exist. | Deduplicate rows before enabling `uniqueExternalKey: true`. |
+| `PipeApi.open()` sees zero runs | Both `PipeServer` and `PipeApi.open()` used omitted / `":memory:"` SQLite. | Serve `server.api(...)` in-process, share a SQLite file, or move to [PostgreSQL](/docs/adapters/postgresql/). |
+| `SQLITE_BUSY` under heavy writes | Multi-process write contention past the 5 s `busy_timeout`, or SQLite on a network mount. | Keep SQLite on local disk in one process, or switch to [PostgreSQL](/docs/adapters/postgresql/). |
+
+## References
+
+- [PostgreSQL adapter](/docs/adapters/postgresql/)
+- [Database & migrations](/docs/deploying/database/)
+- [Fastify + SQLite service recipe](/docs/cookbook/fastify-sqlite/)
+- [Testing workflows](/docs/testing/)
+- [PipeServer reference](/docs/reference/pipe-server/)
+- [Adapters overview](/docs/adapters/)

@@ -1,0 +1,121 @@
+---
+title: Directives & loops
+description: Control step transitions with branded directives (next, done, goto, retry, waitFor, sleep), apply shallow or Immer draft state patches, and bound loops with maxAttempts, maxVisits, maxTransitions, and onExhausted.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Every step returns a branded [control directive](/docs/reference/directives/) describing the next state transition and an optional `StatePatch`. Because directives are explicit and bounded, every workflow path is auditable and guaranteed to terminate.
+
+## The six branded control directives
+
+| Directive | Signature | Behavior |
+| --- | --- | --- |
+| **`next`** | `next(patch?)` | Applies optional `patch` and advances to the next step. On the final step, marks the run `completed`. |
+| **`done`** | `done(patch?)` | Applies optional `patch` and marks the run `completed` immediately. |
+| **`goto`** | `goto(stepId, { patch?, note? })` | Applies `patch` and jumps to `stepId`. Resets `attempt = 1`, `infraAttempt = 1`, and increments `visit` on `stepId` (including self-`goto`). |
+| **`retry`** | `retry({ patch?, note?, delayMs? })` | Applies `patch` and re-runs the **current** step (`attempt + 1`, `infraAttempt = 1`). `delayMs > 0` parks in `sleeping`. Escalates via `onExhausted` past `maxAttempts`. |
+| **`waitFor`** | `waitFor(signal, { patch?, meta?, timeoutMs?, onTimeout? })` | Applies `patch` and parks in `waiting` (0 worker slots) until [`client.signal()`](/docs/reference/pipe-client/) arrives or `timeoutMs` (default 14 days) expires. |
+| **`sleep`** | `sleep(durationMs, { patch? })` | Applies `patch`, parks in `sleeping` (0 worker slots) for `durationMs`, then **advances to the next step** (or completes on the final step). |
+
+<Aside type="caution" title="waitFor() re-runs the current step; sleep() advances">
+  When a signal wakes `waitFor()`, Pipes invokes the **current step's `run()` from line 1** with `signalName` and `signalData` set. Gate pre-wait side effects on `state` or `signalName`. By contrast, `sleep()` advances to the **next** step when the timer expires.
+</Aside>
+
+Invalid directive arguments fail synchronously with [`NonRetriableError`](/docs/reference/errors/) (`code: "invalid_directive"`). See [Directives & transitions reference](/docs/reference/directives/) for validation rules and exact counter transitions.
+
+## Updating state with `StatePatch<TState>`
+
+Because [`state`](/docs/workflows/) is deeply frozen inside every step, all state mutations pass through a [`StatePatch<TState>`](/docs/reference/directives/):
+
+1. **Shallow partial object (`Partial<TState>`):** Replaces listed top-level fields. Setting a key to `undefined` deletes that optional key.
+2. **Immer draft recipe (`(draft: Draft<TState>) => void | TState`):** Mutates nested objects or arrays on `draft`, or returns a replacement state object.
+
+```ts
+// 1. Shallow partial object
+return next({ draft: "Updated text", approved: true })
+
+// 2. Immer draft recipe — use `{ ... }` braces so the arrow returns `void`.
+return goto("draft", {
+  note: "Missing refund policy link",
+  patch: draft => {
+    draft.notes.push("Missing refund policy link")
+    draft.revision += 1
+  },
+})
+```
+
+<Aside type="caution" title="Avoid implicit-return arrow functions in Immer patches">
+  `patch: draft => draft.notes.push("x")` mutates `draft` **and** implicitly returns the new array length. Immer forbids mutating a draft and returning a value, so wrap draft mutations in curly braces (`draft => { draft.notes.push("x") }`).
+</Aside>
+
+After applying a patch, Pipes checks JSON serializability (`state_not_serializable`) and validates the resulting object against `workflow.state` (`state_validation_failed`). See [Workflows & state](/docs/workflows/) for the allowed JSON types.
+
+## Bounded loops and exhaustion policies
+
+Three layered limits guarantee every `retry()` and `goto()` cycle terminates:
+
+| Limit | Configured on | Default | What it counts | When exceeded |
+| --- | --- | --- | --- | --- |
+| **`maxAttempts`** | Step or `workflow.defaults` | `3` | Semantic attempts (`1..maxAttempts`) within one visit | Applies step's `onExhausted` (`attempts_exhausted`) |
+| **`maxVisits`** | Step or `workflow.defaults` | `5` | Total entries into `targetStep` (including self-`goto`) | Applies `targetStep`'s `onExhausted` (`cycle_limit_exceeded`) |
+| **`maxTransitions`** | Workflow | `25` (max `300`) | Total state-changing transitions across the run | **Always fails** with [`cycle_limit_exceeded`](/docs/reference/errors/) (hard cap) |
+
+### Configuring `onExhausted`
+
+Configure [`ExhaustedPolicy`](/docs/reference/directives/) per step or in `workflow.defaults`:
+
+- **`"fail"` (default):** Fails immediately with `attempts_exhausted` or `cycle_limit_exceeded`.
+- **`{ waitFor: "signal_name", meta? }`:** Parks in `waiting` (14-day default timeout, `onTimeout: "fail"`), merges `{ ...meta, exhausted: true, reason }` into `run.waiting.meta`, and resets `attempt = 1` when an operator resumes or redirects the run via `client.signal()`.
+- **`{ goto: "fallback_step" }`:** Redirects once with re-escalation disabled so fallback cycles always terminate.
+
+```ts
+const workflow = pipes.workflow({
+  id: "content-pipeline",
+  state: PipelineState,
+  steps: ["draft", "review", "escalate"] as const,
+  maxTransitions: 20,
+  defaults: {
+    maxAttempts: 3,
+    maxVisits: 4,
+    onExhausted: "fail",
+  },
+})
+
+const draft = workflow.step("draft", {
+  maxAttempts: 2,
+  maxVisits: 3,
+  onExhausted: { goto: "escalate" },
+  run: ({ state, next, retry }) => {
+    if (!state.ready) {
+      return retry({ note: "Waiting for content check" })
+    }
+    return next()
+  },
+})
+```
+
+### Semantic `retry()` vs infrastructure `step.retryPolicy`
+
+- **Semantic `retry()`:** Step runs cleanly, inspects its result, and returns `retry({ note, patch, delayMs })`. Commits `patch`, increments `attempt` (bounded by `maxAttempts`), resets `infraAttempt = 1`, and escalates via `onExhausted`.
+- **Infrastructure `step.retryPolicy`:** Step throws an uncaught error. Never patches state, increments `infraAttempt` up to `maximumAttempts` (default `1`), and fails the run directly when exhausted without triggering `onExhausted`.
+
+See [Errors & retries](/docs/errors-and-retries/) for the full failure and backoff model.
+
+<CardGrid>
+  <LinkCard
+    title="Signals & human-in-the-loop"
+    href="/docs/signals/"
+    description="Park runs durably with waitFor, declarative schemas, race-free buffering, and onTimeout."
+  />
+  <LinkCard
+    title="Errors & retries"
+    href="/docs/errors-and-retries/"
+    description="Separate semantic retries from infrastructure retryPolicy backoff and NonRetriableError."
+  />
+  <LinkCard
+    title="Directives & transitions reference"
+    href="/docs/reference/directives/"
+    description="Exhaustive directive signatures, validation rules, and counter transitions."
+  />
+</CardGrid>

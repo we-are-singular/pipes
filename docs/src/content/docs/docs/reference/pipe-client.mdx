@@ -1,11 +1,11 @@
 ---
-title: PipeClient & HTTP client
-description: Reference for PipeClient, openPipeClient, PipeClientOptions, createHttpPipeClient, HttpPipeClientOptions, control-plane methods, and option/return types.
+title: PipeClient
+description: Reference for PipeClient, openPipeClient, OwnedPipeClient, PipeClientOptions, workflow inspection types, control-plane method semantics, and option/return types.
 ---
 
 import { Aside } from "@astrojs/starlight/components"
 
-`PipeClient` is the unified control-plane interface exposed by [`server.client`](/docs/reference/pipe-server/#lifecycle-methods-and-properties), `openPipeClient()`, and `createHttpPipeClient()`. All symbols on this page are exported from `@we-are-singular/pipes`.
+`PipeClient` is the unified control-plane interface exposed by [`server.client`](/docs/reference/pipe-server/#lifecycle-methods-and-properties), `openPipeClient()`, and [`createHttpPipeClient()`](/docs/reference/http-client/). All symbols on this page are exported from `@we-are-singular/pipes`. For the remote HTTP client (`createHttpPipeClient` and `HttpPipeClientOptions`), see [HTTP client](/docs/reference/http-client/).
 
 ## `PipeClient`
 
@@ -30,18 +30,18 @@ export interface PipeClient {
 
 | Method | Return type | Key behavior |
 | --- | --- | --- |
-| `listWorkflows()` | `readonly` [`WorkflowInfo`](#workflow-inspection-types)`[]` | Lists registered specs with `id`, `version`, `maxTransitions`, `steps`, [`graph`](/docs/reference/workflows-and-steps/#workflowgraph), and optional `meta`. |
+| `listWorkflows()` | `readonly` [`WorkflowInfo`](#workflow-inspection-types)`[]` | Lists registered specs with `id`, `version`, `maxTransitions`, `steps`, [`graph`](/docs/reference/workflows/#workflowgraph), and optional `meta`. |
 | `getWorkflow(workflowId)` | [`WorkflowDetail`](#workflow-inspection-types) | Returns `WorkflowInfo` plus live `counts` (`WorkflowRunCounts`). Throws [`workflow_not_found`](/docs/reference/errors/#client-and-control-plane-errors) (`404`) if unregistered. |
-| `getWorkflowSummary(workflowId)` | [`WorkflowRunCounts`](#workflow-inspection-types) | Counts runs by [`RunStatus`](/docs/reference/models/#piperun) and active runs per step (most crowded first). Throws `workflow_not_found` (`404`) if unregistered. |
+| `getWorkflowSummary(workflowId)` | [`WorkflowRunCounts`](#workflow-inspection-types) | Counts runs by [`RunStatus`](/docs/reference/run-models/#piperun) and active runs per step (most crowded first). Throws `workflow_not_found` (`404`) if unregistered. |
 | `trigger(workflowId, options)` | [`TriggerResult`](#option-and-return-types) | Validates `state` and `startAt` (`400` on invalid). Replaying an existing `idempotencyKey` with identical canonical `(state, startAt, externalKey)` returns `{ run, created: false }`; differing parameters throw `idempotency_conflict` (`409`). |
-| `getRun(runId)` | [`PipeRun`](/docs/reference/models/#piperun) | Fetches a single run. Throws `run_not_found` (`404`) if missing. |
-| `listRuns(filter?, page?)` | [`Page<PipeRun>`](/docs/reference/models/#page-pagerequest-and-listrunsfilter) | Ordered newest first by `createdAt` descending, then `id` descending. Default `limit: 50`, max `200`. |
-| `listSteps(runId, page?)` | `Page<`[`StepAttemptRecord`](/docs/reference/models/#stepattemptrecord)`>` | Throws `run_not_found` (`404`) if missing. Ordered chronologically by `createdAt` ascending, then `id` ascending. |
-| `listHistory(runId, page?)` | `Page<`[`TransitionRecord`](/docs/reference/models/#transitionrecord)`>` | Throws `run_not_found` (`404`) if missing. Ordered by `seq` ascending. |
+| `getRun(runId)` | [`PipeRun`](/docs/reference/run-models/#piperun) | Fetches a single run. Throws `run_not_found` (`404`) if missing. |
+| `listRuns(filter?, page?)` | [`Page<PipeRun>`](/docs/reference/run-models/#page-pagerequest-and-listrunsfilter) | Ordered newest first by `createdAt` descending, then `id` descending. Default `limit: 50`, max `200`. |
+| `listSteps(runId, page?)` | `Page<`[`StepAttemptRecord`](/docs/reference/run-models/#stepattemptrecord)`>` | Throws `run_not_found` (`404`) if missing. Ordered chronologically by `createdAt` ascending, then `id` ascending. |
+| `listHistory(runId, page?)` | `Page<`[`TransitionRecord`](/docs/reference/run-models/#transitionrecord)`>` | Throws `run_not_found` (`404`) if missing. Ordered by `seq` ascending. |
 | `signal(runId, name, data?, options?)` | [`SignalReceipt`](#option-and-return-types) | Buffers durably, attempts immediate delivery for up to `200 ms`, and returns `status: "delivered"` (`delivered: true`) if the run woke immediately; otherwise leaves it `"pending"` (`delivered: false`). Throws `run_finished` (`410`) on terminal runs, except idempotent replays of an already-recorded key (which return the original outcome with `duplicate: true`; differing content throws `409 idempotency_conflict`). |
-| `cancel(runId)` | [`PipeRun`](/docs/reference/models/#piperun) | Durably transitions an active run to `"canceled"`, notifies active workers (locally and over PostgreSQL `LISTEN`/`NOTIFY` when enabled), and emits [`"workflow:cancel"`](/docs/reference/hooks/#split-node-cancel-behavior). Idempotent if already `"canceled"`; throws `run_finished` (`409`) if `"completed"` or `"failed"`. |
-| `retry(runId, options?)` | [`PipeRun`](/docs/reference/models/#piperun) | Creates a new run with `retriedFromRunId: runId`, cloning `source.state` (optionally patched) and `source.externalKey` from a `"failed"` or `"canceled"` run (throws `409 run_not_retryable` for active or `"completed"` runs). Omitting `startAt` defaults to `source.currentStep` (`startAt: null` starts from `steps[0]`, and `startAt: "<stepId>"` starts at that step) across both in-process and HTTP clients. |
-| `waitForRun(runId, options?)` | [`PipeRun`](/docs/reference/models/#piperun) | Polls until `options.until(run)` returns `true`, or until `status` is `"completed"`, `"failed"`, or `"canceled"` when `until` is omitted. Throws [`PipeError`](/docs/reference/errors/#pipeerror) (`run_wait_timeout`, `details: { runId, timeoutMs, status }`) when the deadline expires. |
+| `cancel(runId)` | [`PipeRun`](/docs/reference/run-models/#piperun) | Durably transitions an active run to `"canceled"`, notifies active workers (locally and over PostgreSQL `LISTEN`/`NOTIFY` when enabled), and emits [`"workflow:cancel"`](/docs/reference/hooks/#split-node-cancel-behavior). Idempotent if already `"canceled"`; throws `run_finished` (`409`) if `"completed"` or `"failed"`. |
+| `retry(runId, options?)` | [`PipeRun`](/docs/reference/run-models/#piperun) | Creates a new run with `retriedFromRunId: runId`, cloning `source.state` (optionally patched) and `source.externalKey` from a `"failed"` or `"canceled"` run (throws `409 run_not_retryable` for active or `"completed"` runs). Omitting `startAt` defaults to `source.currentStep` (`startAt: null` starts from `steps[0]`, and `startAt: "<stepId>"` starts at that step) across both in-process and HTTP clients. |
+| `waitForRun(runId, options?)` | [`PipeRun`](/docs/reference/run-models/#piperun) | Polls until `options.until(run)` returns `true`, or until `status` is `"completed"`, `"failed"`, or `"canceled"` when `until` is omitted. Throws [`PipeError`](/docs/reference/errors/#pipeerror) (`run_wait_timeout`, `details: { runId, timeoutMs, status }`) when the deadline expires. |
 
 <Aside type="caution" title="Important trigger, signal, and retry caveats">
   - **Untyped `trigger()` state:** `TriggerOptions.state` is `Record<string, unknown>` (not narrowed per `workflowId` at compile time) and validated at runtime against `workflow.state`.
@@ -133,7 +133,7 @@ export interface WaitForRunOptions {
 }
 ```
 
-`until` works identically on both `PipeClient.waitForRun` and `createHttpPipeClient.waitForRun`:
+`until` works identically on both `PipeClient.waitForRun` and [`createHttpPipeClient.waitForRun`](/docs/reference/http-client/#request-timeouts-and-waitforrun-budget):
 
 ```ts
 const parked = await client.waitForRun(run.id, { until: r => r.status === "waiting" })
@@ -164,37 +164,9 @@ export interface OwnedPipeClient extends PipeClient {
 export function openPipeClient(options: PipeClientOptions): Promise<OwnedPipeClient>
 ```
 
-- **Pure specs only:** Accepts [`AnyWorkflowSpec`](/docs/reference/workflows-and-steps/#workflowspec-and-anyworkflowspec) contracts without importing step handlers or worker dependencies.
+- **Pure specs only:** Accepts [`AnyWorkflowSpec`](/docs/reference/workflows/#workflowspec-and-anyworkflowspec) contracts without importing step handlers or worker dependencies.
 - **Default logger:** Defaults to `createLogger({ app: "pipes", errorMode: "safe" })` (not silent). Pass `logger: { level: "silent" }` to suppress output.
 - **Hooks scope:** Only [`"workflow:cancel"`](/docs/reference/hooks/#split-node-cancel-behavior) can emit on `PipeClientOptions.hooks` because no worker runs in this process.
 - **Resource cleanup:** Always call `await client.close()` during shutdown to release database pools and notification connections.
 
-## `createHttpPipeClient`
-
-Returns a `PipeClient` backed by HTTP calls against a [`PipeApi`](/docs/reference/pipe-api/) instance. Reconstructs remote `{ error: { code, message, details? } }` responses into `PipeError` instances preserving `code`, `status`, and `details`. See [Remote client & parity](/docs/remote-client/) for usage guides.
-
-```ts
-export interface HttpPipeClientOptions {
-  /** Base URL including basePath (e.g. "http://127.0.0.1:3000/v1" or server.address.url). */
-  readonly baseUrl: string
-  /** Sent as `Authorization: Bearer <token>` on every request. */
-  readonly token?: string
-  /** Static headers or per-request async factory. Merged over `token`. */
-  readonly headers?:
-    | Readonly<Record<string, string>>
-    | (() => Readonly<Record<string, string>> | Promise<Readonly<Record<string, string>>>)
-  /** Custom fetch implementation (default: global `fetch`). */
-  readonly fetch?: typeof fetch
-  /** Per-request timeout in ms (default: 30_000). Set 0 to disable. */
-  readonly timeoutMs?: number
-}
-
-export function createHttpPipeClient(options: HttpPipeClientOptions): PipeClient
-```
-
-### Header precedence and timeout behavior
-
-- **Header precedence:** `token` sets `Authorization: Bearer <token>` first; `headers` (static object or per-request callback) merges **over** `token`, enabling rotating bearer tokens or custom trace headers. If `headers()` throws, `createHttpPipeClient` throws [`PipeError`](/docs/reference/errors/#pipeerror) (`invalid_config`).
-- **Per-request timeout:** Defaults to `30_000` ms (`0` disables). Negative or non-finite values throw `invalid_config` on construction. Expired requests throw `PipeError` (`api_timeout`, `details: { timeoutMs }`).
-- **Transport and proxy errors:** Network or DNS failures throw `PipeError` (`api_unreachable`). Non-envelope HTTP error responses or invalid JSON bodies throw `PipeError` (`api_error`, `status`).
-- **`waitForRun` deadline cap:** Caps each poll's HTTP timeout to the remaining wait budget; if a capped poll hits `api_timeout`, `waitForRun` converts it into `PipeError` (`run_wait_timeout`).
+Need to connect over HTTP instead of opening a database pool? Use [`createHttpPipeClient()`](/docs/reference/http-client/) against a deployed [`PipeApi`](/docs/reference/pipe-api/).

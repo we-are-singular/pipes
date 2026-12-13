@@ -38,7 +38,7 @@ export type TestServerOptions<TAppCtx = Record<string, never>> = Omit<
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `workflows` | `readonly` [`AnyWorkflowDefinition<TAppCtx>`](/docs/reference/workflows-and-steps/#workflowdefinition-and-anyworkflowdefinition)`[]` | *(required)* | Workflows registered on the test server. |
+| `workflows` | `readonly` [`AnyWorkflowDefinition<TAppCtx>`](/docs/reference/workflows/#workflowdefinition-and-anyworkflowdefinition)`[]` | *(required)* | Workflows registered on the test server. |
 | `ctx` | [`PipeCtxFactory<TAppCtx>`](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo) | `undefined` | Injects test doubles, fake clients, or disposable fixtures into steps. |
 | `database` | `string` | `":memory:"` | SQLite target passed as `{ sqlite: database }`. Pass a temporary file path to test crash/restart recovery. |
 | `logger` | [`PipeLogger`](/docs/reference/pipe-server/#pipelogger) | `{ level: "silent" }` | Override to view logs while debugging a test. |
@@ -119,7 +119,7 @@ export interface TestPipeServer<TAppCtx = Record<string, never>> {
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| `trigger` | `(workflowId, state, options?: TestTriggerOptions) => Promise<PipeRun>` | Wraps [`client.trigger(workflowId, { state, ...options })`](/docs/reference/pipe-client/#method-semantics) and returns [`PipeRun`](/docs/reference/models/#piperun) directly. `state` is the second positional argument here (unlike `PipeClient.trigger`). |
+| `trigger` | `(workflowId, state, options?: TestTriggerOptions) => Promise<PipeRun>` | Wraps [`client.trigger(workflowId, { state, ...options })`](/docs/reference/pipe-client/#method-semantics) and returns [`PipeRun`](/docs/reference/run-models/#piperun) directly. `state` is the second positional argument here (unlike `PipeClient.trigger`). |
 | `signal` | `(runId, name, data?, options?: SignalOptions) => Promise<SignalReceipt>` | Delegates to `client.signal(...)`. |
 | `cancel` | `(runId) => Promise<PipeRun>` | Delegates to `client.cancel(runId)`. |
 | `retry` | `(runId, options?: RetryOptions) => Promise<PipeRun>` | Delegates to `client.retry(runId, options)`. |

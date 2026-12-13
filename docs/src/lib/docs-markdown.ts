@@ -420,10 +420,10 @@ function sentenceCase(value: string): string {
 const architectureMapMarkdown = `
 **How Pipes splits work**
 
-- **Contract — [\`WorkflowSpec\`](/docs/workflows-and-state/):** State schema, ordered steps, and signals.
+- **Contract — [\`WorkflowSpec\`](/docs/workflows/):** State schema, ordered steps, and signals.
 - **API / Client — [\`PipeApi\` / \`PipeClient\`](/docs/reference/pipe-api/):** Trigger, signal, cancel, and read runs.
 - **Worker — [\`PipeServer\`](/docs/reference/pipe-server/):** Execute steps with per-step \`ctx()\` dependencies.
-- **Storage — [SQLite / PostgreSQL](/docs/adapters/storage/):** Durable state, history, signals, and locks.
+- **Storage — [SQLite / PostgreSQL](/docs/adapters/#storage-backends):** Durable state, history, signals, and locks.
 `
 
 const stepLifecycleFlowMarkdown = `

@@ -1,18 +1,21 @@
 ---
-title: Single-process Fastify + SQLite service
+title: Fastify + SQLite service
 description: Walk through running domain HTTP routes, the authenticated Pipes control plane (pipesFastifyPlugin), and an embedded PipeServer over a WAL SQLite file in one Node 26 process.
 sidebar:
-  label: Single-process Fastify + SQLite
+  label: Fastify + SQLite service
 ---
 
 import { Aside, Badge, Steps } from "@astrojs/starlight/components"
 
 <div class="cookbook-intro">
-  <p>Host an expense-claim service where domain routes, the Pipes HTTP control plane, and an embedded durable worker share one Fastify v5 process and one WAL SQLite file.</p>
+  <p>Host an expense-claim service where domain routes, the Pipes HTTP control plane, and an embedded durable worker share one <a href="https://fastify.dev/">Fastify</a> v5 process and one WAL <a href="https://www.sqlite.org/">SQLite</a> file.</p>
   <div class="cookbook-intro__badges">
-    <Badge text="No credentials needed" variant="success" />
+    <Badge text="Fastify" variant="note" />
+    <Badge text="SQLite" variant="note" />
   </div>
 </div>
+
+[Fastify](https://fastify.dev/) is a fast, low-overhead Node.js web framework, and [SQLite](https://www.sqlite.org/) (via Node 26's built-in `node:sqlite`) stores workflow runs durably in a single local file. Together they form the smallest production deployment shape for Pipes — one process, zero external databases.
 
 ```text
                      ┌──────────────── one Node process ────────────────┐
@@ -24,11 +27,11 @@ import { Aside, Badge, Steps } from "@astrojs/starlight/components"
                                                 ▼ .pipes/claims.db (SQLite, WAL)
 ```
 
-Walkthrough of [`examples/fastify-sqlite`](https://github.com/we-are-singular/pipes/tree/main/examples/fastify-sqlite) (includes the disposable `src/adapters/gateway.ts` payment stand-in): the smallest durable deployment shape — one Node process, one SQLite file, zero external daemons.
+Walkthrough of [`examples/fastify-sqlite`](https://github.com/we-are-singular/pipes/tree/main/examples/fastify-sqlite) (includes the disposable `src/adapters/gateway.ts` payment stand-in).
 
 ## Goal
 
-- Define the `Claim` contract, `signals: { manager_decision: Decision }`, and per-employee [`concurrencyKey`](/docs/reference/workflows-and-steps/) with [`createPipes()`](/docs/reference/workflows-and-steps/) in `src/workflows/spec.ts`.
+- Define the `Claim` contract, `signals: { manager_decision: Decision }`, and per-employee [`concurrencyKey`](/docs/reference/workflows/) with [`createPipes()`](/docs/reference/workflows/) in `src/workflows/spec.ts`.
 - Combine auto-approval shortcuts ([`goto("pay")`](/docs/reference/directives/)), human waits ([`waitFor("manager_decision")`](/docs/reference/directives/)), Immer draft patches, bounded payment [`retry()`](/docs/reference/directives/) (`maxAttempts: 3` -> `onExhausted: { waitFor: "payment_resumed" }`), and [`NonRetriableError`](/docs/reference/errors/) failures.
 - Strip derived fields on `POST /claims` (`Claim.omit(...)`), validate decisions at the HTTP edge for `400` responses, and map [`PipeError`](/docs/reference/errors/) to HTTP error envelopes.
 - Mount [`pipesFastifyPlugin`](/docs/adapters/fastify/) alongside domain routes and close per-attempt gateway sessions via `[Symbol.asyncDispose]`.
@@ -180,7 +183,7 @@ const notify = claim.step("notify", {
 export const claimWorkflow = claim.build([screen, approve, pay, notify])
 ```
 
-For approval SLAs, reminders, or escalation instead of the default 14-day `"fail"` timeout on `approve`, pass `{ timeoutMs, onTimeout }` to [`waitFor()`](/docs/reference/directives/) — see [Webhooks, delays & SLA timeouts](/docs/cookbook/webhooks-and-timeouts/).
+For approval SLAs, reminders, or escalation instead of the default 14-day `"fail"` timeout on `approve`, pass `{ timeoutMs, onTimeout }` to [`waitFor()`](/docs/reference/directives/) — see [Delays & SLA timeouts](/docs/cookbook/delays-and-timeouts/).
 
 ### 3. Fastify app and embedded `PipeServer` (`src/server.ts`)
 
@@ -371,7 +374,7 @@ curl -s 'http://127.0.0.1:3000/pipes/v1/runs?externalKey=c-1' -H 'authorization:
 | `PIPES_TOKEN` | `dev-token` (loopback only) | Bearer token required on `/pipes/v1/*` |
 | `HOST`, `PORT` | `127.0.0.1`, `3000` | Fastify bind host and port |
 
-Run `npm run smoke` to verify every path over HTTP and [`createHttpPipeClient()`](/docs/reference/pipe-client/):
+Run `npm run smoke` to verify every path over HTTP and [`createHttpPipeClient()`](/docs/reference/http-client/):
 
 ```text
 ok  the control plane wants the bearer token; /health does not
@@ -404,6 +407,6 @@ ok  the eight paid claims were announced; every payment session was closed
 
 ## Related docs
 
-- [Webhooks, delays & SLA timeouts](/docs/cookbook/webhooks-and-timeouts/) · [Fastify v5 adapter](/docs/adapters/fastify/) · [Storage backends](/docs/adapters/storage/) · [HTTP control plane](/docs/http-api/) · [Signals & human-in-the-loop](/docs/signals/)
-- Reference: [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/) · [PipeApi](/docs/reference/pipe-api/) · [HTTP endpoints](/docs/reference/http-endpoints/) · [Errors](/docs/reference/errors/)
+- [Webhooks](/docs/cookbook/webhooks/) · [Delays & SLA timeouts](/docs/cookbook/delays-and-timeouts/) · [Fastify adapter](/docs/adapters/fastify/) · [SQLite adapter](/docs/adapters/sqlite/) · [HTTP API](/docs/http-api/) · [Signals & waits](/docs/signals/)
+- Reference: [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/) · [HTTP client](/docs/reference/http-client/) · [PipeApi](/docs/reference/pipe-api/) · [HTTP /v1 endpoints](/docs/reference/http-endpoints/) · [Errors](/docs/reference/errors/)
 - Example source: [`examples/fastify-sqlite`](https://github.com/we-are-singular/pipes/tree/main/examples/fastify-sqlite)

@@ -1,0 +1,148 @@
+---
+title: Telemetry & metrics
+description: Record framework-agnostic step counters, durations, and spans with recordMetrics(), export metrics to OpenTelemetry or Prometheus, and audit run history and queue backlogs.
+---
+
+import { CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Pipes provides framework-agnostic step and run telemetry (`StepMetrics`, `RunMetrics`, and `StepSpan`) with zero hardcoded LLM, token, or vendor fields. Track token usage, API calls, rows processed, cost, or custom sub-operation spans through one API, then forward them to OpenTelemetry or Prometheus through [lifecycle hooks](/docs/deploying/hooks/).
+
+## Recording step metrics (`recordMetrics()`)
+
+Call `recordMetrics()` one or more times inside `step.run()` or `step.decide()`:
+
+```ts
+const draft = supportTriage.step("draft", {
+  run: async ({ state, ctx, recordMetrics, next }) => {
+    const started = performance.now()
+    const result = await ctx.llm.generate(state.prompt)
+
+    recordMetrics({
+      counters: {
+        calls: 1,
+        inputTokens: result.usage.inputTokens,
+        outputTokens: result.usage.outputTokens,
+        costUsd: result.usage.costUsd,
+      },
+      spans: [
+        {
+          name: "llm.generate",
+          durationMs: Math.round(performance.now() - started),
+          attrs: { model: result.model },
+        },
+      ],
+      meta: { provider: result.provider },
+    })
+
+    return next({ draft: result.text })
+  },
+})
+```
+
+### Merging, failures, and `RunMetrics` rollups
+
+- **Multiple calls per attempt:** Adds matching numeric keys in `counters`, concatenates [`StepSpan`](/docs/reference/telemetry-models/) entries, shallow-merges `meta`, and overrides `durationMs` when supplied.
+- **Automatic `durationMs`:** Measured automatically from attempt wall-clock time when omitted.
+- **Failed/retried vs aborted attempts:** Metrics recorded before a thrown error **still persist** on the attempt and roll up into `run.metrics`—so token spend and API calls on failed attempts are never lost. Attempts aborted by cancel or lease loss discard metrics.
+- **JSON guard:** Enforces [`state_not_serializable`](/docs/reference/errors/). If a step throws after recording non-JSON metrics, Pipes falls back to `{ durationMs }` so the original step error is never masked.
+- **Run-level rollups:** After every committed attempt, [`StepMetrics`](/docs/reference/telemetry-models/) rolls into [`RunMetrics`](/docs/reference/telemetry-models/) (`durationMs`, `stepCount`, and summed finite `counters`). Per-attempt `spans` and `meta` remain on [`StepAttemptRecord`](/docs/reference/run-models/) (`listSteps()`) and [`TransitionRecord`](/docs/reference/run-models/) (`listHistory()`).
+
+## Forwarding spans and counters to OpenTelemetry or Prometheus
+
+Subscribe to [`step:after`](/docs/deploying/hooks/) and [`step:error`](/docs/deploying/hooks/) on `server.hooks` to export step latency, custom counters, and sub-operation spans. Always hook **both** `step:after` and `step:error` because `step:after` fires only on directive outcomes:
+
+```ts
+// Prometheus metrics export
+server.hooks.hook("step:after", event => {
+  const metrics = event.outcome.metrics
+  stepDurationHistogram.observe(
+    { step: event.stepId, directive: event.outcome.directive.kind },
+    metrics?.durationMs ?? 0
+  )
+  for (const [name, value] of Object.entries(metrics?.counters ?? {})) {
+    stepCounterTotals.inc({ step: event.stepId, counter: name }, value)
+  }
+})
+
+server.hooks.hook("step:error", event => {
+  stepErrorCounter.inc({
+    step: event.stepId,
+    code: event.error.code,
+    retryable: String(event.error.retryable),
+  })
+})
+```
+
+To forward per-step `StepSpan` entries to OpenTelemetry without blocking step commits, map `event.outcome.metrics?.spans` inside a lightweight `step:after` handler:
+
+```ts
+server.hooks.hook("step:after", event => {
+  const spans = event.outcome.metrics?.spans
+  if (!spans?.length) return
+
+  const finishedAt = Date.now()
+  for (const entry of spans) {
+    const span = otelTracer.startSpan(entry.name, {
+      startTime: finishedAt - entry.durationMs,
+      attributes: {
+        "pipes.run_id": event.runId,
+        "pipes.step_id": event.stepId,
+        "pipes.attempt": event.attempt,
+        ...entry.attrs,
+      },
+    })
+    span.end(finishedAt)
+  }
+})
+```
+
+Hooks are awaited on the commit path—keep exporter calls in-memory or queued asynchronously. See [Lifecycle hooks](/docs/deploying/hooks/) for latency and error-isolation details, and [Logging](/docs/deploying/logging/) for how exporter errors surface as `logger.warn` entries.
+
+## Querying run history and queue backlogs
+
+Every run keeps two permanent, cursor-paginated ledgers (`limit` default `50`, max `200`) exposed via [`PipeClient`](/docs/reference/pipe-client/) and the [`/v1` HTTP endpoints](/docs/reference/http-endpoints/):
+
+- **`client.listSteps(runId, page?)`:** One [`StepAttemptRecord`](/docs/reference/run-models/) per attempt (`stepId`, `stepKey`, `visit`, `attempt`, `infraAttempt`, `waitEpoch`, `status`, `directive`, `output`, `metrics`, `errorCode`, `errorMessage`, `startedAt`, `finishedAt`).
+- **`client.listHistory(runId, page?)`:** Append-only [`TransitionRecord`](/docs/reference/run-models/) sequence (`seq = 0, 1, 2, ...`) with `fromStep`, `toStep`, `fromStatus`, `toStatus`, `outcome`, `note`, `metrics`, and RFC-6902 state `patches`.
+
+```ts
+let cursor: string | undefined
+do {
+  const page = await client.listHistory(run.id, { limit: 100, cursor })
+  for (const entry of page.data) {
+    console.log({
+      seq: entry.seq,
+      transition: `${entry.fromStep ?? "start"} -> ${entry.toStep ?? "end"}`,
+      outcome: entry.outcome,
+      patches: entry.patches,
+      note: entry.note,
+    })
+  }
+  cursor = page.pagination.next ?? undefined
+} while (cursor !== undefined)
+```
+
+For queue and backlog dashboards, poll `client.getWorkflowSummary(workflowId)` (live counts per `RunStatus` and active step) and drill into stuck or parked runs with `client.listRuns({ workflowId, status: "waiting" })`.
+
+<CardGrid>
+  <LinkCard
+    title="Lifecycle hooks"
+    href="/docs/deploying/hooks/"
+    description="All 14 lifecycle hooks, commit-before-emit ordering, and non-blocking export patterns."
+  />
+  <LinkCard
+    title="Logging"
+    href="/docs/deploying/logging/"
+    description="Safe structured logging, per-step child loggers, and shutdown flushing."
+  />
+  <LinkCard
+    title="Telemetry models reference"
+    href="/docs/reference/telemetry-models/"
+    description="Exact TypeScript interfaces for StepMetrics, RunMetrics, and StepSpan."
+  />
+  <LinkCard
+    title="Vercel AI SDK cookbook"
+    href="/docs/cookbook/vercel-ai/"
+    description="Track LLM token usage, costs, and spans with recordMetrics() in a real workflow."
+  />
+</CardGrid>

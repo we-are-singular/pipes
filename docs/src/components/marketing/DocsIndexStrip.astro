@@ -6,25 +6,19 @@ const docAreas = [
     title: "Learn",
     href: withBase("docs/"),
     dot: "bg-[var(--home-blue)]",
-    description: "Quick start, state, directives, signals, and retries.",
+    description: "Guides, testing, deploying, and cookbook recipes.",
   },
   {
     title: "Adapters",
     href: withBase("docs/adapters/"),
     dot: "bg-[var(--home-gold)]",
-    description: "Node, Fastify, Express, Hono, SQLite, and Postgres.",
-  },
-  {
-    title: "Cookbook",
-    href: withBase("docs/cookbook/"),
-    dot: "bg-[var(--home-crimson)]",
-    description: "Recipes for AML, Vercel AI, webhooks, Postgres, and Vitest.",
+    description: "Node, Fastify, Express, Hono, SQLite, and PostgreSQL.",
   },
   {
     title: "Reference",
     href: withBase("docs/reference/"),
     dot: "bg-[var(--home-emerald)]",
-    description: "Core API, PipeServer, PipeClient, /v1 routes, and testing.",
+    description: "Workflows, steps, directives, PipeServer, PipeClient, and /v1 API.",
   },
 ] as const
 ---
@@ -37,7 +31,7 @@ const docAreas = [
     Documentation
   </h2>
 
-  <div class="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+  <div class="mt-4 grid gap-4 sm:grid-cols-3">
     {
       docAreas.map(area => (
         <a href={area.href} class="ink-link-card group flex min-w-0 flex-col justify-between p-4 no-underline">

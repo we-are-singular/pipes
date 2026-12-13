@@ -1,0 +1,169 @@
+---
+title: Steps
+description: Reference for workflow.step(), defineStep, StepDefinition, StepRunContext, StepDecideContext, StepRetryPolicy, and DEFAULT_STEP_RETRY_POLICY.
+---
+
+import StepLifecycleFlow from "../../../../components/docs/StepLifecycleFlow.astro"
+
+Step APIs declare typed step handlers (`StepDefinition`), runtime execution contexts (`StepRunContext`, `StepDecideContext`), and infrastructure retry policies (`StepRetryPolicy`, `DEFAULT_STEP_RETRY_POLICY`). All symbols on this page are exported from `@we-are-singular/pipes`. For workflow specs, builders, and JSON state rules, see [Workflows](/docs/reference/workflows/).
+
+## `workflow.step()`
+
+Every [`WorkflowBuilder`](/docs/reference/workflows/#workflowbuilder) created with [`createPipes().workflow()`](/docs/reference/workflows/#createpipes) or [`definePipeWorkflowSpec()`](/docs/reference/workflows/#definepipeworkflowspec) exposes `workflow.step(id, config)`.
+
+- Constrains `id` to the workflow's declared `steps` tuple at compile time and validates it at runtime (`definition_error` on unknown IDs).
+- Infers `TState`, `TAppCtx`, and `TStepId` automatically so [`goto()`](/docs/reference/directives/#stephelpers) targets and [`onExhausted`](/docs/reference/directives/#exhaustedpolicy) targets are checked against the declared step tuple.
+- Supports three execution shapes (direct, decided, and schema-decided) detailed under [Step execution shapes](#step-execution-shapes).
+
+## `defineStep`
+
+Creates a standalone [`StepDefinition`](#stepdefinition) for use with [`defineWorkflow()`](/docs/reference/workflows/#defineworkflow) in single-file scripts or compact workflows without a separate spec module.
+
+`defineStep(config)` accepts the same options and three execution shapes as `workflow.step(id, config)`, plus an inline `id` field and an optional `state: StateSchema` property (pass `state` to infer `state` and [`StatePatch`](/docs/reference/directives/#statepatch) without angle brackets). Prefer `workflow.step(id, config)` when you want compile-time [`goto()`](/docs/reference/directives/#stephelpers) target checking against declared step IDs.
+
+## `StepDefinition`
+
+```ts
+export interface StepDefinition<
+  TState extends Record<string, unknown> = Record<string, unknown>,
+  TAppCtx = unknown,
+  TStepId extends string = string,
+  TOutput = unknown,
+  TId extends TStepId = TStepId,
+> {
+  readonly id: TId
+  readonly label?: string
+  readonly meta?: Readonly<Record<string, unknown>>
+  readonly maxAttempts?: number
+  readonly maxVisits?: number
+  readonly onExhausted?: ExhaustedPolicy<TStepId>
+  readonly retryPolicy?: StepRetryPolicy
+  readonly timeoutMs?: number
+  readonly signals?: SignalSchemas
+  readonly output?: StandardSchemaV1<unknown, TOutput>
+  run(args: StepRunContext<TState, TAppCtx, TStepId>): unknown
+  decide?(
+    args: StepDecideContext<TState, TAppCtx, TOutput, TStepId>
+  ): Promise<StepDirective<TState, TStepId>> | StepDirective<TState, TStepId>
+}
+```
+
+### Step options
+
+| Property | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `id` | `TStepId` | Yes (positional in `workflow.step`) | — | Step ID matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
+| `label` | `string` | No | `undefined` | Human-readable label exposed in [`WorkflowGraphNode`](/docs/reference/workflows/#workflowgraph). |
+| `meta` | `Readonly<Record<string, unknown>>` | No | `undefined` | Arbitrary step metadata exposed in `WorkflowGraphNode`. |
+| `maxAttempts` | `number` | No | workflow `defaults.maxAttempts` (`3`) | Maximum semantic attempts per visit (including the initial run). Positive integer. |
+| `maxVisits` | `number` | No | workflow `defaults.maxVisits` (`5`) | Maximum visits to this step across a run. Positive integer. |
+| `onExhausted` | [`ExhaustedPolicy<TStepId>`](/docs/reference/directives/#exhaustedpolicy) | No | workflow `defaults.onExhausted` (`"fail"`) | Policy applied when `maxAttempts` or `maxVisits` is exceeded. |
+| `retryPolicy` | [`StepRetryPolicy`](#stepretrypolicy) | No | [`DEFAULT_STEP_RETRY_POLICY`](#default_step_retry_policy) | Infrastructure retry policy for uncaught errors and `step_timeout`. |
+| `timeoutMs` | `number` | No | [`PipeServer`](/docs/reference/pipe-server/#pipeserveroptions) `worker.stepTimeoutMs` (`300_000`) | Per-step attempt timeout in milliseconds. Positive finite number. |
+| `signals` | [`SignalSchemas`](/docs/reference/workflows/#utility-types) | No | `undefined` | Step-scoped declarative signal schemas. Overrides workflow-level `signals[name]` when a wait is parked on this step. |
+
+### Step execution shapes
+
+<StepLifecycleFlow />
+
+1. **Direct step** (`run` only, no `decide` or `output`):
+   - `run(ctx)` returns [`StepDirective`](/docs/reference/directives/#stepdirective-and-stepdirectivekind) | [`StatePatch`](/docs/reference/directives/#statepatch) | `void` (sync or async). `null` is not assignable under strict TypeScript; return `undefined` or `void`.
+   - Returning `void` / `undefined` is shorthand for `next()`.
+   - Returning a plain object or Immer draft function is shorthand for `next(patch)`.
+   - Returning any other value at runtime fails with [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) (`code: "invalid_directive"`).
+2. **Decided step** (`run` + `decide`, no `output`):
+   - Only a branded `StepDirective` returned from `run(ctx)` bypasses `decide()` and executes immediately.
+   - Any other awaited return value — including `undefined` / `void` — passes into `decide({ ...runCtx, output })`.
+   - `decide()` must return a `StepDirective`; any other value fails with `NonRetriableError` (`code: "invalid_directive"`).
+3. **Schema-decided step** (`output` + `run` + `decide`):
+   - Returning a branded `StepDirective` from `run(ctx)` bypasses `output` validation and `decide()`.
+   - Otherwise, `run(ctx)` output is validated against `output: StandardSchemaV1`. Failures throw `NonRetriableError` (`code: "output_validation_failed"`, `details: issues`).
+   - `decide({ ...runCtx, output })` receives `StandardSchemaV1.InferOutput<TOutputSchema>` and returns a `StepDirective`.
+
+## `StepRunContext` and `StepDecideContext`
+
+`StepRunContext` extends [`StepHelpers<TState, TStepId>`](/docs/reference/directives/#stephelpers).
+
+```ts
+export interface StepRunContext<
+  TState extends Record<string, unknown>,
+  TAppCtx,
+  TStepId extends string,
+> extends StepHelpers<TState, TStepId> {
+  readonly runId: string
+  readonly workflowId: string
+  readonly externalKey: string | null
+  readonly stepId: TStepId
+  readonly state: DeepReadonly<TState>
+  readonly ctx: TAppCtx
+  readonly logger: LoggerClass
+  readonly attempt: number
+  readonly infraAttempt: number
+  readonly visit: number
+  readonly signalData: unknown
+  readonly signalName: string | null
+  readonly timedOutSignal: string | null
+  readonly signal: AbortSignal
+  recordMetrics(metrics: StepMetrics): void
+}
+
+export interface StepDecideContext<
+  TState extends Record<string, unknown>,
+  TAppCtx,
+  TOutput,
+  TStepId extends string,
+> extends StepRunContext<TState, TAppCtx, TStepId> {
+  readonly output: TOutput
+}
+```
+
+| Property / Method | Description |
+| --- | --- |
+| `runId`, `workflowId`, `externalKey`, `stepId` | Identifiers for the active run and current step. |
+| `state` | Immer-frozen, [`DeepReadonly`](/docs/reference/workflows/#utility-types) workflow state. |
+| `ctx` | Per-step application context returned by [`PipeServer`'s `ctx()` factory](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo). |
+| `logger` | Scoped `@we-are-singular/logger` child bound with `workflowId` (module), `stepId` (context), and `{ runId, externalKey, attempt, visit }`. Never logs `state`. |
+| `attempt` | 1-based semantic retry attempt within the current visit. |
+| `infraAttempt` | 1-based infrastructure retry attempt for this execution. |
+| `visit` | 1-based total visits to this step across the run. |
+| `signalData` / `signalName` | Payload and name of the signal that woke this step from [`waitFor()`](/docs/reference/directives/#stephelpers), or `undefined` / `null`. Cleared on subsequent hops. |
+| `timedOutSignal` | `string \| null` — name of the signal whose [`waitFor()`](/docs/reference/directives/#stephelpers) timed out with `onTimeout: "retry"` or `onTimeout: { goto }`, or `null` on initial entry, normal hops, and after a real signal arrives. |
+| `signal` | Standard Web `AbortSignal` fired on cancel, step timeout, graceful shutdown, or lease loss (reason carries [`run_aborted`](/docs/reference/errors/#step-and-run-execution-errors)). |
+| `recordMetrics(metrics)` | Merges [`StepMetrics`](/docs/reference/telemetry-models/#stepmetrics-runmetrics-and-stepspan) into the current attempt. Sums counters, appends `spans`, shallow-merges `meta`, and overrides elapsed duration when `durationMs` is provided. |
+| `output` *(on `StepDecideContext`)* | Return value of `run()` (validated through `step.output` when configured). |
+
+## `StepRetryPolicy`
+
+Controls automatic infrastructure retries for uncaught retriable errors and `step_timeout` (never triggered for [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) or semantic [`retry()`](/docs/reference/directives/#stephelpers)).
+
+```ts
+export interface StepRetryPolicy {
+  /** Total attempts including the initial run (1 disables automatic retries). */
+  readonly maximumAttempts: number
+  /** Initial backoff delay in milliseconds (default: 1_000). */
+  readonly initialIntervalMs?: number
+  /** Exponential multiplier between retries (default: 2). */
+  readonly backoffCoefficient?: number
+  /** Cap on backoff delay in milliseconds (default: 60_000). */
+  readonly maximumIntervalMs?: number
+}
+```
+
+Backoff delay for 1-based infrastructure attempt `infraAttempt`:
+
+```text
+Math.max(0, Math.min(maximumIntervalMs, Math.round(initialIntervalMs * backoffCoefficient ** (infraAttempt - 1))))
+```
+
+### `DEFAULT_STEP_RETRY_POLICY`
+
+```ts
+export const DEFAULT_STEP_RETRY_POLICY: Required<StepRetryPolicy> = {
+  maximumAttempts: 1,
+  initialIntervalMs: 1_000,
+  backoffCoefficient: 2,
+  maximumIntervalMs: 60_000,
+}
+```
+
+`maximumAttempts` defaults to `1` (automatic retries disabled) to prevent silent double-billing or duplicate side effects on LLM, payment, or external API steps. Opt into automatic retries explicitly per step when the handler is idempotent. See [Errors & retries](/docs/errors-and-retries/) for backoff and escalation patterns.

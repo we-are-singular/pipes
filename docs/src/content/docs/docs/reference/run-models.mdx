@@ -1,9 +1,9 @@
 ---
-title: Run & telemetry models
-description: Reference for PipeRun, RunStatus, WaitInfo, RunError, StepAttemptRecord, TransitionRecord, StepMetrics, RunMetrics, StepSpan, Page, PageRequest, and ListRunsFilter.
+title: Run models
+description: Reference for PipeRun, RunStatus, WaitInfo, RunError, StepAttemptRecord, TransitionRecord, Page, PageRequest, and ListRunsFilter.
 ---
 
-These domain record and pagination types are shared across [`PipeClient`](/docs/reference/pipe-client/), the [HTTP `/v1` endpoints](/docs/reference/http-endpoints/), [lifecycle hooks](/docs/reference/hooks/), and [`@we-are-singular/pipes/testing`](/docs/reference/testing/). All symbols on this page are exported from `@we-are-singular/pipes`.
+These run state, history, and pagination types are shared across [`PipeClient`](/docs/reference/pipe-client/), [`createHttpPipeClient`](/docs/reference/http-client/), the [HTTP `/v1` endpoints](/docs/reference/http-endpoints/), [lifecycle hooks](/docs/reference/hooks/), and [`@we-are-singular/pipes/testing`](/docs/reference/testing/). All symbols on this page are exported from `@we-are-singular/pipes`. For telemetry types (`StepMetrics`, `RunMetrics`, `StepSpan`), see [Telemetry models](/docs/reference/telemetry-models/).
 
 ## `PipeRun`
 
@@ -64,9 +64,10 @@ export interface PipeRun<
 | --- | --- |
 | `status` | Active states: `"pending"`, `"running"`, `"waiting"`, `"sleeping"`. Terminal states: `"completed"`, `"failed"`, `"canceled"`. |
 | `currentStep` | Step currently executing, parked, or where execution last stopped; `null` only if unset. |
-| `state` | [`DeepReadonly<TState>`](/docs/reference/workflows-and-steps/#utility-types) snapshot of the latest committed, schema-validated JSON state. |
+| `state` | [`DeepReadonly<TState>`](/docs/reference/workflows/#utility-types) snapshot of the latest committed, schema-validated JSON state. |
 | `waiting` | Non-null `WaitInfo` while `status === "waiting"`, populated by [`waitFor()`](/docs/reference/directives/#stephelpers) or [`onExhausted: { waitFor }`](/docs/reference/directives/#exhaustedpolicy). |
 | `error` | Non-null `RunError` when `status === "failed"`. See [Errors & error codes](/docs/reference/errors/) for all `code` values. |
+| `metrics` | Cumulative [`RunMetrics`](/docs/reference/telemetry-models/#stepmetrics-runmetrics-and-stepspan) rollup across finalized attempts. |
 | `retriedFromRunId` | Source run ID when created via [`client.retry()`](/docs/reference/pipe-client/#method-semantics), otherwise `null`. |
 | `totalTransitions` | Count of semantic transitions applied so far (bounded by `workflow.maxTransitions`). |
 | `stepVisits` | Map of `stepId -> visitCount` across the run (each bounded by `step.maxVisits`). |
@@ -138,35 +139,6 @@ export interface TransitionRecord<TStepId extends string = string> {
 ```
 
 See the [Counter transition table](/docs/reference/directives/#counter-transition-table) for how each `outcome` advances `visit`, `attempt`, `totalTransitions`, and `transitionSeq`.
-
-## `StepMetrics`, `RunMetrics`, and `StepSpan`
-
-Telemetry is framework-agnostic (zero hardcoded LLM or token fields). Emit arbitrary additive counters (such as `inputTokens`, `outputTokens`, `costUsd`, or `rowsProcessed`) via [`StepRunContext.recordMetrics()`](/docs/reference/workflows-and-steps/#stepruncontext-and-stepdecidecontext). See [Metrics, hooks & logging](/docs/observability/) for collection patterns.
-
-```ts
-export interface StepSpan {
-  readonly name: string
-  readonly durationMs: number
-  readonly attrs?: Readonly<Record<string, unknown>>
-}
-
-export interface StepMetrics {
-  readonly durationMs?: number
-  readonly counters?: Readonly<Record<string, number>>
-  readonly spans?: readonly StepSpan[]
-  readonly meta?: Readonly<Record<string, unknown>>
-}
-
-export interface RunMetrics {
-  readonly durationMs: number
-  readonly stepCount: number
-  readonly counters: Readonly<Record<string, number>>
-}
-```
-
-- When a step omits `durationMs`, Pipes records elapsed wall-clock milliseconds automatically.
-- `RunMetrics` sums `durationMs`, increments `stepCount` per finalized attempt, and sums finite numeric values in `counters`.
-- All values in `StepMetrics` (including `spans[].attrs` and `meta`) must satisfy [JSON state rules](/docs/reference/workflows-and-steps/#json-state-rules).
 
 ## `Page`, `PageRequest`, and `ListRunsFilter`
 

@@ -1,0 +1,191 @@
+---
+title: Steps
+description: Author typed workflow steps with workflow.step() and defineStep(), separate side effects from routing with run() and decide(), validate outputs, use StepRunContext, and inject disposable per-step ctx() dependencies.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+import StepLifecycleFlow from "../../../components/docs/StepLifecycleFlow.astro"
+
+Each step in a workflow executes one unit of work over deeply frozen [`state`](/docs/workflows/) and returns a branded [directive](/docs/directives/) describing what happens next.
+
+<StepLifecycleFlow />
+
+## Defining steps (`workflow.step()` & `defineStep()`)
+
+Author steps with `spec.step(stepId, config)` from a [`WorkflowSpec`](/docs/workflows/) (recommended) so TypeScript infers `state`, `ctx`, and literal `goto()` targets automatically:
+
+```ts
+const ship = orderSpec.step("ship", {
+  label: "Ship verified order",
+  timeoutMs: 30_000,
+  retryPolicy: { maximumAttempts: 3, initialIntervalMs: 1_000 },
+  run: async ({ state, ctx, done }) => {
+    const shippedAt = await ctx.shipOrder(state.orderId)
+    return done({ shippedAt })
+  },
+})
+```
+
+For small single-file workflows, you can also use standalone [`defineStep({ id, state, ... })`](/docs/reference/steps/) (or `pipes.defineStep(...)`). Standalone `defineStep` requires `state` for inference and types `goto()` targets as plain `string`.
+
+### Step options
+
+Every step accepts:
+
+- **`run`:** Primary step handler receiving [`StepRunContext`](/docs/reference/steps/).
+- **`output` + `decide`:** Optional Standard Schema v1 output validator and deterministic routing handler receiving [`StepDecideContext`](/docs/reference/steps/).
+- **`label` / `meta`:** Optional display metadata included in [`toGraph()`](/docs/workflows/).
+- **`timeoutMs`:** Per-attempt execution timeout in milliseconds (overrides `worker.stepTimeoutMs`, default `300_000`).
+- **`signals`:** Step-scoped declarative signal schemas overriding workflow-level `signals` (see [Signals & human-in-the-loop](/docs/signals/)).
+- **`retryPolicy`:** Uncaught-error backoff policy (default `{ maximumAttempts: 1 }`; see [Errors & retries](/docs/errors-and-retries/)).
+- **`maxAttempts` / `maxVisits` / `onExhausted`:** Semantic retry and loop bounds (defaults `3`, `5`, and `"fail"`; see [Directives & loops](/docs/directives/)).
+
+See [Steps reference](/docs/reference/steps/) for complete type definitions and defaults.
+
+## Execution patterns: `run()`, `output`, and `decide()`
+
+### 1. Direct step (`run` only)
+
+Return a [directive](/docs/directives/), a [`StatePatch`](/docs/directives/), or `void` (returning `undefined` implicitly calls `next()`). Returning an unsupported primitive (such as a bare string or number) throws [`NonRetriableError`](/docs/reference/errors/) (`code: "invalid_directive"`).
+
+```ts
+const prepare = workflow.step("prepare", {
+  run: ({ state, next }) => next({ normalizedId: state.id.trim().toLowerCase() }),
+})
+```
+
+### 2. Separated work and routing (`run` + `decide`)
+
+Isolate side effects in `run` and deterministic routing in `decide`. TypeScript infers `output` in `decide` from `run`'s return type, excluding branded directives:
+
+```ts
+const review = workflow.step("review", {
+  run: ({ state, ctx }) => ctx.reviewDraft(state.draft ?? ""),
+  decide: ({ output, next, goto }) => {
+    if (!output.approved) {
+      return goto("draft", {
+        note: output.reason,
+        patch: draft => {
+          draft.feedback.push(output.reason)
+        },
+      })
+    }
+    return next({ approved: true })
+  },
+})
+```
+
+### 3. Schema-validated output (`run` + `output` + `decide`)
+
+Add a Standard Schema v1 `output` validator to check untrusted or model-generated values before `decide` runs. Schema mismatches fail immediately with `NonRetriableError` (`code: "output_validation_failed"`):
+
+```ts
+import { z } from "zod"
+
+const VerdictSchema = z.object({
+  approved: z.boolean(),
+  reason: z.string().min(1),
+})
+
+const review = workflow.step("review", {
+  output: VerdictSchema,
+  run: ({ state, ctx }) => ctx.askReviewer(state.draft ?? ""),
+  decide: ({ output, next, retry }) =>
+    output.approved ? next({ approved: true }) : retry({ note: output.reason }),
+})
+```
+
+<Aside type="tip" title="Short-circuiting decide() from run()">
+  Even when a step defines `output` and `decide`, `run()` may return a branded directive directly (such as `waitFor(...)` or `done()`). Pipes skips `output` validation and `decide()` and transitions immediately.
+</Aside>
+
+## `StepRunContext` overview
+
+Every `run(args)` receives [`StepRunContext`](/docs/reference/steps/), and `decide(args)` receives [`StepDecideContext`](/docs/reference/steps/) with the same properties plus typed `output`:
+
+| Property | Type | Purpose |
+| --- | --- | --- |
+| `state` | `DeepReadonly<TState>` | Deeply frozen workflow state. |
+| `ctx` | `TAppCtx` | Per-attempt application context from `PipeServer`'s `ctx()` factory. |
+| `signalName` | `string \| null` | Signal name that woke `waitFor(...)`, or `null` on normal entry. |
+| `signalData` | `unknown` | Waking signal payload (cleared on the next hop). Check `signalName` and parse with your schema. |
+| `timedOutSignal` | `string \| null` | Signal name whose `waitFor(...)` timed out before this step entered or resumed via `onTimeout: "retry"` or `{ goto }`, or `null`. |
+| `signal` | `AbortSignal` | Web `AbortSignal` fired on timeout, cancel, graceful shutdown, or lease loss. |
+| `logger` | [`PipeLogger`](/docs/reference/pipe-server/) | Child logger bound with `{ workflowId, stepId, runId, attempt, visit }`. |
+| `visit` | `number` | 1-based total visits to this step across the run (bounded by `maxVisits`). |
+| `attempt` | `number` | 1-based semantic `retry()` attempt within this visit (bounded by `maxAttempts`). |
+| `infraAttempt` | `number` | 1-based uncaught-error retry under `step.retryPolicy`. |
+| `runId`, `workflowId`, `stepId` | `string` | Current run, workflow, and step IDs. |
+| `externalKey` | `string \| null` | Domain key passed to `client.trigger()`, or `null`. |
+| `recordMetrics(metrics)` | `(m: StepMetrics) => void` | Record additive [`StepMetrics`](/docs/reference/telemetry-models/) counters, spans, and metadata. |
+| `next`, `done`, `goto`, `retry`, `waitFor`, `sleep` | [Directives](/docs/reference/directives/) | Return a branded control directive. |
+
+## Per-step `ctx()` dependency injection & disposal
+
+Keep external clients, AI SDKs, agent runtimes, browsers, and database handles out of workflow state. Inject them per attempt through [`PipeServer`](/docs/reference/pipe-server/)'s `ctx(info)` factory.
+
+`PipeServer` calls `ctx(info)` **once per executed step attempt**—after `step:before`, never held open across `waitFor()`/`sleep()` parks or memoized replays:
+
+```ts
+interface PipeCtxInfo {
+  readonly runId: string
+  readonly workflowId: string
+  readonly stepId: string
+  readonly externalKey: string | null
+  readonly signal: AbortSignal
+  readonly logger: PipeLogger
+}
+```
+
+### Automatic `[Symbol.asyncDispose]()` cleanup (top-level forwarding)
+
+If the object returned by `ctx()` implements `[Symbol.asyncDispose]()`, Pipes awaits it in a `finally` block after every attempt—whether the step succeeded, threw, timed out, or aborted.
+
+Pipes checks `[Symbol.asyncDispose]()` **only on the top-level object** returned by `ctx()`. It does not recursively walk nested properties. When `ctx()` bundles multiple disposable clients, forward cleanup explicitly from the top-level `[Symbol.asyncDispose]()` method:
+
+```ts
+const server = new pipes.PipeServer({
+  workflows: [orderWorkflow],
+  database: { postgresUrl: process.env.DATABASE_URL! },
+  ctx: async ({ runId, stepId, signal, logger }) => {
+    const fulfillment = await createFulfillmentClient({ runId, signal })
+    const browser = await openBrowserSession({ stepId, signal, logger })
+
+    return {
+      fulfillment,
+      browser,
+      async [Symbol.asyncDispose]() {
+        // Pipes calls only this top-level method; forward disposal to nested clients.
+        await Promise.allSettled([
+          fulfillment[Symbol.asyncDispose]?.(),
+          browser.close(),
+        ])
+      },
+    }
+  },
+})
+```
+
+Key `ctx()` guarantees:
+
+- **Disposal errors do not hide step results:** If `[Symbol.asyncDispose]()` throws, Pipes logs a warning and preserves the step's original outcome or error.
+- **Factory errors follow step retry rules:** Exceptions thrown inside `ctx()` follow the step's `retryPolicy`, `NonRetriableError`, and abort classification. Clean up any partially opened handles inside `ctx()` before throwing.
+- **Abort propagation:** `info.signal` is the same `AbortSignal` passed to `step.run()`. Forward it to outbound calls and never swallow abort errors (see [Cancellation & recovery](/docs/cancellation/)).
+
+<CardGrid>
+  <LinkCard
+    title="Workflows & state"
+    href="/docs/workflows/"
+    description="Define WorkflowSpec contracts, immutable Immer state, JSON guards, and concurrencyKey."
+  />
+  <LinkCard
+    title="Directives & loops"
+    href="/docs/directives/"
+    description="Return branded directives, apply Immer or shallow patches, and bound retry/goto cycles."
+  />
+  <LinkCard
+    title="Steps reference"
+    href="/docs/reference/steps/"
+    description="Full TypeScript signatures for defineStep, StepRunContext, StepDecideContext, and StepRetryPolicy."
+  />
+</CardGrid>

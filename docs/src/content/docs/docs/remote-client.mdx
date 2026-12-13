@@ -13,7 +13,7 @@ Code written against [`PipeClient`](/docs/reference/pipe-client/) runs unchanged
 | --- | --- | --- | --- |
 | **`server.client`** | In-process (shared [`PipeServer`](/docs/reference/pipe-server/)) | Owned by `PipeServer` | Running inside the same process as `PipeServer`. |
 | **[`openPipeClient(options)`](/docs/reference/pipe-client/)** | Direct database (SQLite or PostgreSQL; publishes cancels via `LISTEN`/`NOTIFY`) | Yes — call `await client.close()` | Backend cron job, CLI, or workerless service with direct DB access. |
-| **[`createHttpPipeClient(options)`](/docs/reference/pipe-client/)** | HTTP / HTTPS (`fetch`) against any `PipeApi` | No | Server-side callers: BFFs, Next.js/Remix server routes, microservices, and CLIs. |
+| **[`createHttpPipeClient(options)`](/docs/reference/http-client/)** | HTTP / HTTPS (`fetch`) against any `PipeApi` | No | Server-side callers: BFFs, Next.js/Remix server routes, microservices, and CLIs. |
 
 <Aside type="caution" title="Server-side only — call PipeApi through a BFF from browsers">
   `createHttpPipeClient` targets **server-side** Node.js callers, not browser bundles: `@we-are-singular/pipes` has no browser entrypoint, `PipeApi` emits no CORS headers (`OPTIONS` returns `401`), and `BearerAuth` is a single admin secret that must never ship to browsers. Authenticate browser users in your BFF and call `createHttpPipeClient` from the server side.
@@ -49,7 +49,7 @@ const finalRun = await client.waitForRun(run.id, {
 - **Rotating credentials (`headers`):** Pass a static header map or async `headers()` factory (such as short-lived OIDC/JWT tokens or trace headers). `headers` merges over `token` on every request; errors inside `headers()` raise [`PipeError`](/docs/reference/errors/) (`code: "invalid_config"`).
 - **Custom `fetch`:** Pass `fetch` for mTLS agents, proxies, or in-process testing without sockets (`fetch: request => api.fetch(request)`).
 
-See [PipeClient & HTTP client reference](/docs/reference/pipe-client/) for all `HttpPipeClientOptions`.
+See [HTTP client reference](/docs/reference/http-client/) for all `HttpPipeClientOptions`.
 
 ## Full error and method parity (`PipeError`)
 
@@ -117,7 +117,7 @@ const replay = await client.trigger("invoice-sync", {
 
 ## Keyset cursor pagination
 
-`listRuns`, `listSteps`, and `listHistory` return cursor-paginated [`Page<T>`](/docs/reference/models/) envelopes (`{ data, pagination: { next } }`) with default `limit: 50` and max `limit: 200`:
+`listRuns`, `listSteps`, and `listHistory` return cursor-paginated [`Page<T>`](/docs/reference/run-models/) envelopes (`{ data, pagination: { next } }`) with default `limit: 50` and max `limit: 200`:
 
 ```ts
 import type { PipeRun } from "@we-are-singular/pipes"
@@ -139,7 +139,7 @@ async function collectWaitingRuns(workflowId: string): Promise<PipeRun[]> {
 }
 ```
 
-`listRuns` filters on `{ workflowId?, status?, step?, externalKey? }` (see [`PipeRun`](/docs/reference/models/)).
+`listRuns` filters on `{ workflowId?, status?, step?, externalKey? }` (see [`PipeRun`](/docs/reference/run-models/)).
 
 ## Direct DB access without a worker (`openPipeClient`)
 
@@ -165,7 +165,7 @@ try {
 
 Operational rules:
 
-- **`workflows` is required for writes & lookups:** Supply every [`WorkflowSpec`](/docs/reference/workflows-and-steps/) you pass to `trigger()`, `getWorkflow()`, or `retry()`, or calls fail with [`workflow_not_found`](/docs/reference/errors/).
+- **`workflows` is required for writes & lookups:** Supply every [`WorkflowSpec`](/docs/reference/workflows/) you pass to `trigger()`, `getWorkflow()`, or `retry()`, or calls fail with [`workflow_not_found`](/docs/reference/errors/).
 - **Pool ownership:** Reuse one shared `openPipeClient` per process and call `await client.close()` on shutdown. Do not open and close it per request in serverless functions (use `createHttpPipeClient` against a persistent `PipeApi`).
 - **SQLite WAL cancel latency:** Calling `cancel()` from `openPipeClient` on a SQLite WAL file shared with a separate `PipeServer` process marks the run canceled durably, but the worker observes it on `cancelCheckMs` (default 15s). Use PostgreSQL for multi-process setups.
 
@@ -176,8 +176,13 @@ Operational rules:
     description="Exact endpoint URLs, headers, query parameters, status codes, and JSON shapes."
   />
   <LinkCard
-    title="PipeClient & HTTP client reference"
+    title="HTTP client reference"
+    href="/docs/reference/http-client/"
+    description="Complete TypeScript options, timeouts, and error parity for createHttpPipeClient."
+  />
+  <LinkCard
+    title="PipeClient reference"
     href="/docs/reference/pipe-client/"
-    description="Complete TypeScript interfaces for PipeClient, openPipeClient, and createHttpPipeClient."
+    description="In-process and direct-DB PipeClient and openPipeClient interfaces."
   />
 </CardGrid>

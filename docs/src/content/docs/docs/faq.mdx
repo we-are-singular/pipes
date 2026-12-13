@@ -14,9 +14,9 @@ Pipes provides the application-level workflow model:
 - **Typed JSON state** managed by Immer with Standard Schema v1 validation and an append-only patch history.
 - **Explicit [control directives](/docs/reference/directives/)** (`next`, `done`, `goto`, `retry`, `waitFor`, `sleep`) with hard loop bounds (`maxAttempts`, `maxVisits`, `maxTransitions`).
 - **Queryable operations** via [`PipeClient`](/docs/reference/pipe-client/) for filtering runs, inspecting ledgers, buffering early signals, and serializing active work per entity.
-- **Stateless HTTP control plane** ([`PipeApi`](/docs/reference/pipe-api/)) and remote [`createHttpPipeClient`](/docs/reference/pipe-client/).
+- **Stateless HTTP control plane** ([`PipeApi`](/docs/reference/pipe-api/)) and remote [`createHttpPipeClient`](/docs/reference/http-client/).
 
-For table operations, see [Database operations](/docs/reference/database-operations/). For internal mechanics, see [How Pipes works internally](/docs/extending/architecture/).
+For table operations, see [Database & migrations](/docs/deploying/database/). For internal mechanics, see [How Pipes works internally](/docs/extending/architecture/).
 
 ## What is the difference between `externalKey`, `idempotencyKey`, and `concurrencyKey`?
 
@@ -24,7 +24,7 @@ For table operations, see [Database operations](/docs/reference/database-operati
 | --- | --- | --- |
 | `externalKey` | [`client.trigger()`](/docs/reference/pipe-client/) | Domain correlation ID (for example, `"order-42"`). Query with `listRuns({ externalKey })`. Non-unique by default unless `database.uniqueExternalKey: true` is set. |
 | `idempotencyKey` | `client.trigger()`, `client.signal()` | Request deduplication for retried callers. Scoped per `(workflowId, idempotencyKey)` on triggers and `(runId, signal, idempotencyKey)` on signals; mismatched payloads throw [`idempotency_conflict`](/docs/reference/errors/). |
-| `concurrencyKey` | [`workflow({ concurrencyKey })`](/docs/reference/workflows-and-steps/) | Mutual exclusion across active runs. Computed once from initial state at `trigger()`/`retry()` and scoped **namespace-wide across all workflows** (prefix keys like `account:${id}`). Competing runs yield without failing; parked `waitFor`/`sleep` runs release the lock. |
+| `concurrencyKey` | [`workflow({ concurrencyKey })`](/docs/reference/workflows/) | Mutual exclusion across active runs. Computed once from initial state at `trigger()`/`retry()` and scoped **namespace-wide across all workflows** (prefix keys like `account:${id}`). Competing runs yield without failing; parked `waitFor`/`sleep` runs release the lock. |
 
 ## How do rolling deploys and `version` affect parked runs?
 
@@ -34,22 +34,13 @@ Keep rolling deploys safe for in-flight and parked runs:
 
 - **Keep state changes backward-compatible:** Make new fields optional or add `.default(...)` values so persisted state validates on resume.
 - **Preserve step IDs and signal names** until all runs parked on them finish or are canceled.
-- **Track rollouts with `version`:** Recorded on every [`PipeRun`](/docs/reference/models/) (`workflowVersion`). For breaking step or schema changes alongside long-lived waits, deploy a new workflow ID (such as `"order-fulfillment-v2"`) until old runs drain.
+- **Track rollouts with `version`:** Recorded on every [`PipeRun`](/docs/reference/run-models/) (`workflowVersion`). For breaking step or schema changes alongside long-lived waits, deploy a new workflow ID (such as `"order-fulfillment-v2"`) until old runs drain.
 
 ## Why is `client.trigger()` runtime-validated instead of statically typed per workflow ID?
 
-[`PipeClient`](/docs/reference/pipe-client/) is one interface shared across `server.client`, [`openPipeClient`](/docs/reference/pipe-client/), and remote [`createHttpPipeClient`](/docs/reference/pipe-client/) (which does not import workflow definitions). Because one client can address any workflow ID dynamically, `trigger(workflowId, { state })` accepts `Record<string, unknown>` and validates `state` at runtime against the workflow schema.
+[`PipeClient`](/docs/reference/pipe-client/) is one interface shared across `server.client`, [`openPipeClient`](/docs/reference/pipe-client/), and remote [`createHttpPipeClient`](/docs/reference/http-client/) (which does not import workflow definitions). Because one client can address any workflow ID dynamically, `trigger(workflowId, { state })` accepts `Record<string, unknown>` and validates `state` at runtime against the workflow schema.
 
 For compile-time checking at call sites, export a typed wrapper alongside `spec.ts` (for example, `triggerOrder(client, state: OrderInput)`).
-
-## How does Pipes relate to AML (`@aml-jsx/sdk`)?
-
-Pipes and AML solve separate problems and have zero compile-time coupling:
-
-- **AML** composes and evaluates an agent turn or multi-agent JSX tree (prompts, tools, sandboxes, providers).
-- **Pipes** orchestrates the durable application lifecycle around those steps (state persistence, retries across crashes, human pauses, entity locks, cancellation, and HTTP control APIs).
-
-Wire AML into a step through [`PipeServer`](/docs/reference/pipe-server/)'s `ctx()` factory. You can mix AML, Vercel AI SDK, OpenCode SDK, Playwright, or plain TypeScript services in the same workflow. See [Agent workflows with AML](/docs/cookbook/support-triage-aml/).
 
 ## Why does Pipes not include a built-in web UI?
 
@@ -70,13 +61,13 @@ Workflow state persists to SQLite `TEXT` or PostgreSQL `jsonb` and replays acros
 | Single-process service or internal tool | SQLite WAL file (`{ sqlite: "./data/pipes.db" }`) | Durable across restarts; single writer process only. |
 | Multiple workers or split API + workers | PostgreSQL (`{ postgresUrl }`) | Safe multi-worker claiming, instant cross-node cancellation via `LISTEN`/`NOTIFY`, and distributed `concurrencyKey` serialization. |
 
-Never point multiple OS processes at one SQLite file for multi-node coordination. Move to PostgreSQL as soon as you run multiple workers or separate the HTTP API from workers. See [Storage backends](/docs/adapters/storage/).
+Never point multiple OS processes at one SQLite file for multi-node coordination. Move to PostgreSQL as soon as you run multiple workers or separate the HTTP API from workers. See the [SQLite](/docs/adapters/sqlite/) and [PostgreSQL](/docs/adapters/postgresql/) adapter guides.
 
 ## Why do steps default to `retryPolicy: { maximumAttempts: 1 }`?
 
 Steps often call paid LLM APIs, trigger webhooks, or mutate external systems. Automatically retrying uncaught exceptions by default risks double-billing or duplicate side effects.
 
-Pipes therefore sets [`DEFAULT_STEP_RETRY_POLICY`](/docs/reference/workflows-and-steps/) to `maximumAttempts: 1`. Opt in per step for idempotent operations:
+Pipes therefore sets [`DEFAULT_STEP_RETRY_POLICY`](/docs/reference/steps/) to `maximumAttempts: 1`. Opt in per step for idempotent operations:
 
 ```ts
 const fetchDocs = workflow.step("fetch_docs", {
@@ -85,7 +76,7 @@ const fetchDocs = workflow.step("fetch_docs", {
 })
 ```
 
-Semantic [`retry()`](/docs/reference/directives/) loops are separate and default to `maxAttempts: 3`. See [Errors, retries & cancellation](/docs/errors-and-retries/).
+Semantic [`retry()`](/docs/reference/directives/) loops are separate and default to `maxAttempts: 3`. See [Errors & retries](/docs/errors-and-retries/).
 
 ## Why are inline `waitFor(name, { schema })` schemas deprecated?
 

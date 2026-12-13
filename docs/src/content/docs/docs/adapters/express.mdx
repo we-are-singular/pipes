@@ -5,7 +5,7 @@ description: Mount PipeApi as Express 4 or Express 5 middleware with pipesExpres
 
 import { Aside } from "@astrojs/starlight/components"
 
-`@we-are-singular/pipes/http/express` mounts [`PipeApi`](/docs/reference/pipe-api/) in Express 4 or Express 5, supporting both raw request streams and pre-parsed `req.body` when `express.json()` runs globally.
+[Express](https://expressjs.com/) is a minimalist, middleware-based Node.js web framework for HTTP APIs and web applications. `@we-are-singular/pipes/http/express` mounts [`PipeApi`](/docs/reference/pipe-api/) in Express 4 or Express 5, supporting both raw request streams and pre-parsed `req.body` when `express.json()` runs globally.
 
 Install the optional `express` peer dependency (`^4.18.0 || ^5.0.0`, plus `@types/express` for TypeScript):
 
@@ -160,6 +160,6 @@ Non-matching paths call `next()`. Never combine `app.use("/pipes", ...)` with `{
 
 - [Adapters overview](/docs/adapters/)
 - [Node.js HTTP adapter](/docs/adapters/node/)
-- [HTTP control plane](/docs/http-api/)
+- [HTTP API](/docs/http-api/)
 - [PipeApi reference](/docs/reference/pipe-api/)
-- [HTTP endpoints](/docs/reference/http-endpoints/)
+- [HTTP /v1 endpoints](/docs/reference/http-endpoints/)

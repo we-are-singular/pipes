@@ -50,7 +50,7 @@ console.log("API listening at", api.address!.url)
   </TabItem>
   <TabItem label="Standalone stateless API">
 
-Use [`PipeApi.open()`](/docs/reference/pipe-api/) in an API-only process importing only [`WorkflowSpec`](/docs/reference/workflows-and-steps/) (zero step handlers or worker SDKs). It owns its database pool and publishes cancel notifications over PostgreSQL `LISTEN`/`NOTIFY`. Always pass `database`—omitting it opens an isolated `:memory:` SQLite database with no worker.
+Use [`PipeApi.open()`](/docs/reference/pipe-api/) in an API-only process importing only [`WorkflowSpec`](/docs/reference/workflows/) (zero step handlers or worker SDKs). It owns its database pool and publishes cancel notifications over PostgreSQL `LISTEN`/`NOTIFY`. Always pass `database`—omitting it opens an isolated `:memory:` SQLite database with no worker.
 
 ```ts
 import { PipeApi } from "@we-are-singular/pipes"

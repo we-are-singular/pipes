@@ -16,7 +16,7 @@ import ArchitectureMap from "../../../components/docs/ArchitectureMap.astro"
 
 `@we-are-singular/pipes` is an embeddable TypeScript durable workflow orchestrator for Node.js 26+. Model workflows as typed stages over immutable JSON state validated by any [Standard Schema v1](https://standardschema.dev/) library (Zod, Valibot, or ArkType). Each stage returns a [control directive](/docs/reference/directives/) (`next`, `done`, `goto`, `retry`, `waitFor`, or `sleep`), and [`PipeServer`](/docs/reference/pipe-server/) executes runs durably on SQLite or PostgreSQL.
 
-Pipes stays framework-agnostic: inject AI SDKs, agent runtimes, browsers, or services per step through [`ctx()`](/docs/runtime-and-topologies/) with automatic `[Symbol.asyncDispose]` cleanup.
+Pipes stays framework-agnostic: inject AI SDKs, agent runtimes, browsers, or HTTP services per step through [`ctx()`](/docs/steps/) with automatic `[Symbol.asyncDispose]` cleanup.
 
 ```ts title="At a glance"
 import { createPipes } from "@we-are-singular/pipes"
@@ -42,13 +42,18 @@ export const reviewWorkflow = flow.build([check])
 | Guide | What you get |
 | --- | --- |
 | [Quick Start](/docs/getting-started/) | Build a durable two-step workflow on SQLite `:memory:`, pause for a signal, and expose `/v1` HTTP routes. |
-| [Recommended project layout](/docs/project-layout/) | Keep [`WorkflowSpec`](/docs/reference/workflows-and-steps/) contracts pure TypeScript and isolate worker-only SDKs. |
+| [Recommended project layout](/docs/project-layout/) | Keep [`WorkflowSpec`](/docs/reference/workflows/) contracts pure TypeScript and isolate worker-only SDKs. |
 | [Core concepts](/docs/concepts/) | Separate contracts, durable execution, and the stateless HTTP control plane. |
-| [Workflows, state & directives](/docs/workflows-and-state/) | Configure immutable state, `run`/`decide` steps, directives, and bounded loops. |
+| [Workflows & state](/docs/workflows/) | Define `WorkflowSpec` contracts, immutable Immer JSON state, Standard Schema validation, and `concurrencyKey`. |
+| [Steps](/docs/steps/) | Author `run()`/`decide()` steps, validate outputs, and inject disposable dependencies via `ctx()`. |
+| [Directives & loops](/docs/directives/) | Control transitions with `next`, `done`, `goto`, `retry`, `waitFor`, `sleep`, state patches, and bounded loops. |
 | [Signals & human-in-the-loop](/docs/signals/) | Park runs at zero worker slots with declarative signal schemas and race-free buffering. |
+| [Errors & retries](/docs/errors-and-retries/) | Separate semantic `retry()` loops from infrastructure `retryPolicy` backoff and `NonRetriableError`. |
+| [Cancellation & recovery](/docs/cancellation/) | Propagate `AbortSignal`, cancel runs durably across nodes, and recover terminal runs with `client.retry()`. |
+| [Deploying & operations](/docs/deploying/) | Run single-process SQLite or multi-node PostgreSQL topologies, worker lifecycle, migrations, telemetry, and hooks. |
 | [HTTP control plane](/docs/http-api/) | Expose a fail-closed `/v1` API via `api.listen()`, Node `http`, Fastify v5, Express, or Hono. |
 | [Testing workflows](/docs/testing/) | Run deterministic Vitest suites with [`createTestServer`](/docs/reference/testing/) and in-memory SQLite. |
-| [Cookbook](/docs/cookbook/) | Copy runnable architectures for AML, Vercel AI + OpenCode, webhooks, Fastify + SQLite, and PostgreSQL. |
+| [Cookbook](/docs/cookbook/) | Copy runnable architectures for AI SDKs, agent runtimes, webhooks, delays and timeouts, Fastify + SQLite, and PostgreSQL. |
 
 ## Install Pipes
 
@@ -71,7 +76,7 @@ npm install @we-are-singular/pipes
   <section class="docs-install-panel docs-install-panel--agent">
     <p class="docs-install-panel__eyebrow">Package entrypoints</p>
     <h3>Six focused exports</h3>
-    <p>Author with <a href="/docs/reference/workflows-and-steps/"><code>createPipes</code></a> (or <code>defineWorkflow</code> / <code>defineStep</code>), and import <a href="/docs/reference/testing/">testing</a> or <a href="/docs/adapters/">HTTP adapters</a> only where needed.</p>
+    <p>Author with <a href="/docs/reference/workflows/"><code>createPipes</code></a> (or <code>defineWorkflow</code> / <a href="/docs/reference/steps/"><code>defineStep</code></a>), and import <a href="/docs/reference/testing/">testing</a> or <a href="/docs/adapters/">HTTP adapters</a> only where needed.</p>
 
 ```text
 @we-are-singular/pipes

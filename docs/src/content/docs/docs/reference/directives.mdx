@@ -5,7 +5,7 @@ description: Reference for StepHelpers, branded StepDirective types, isPipeDirec
 
 import { Aside } from "@astrojs/starlight/components"
 
-Steps control workflow execution by returning branded directives from the helpers exposed on [`StepRunContext`](/docs/reference/workflows-and-steps/#stepruncontext-and-stepdecidecontext) and `StepDecideContext`. Directives carry the runtime brand `Symbol.for("pipes/directive")` so Pipes distinguishes control directives from plain state patches and step outputs. All symbols on this page are exported from `@we-are-singular/pipes`.
+Steps control workflow execution by returning branded directives from the helpers exposed on [`StepRunContext`](/docs/reference/steps/#stepruncontext-and-stepdecidecontext) and `StepDecideContext`. Directives carry the runtime brand `Symbol.for("pipes/directive")` so Pipes distinguishes control directives from plain state patches and step outputs. All symbols on this page are exported from `@we-are-singular/pipes`.
 
 ## `StepHelpers`
 
@@ -48,7 +48,7 @@ export interface StepHelpers<TState extends Record<string, unknown>, TStepId ext
 | `done(patch?)` | `"done"` | Applies optional `patch` and immediately completes the run (`status: "completed"`), even from an intermediate step. |
 | `goto(to, opts?)` | `"goto"` | Applies optional `patch`, records optional `note`, and jumps forward or backward to `to` (including jumping to the current step as a new visit). Enforces `maxVisits` on `to` and `maxTransitions`. |
 | `retry(opts?)` | `"retry"` | Semantic retry of the current step. Applies optional `patch`, records optional `note`, increments `attempt`, and optionally sleeps `delayMs` before re-running. Triggers [`onExhausted`](#exhaustedpolicy) when `attempt + 1 > maxAttempts`. |
-| `waitFor(signal, opts?)` | `"wait"` | Applies optional `patch`, trims `signal`, persists [`WaitInfo`](/docs/reference/models/#piperun) (`meta`, `requestedAt`, `expiresAt`), releases any `concurrencyKey` lock, and parks in `"waiting"` (0 worker slots) until [`client.signal()`](/docs/reference/pipe-client/#method-semantics) arrives or `timeoutMs` elapses. Defaults `timeoutMs` to [`DEFAULT_WAIT_TIMEOUT_MS`](/docs/reference/workflows-and-steps/#exported-default-constants) (14 days); accepts any positive finite value up to 100 years (`3_153_600_000_000` ms). |
+| `waitFor(signal, opts?)` | `"wait"` | Applies optional `patch`, trims `signal`, persists [`WaitInfo`](/docs/reference/run-models/#piperun) (`meta`, `requestedAt`, `expiresAt`), releases any `concurrencyKey` lock, and parks in `"waiting"` (0 worker slots) until [`client.signal()`](/docs/reference/pipe-client/#method-semantics) arrives or `timeoutMs` elapses. Defaults `timeoutMs` to [`DEFAULT_WAIT_TIMEOUT_MS`](/docs/reference/workflows/#exported-default-constants) (14 days); accepts any positive finite value up to 100 years (`3_153_600_000_000` ms). |
 | `sleep(durationMs, opts?)` | `"sleep"` | Applies optional `patch`, releases any `concurrencyKey` lock, and parks durably in `"sleeping"` (0 worker slots) for `durationMs` ms. Advances to the next step (or completes after the final step) when the timer fires. |
 
 ## `StepDirective` and `StepDirectiveKind`
@@ -121,11 +121,11 @@ export type StatePatch<TState extends Record<string, unknown>> =
 
 - **Shallow partial object (`Partial<TState>`):** Copies own enumerable keys onto the Immer draft. Keys set to `undefined` delete the corresponding property from the draft.
 - **Immer draft recipe (`(draft) => void | TState`):** Mutates the draft in place or returns a replacement state object.
-- Both forms record RFC-6902 Immer patches in [`TransitionRecord.patches`](/docs/reference/models/#transitionrecord), enforce [JSON state rules](/docs/reference/workflows-and-steps/#json-state-rules) (`state_not_serializable`), and run `workflow.state` Standard Schema validation (`state_validation_failed`).
+- Both forms record RFC-6902 Immer patches in [`TransitionRecord.patches`](/docs/reference/run-models/#transitionrecord), enforce [JSON state rules](/docs/reference/workflows/#json-state-rules) (`state_not_serializable`), and run `workflow.state` Standard Schema validation (`state_validation_failed`).
 
 ## `ExhaustedPolicy`
 
-Configured on [`WorkflowDefaults.onExhausted`](/docs/reference/workflows-and-steps/#workflowspecoptions-and-workflowdefaults) or overridden per step on `step.onExhausted` (default: `"fail"`). Invoked when a step exceeds `maxAttempts` (via semantic `retry()`) or `maxVisits` (via `next`, `goto`, or signal `goto`). `maxTransitions` is always a hard fail cap and never escalates.
+Configured on [`WorkflowDefaults.onExhausted`](/docs/reference/workflows/#workflowspecoptions-and-workflowdefaults) or overridden per step on `step.onExhausted` (default: `"fail"`). Invoked when a step exceeds `maxAttempts` (via semantic `retry()`) or `maxVisits` (via `next`, `goto`, or signal `goto`). `maxTransitions` is always a hard fail cap and never escalates.
 
 ```ts
 export type ExhaustedPolicy<TStepId extends string = string> =
@@ -136,7 +136,7 @@ export type ExhaustedPolicy<TStepId extends string = string> =
 
 | Policy | Behavior |
 | --- | --- |
-| `"fail"` | Fails the run with transition `outcome: "exhausted"` and [`RunError.code`](/docs/reference/models/#piperun) set to [`attempts_exhausted`](/docs/reference/errors/#step-and-run-execution-errors) (`maxAttempts` exceeded) or [`cycle_limit_exceeded`](/docs/reference/errors/#step-and-run-execution-errors) (`maxVisits` or `maxTransitions` exceeded). |
+| `"fail"` | Fails the run with transition `outcome: "exhausted"` and [`RunError.code`](/docs/reference/run-models/#piperun) set to [`attempts_exhausted`](/docs/reference/errors/#step-and-run-execution-errors) (`maxAttempts` exceeded) or [`cycle_limit_exceeded`](/docs/reference/errors/#step-and-run-execution-errors) (`maxVisits` or `maxTransitions` exceeded). |
 | `{ waitFor, meta? }` | Parks the run in `"waiting"` on trimmed `waitFor` with `timeoutMs: DEFAULT_WAIT_TIMEOUT_MS` (14 days), `onTimeout: "fail"`, transition `outcome: "exhausted"`, and `waiting.meta` merged with `{ ...meta, exhausted: true, reason }`. |
 | `{ goto }` | Enters the target step with transition `outcome: "exhausted"` and re-escalation disabled so exhaustion loops terminate deterministically if the target also exceeds `maxVisits`. |
 
@@ -181,9 +181,9 @@ Helper constructors and step execution reject malformed directives as [`NonRetri
 
 ## Counter transition table
 
-Run creation initializes `transitionSeq = 0` (`outcome: "created"`). Every subsequent committed transition increments `transitionSeq` by `+1` and appends a [`TransitionRecord`](/docs/reference/models/#transitionrecord). Waking from a `retry({ delayMs })` or `infra_retry` backoff delay, or yielding during [`PipeServer.stop()`](/docs/reference/pipe-server/#lifecycle-methods-and-properties), emits no transition record.
+Run creation initializes `transitionSeq = 0` (`outcome: "created"`). Every subsequent committed transition increments `transitionSeq` by `+1` and appends a [`TransitionRecord`](/docs/reference/run-models/#transitionrecord). Waking from a `retry({ delayMs })` or `infra_retry` backoff delay, or yielding during [`PipeServer.stop()`](/docs/reference/pipe-server/#lifecycle-methods-and-properties), emits no transition record.
 
-| Transition | Resulting [`status`](/docs/reference/models/#piperun) | `visit` (target step) | `attempt` | `infraAttempt` | `totalTransitions` | `transitionSeq` | `signalData` / `signalName` |
+| Transition | Resulting [`status`](/docs/reference/run-models/#piperun) | `visit` (target step) | `attempt` | `infraAttempt` | `totalTransitions` | `transitionSeq` | `signalData` / `signalName` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `created` (initial / `startAt`) | `pending` → `running` | `1` | `1` | `1` | `0` | `0` | `undefined` / `null` |
 | `next` (to next step) | `running` | `prev + 1` | `1` | `1` | `+1` | `+1` | cleared (`undefined` / `null`) |
@@ -208,7 +208,7 @@ Run creation initializes `transitionSeq = 0` (`outcome: "created"`). Every subse
 
 ### Key invariants
 
-- **Semantic vs. infrastructure retries:** Semantic `retry()` increments `attempt` and `totalTransitions`, resets `infraAttempt = 1`, and counts toward `maxAttempts`. Infrastructure errors (`infra_retry`) increment `infraAttempt`, preserve `attempt`, `totalTransitions`, and `signalData`, and count only toward [`step.retryPolicy.maximumAttempts`](/docs/reference/workflows-and-steps/#stepretrypolicy).
+- **Semantic vs. infrastructure retries:** Semantic `retry()` increments `attempt` and `totalTransitions`, resets `infraAttempt = 1`, and counts toward `maxAttempts`. Infrastructure errors (`infra_retry`) increment `infraAttempt`, preserve `attempt`, `totalTransitions`, and `signalData`, and count only toward [`step.retryPolicy.maximumAttempts`](/docs/reference/steps/#stepretrypolicy).
 - **Signal delivery scope:** `signalData` and `signalName` are available only to the step attempt immediately woken by `signal_received` (plus any `infra_retry` or graceful shutdown resume of that attempt). Any subsequent `next()`, `goto()`, semantic `retry()`, `waitFor()`, or `sleep()` clears them.
 - **Self-`goto` on signals:** Calling [`client.signal(runId, name, data, { goto: currentStep })`](/docs/reference/pipe-client/#method-semantics) enters `currentStep` as a fresh visit, incrementing `stepVisits[currentStep]` and enforcing `maxVisits`. Omitting `goto` resumes the current visit without incrementing `stepVisits`.
 - **Graceful shutdown yield:** During `PipeServer.stop()`, active steps receive an `AbortSignal` and yield cleanly without consuming `attempt`, `infraAttempt`, or `totalTransitions`, and without emitting a failure transition. Another worker resumes the step after drain.

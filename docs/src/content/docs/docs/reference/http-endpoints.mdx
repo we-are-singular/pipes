@@ -13,14 +13,14 @@ All 12 routes below are relative to [`PipeApi.basePath`](/docs/reference/pipe-ap
 | 2 | [`GET /ready`](#2-get-ready) | Exempt | `{ status: "ready", worker }` (`200`) / `{ status: "unavailable" }` (`503`) |
 | 3 | [`GET /workflows`](#3-get-workflows) | Required | `{ data:` [`WorkflowInfo[]`](/docs/reference/pipe-client/#workflow-inspection-types)` }` |
 | 4 | [`GET /workflows/:workflowId`](#4-get-workflowsworkflowid) | Required | `{ data:` [`WorkflowDetail`](/docs/reference/pipe-client/#workflow-inspection-types)` }` |
-| 5 | [`POST /workflows/:workflowId/runs`](#5-post-workflowsworkflowidruns) | Required | `{ data:` [`PipeRun`](/docs/reference/models/#piperun)` }` (`201` / `200`) |
-| 6 | [`GET /runs`](#6-get-runs) | Required | [`Page<PipeRun>`](/docs/reference/models/#page-pagerequest-and-listrunsfilter) |
-| 7 | [`GET /runs/:runId`](#7-get-runsrunid) | Required | `{ data:` [`PipeRun`](/docs/reference/models/#piperun)` }` |
-| 8 | [`GET /runs/:runId/steps`](#8-get-runsrunidsteps) | Required | `Page<`[`StepAttemptRecord`](/docs/reference/models/#stepattemptrecord)`>` |
-| 9 | [`GET /runs/:runId/history`](#9-get-runsrunidhistory) | Required | `Page<`[`TransitionRecord`](/docs/reference/models/#transitionrecord)`>` |
+| 5 | [`POST /workflows/:workflowId/runs`](#5-post-workflowsworkflowidruns) | Required | `{ data:` [`PipeRun`](/docs/reference/run-models/#piperun)` }` (`201` / `200`) |
+| 6 | [`GET /runs`](#6-get-runs) | Required | [`Page<PipeRun>`](/docs/reference/run-models/#page-pagerequest-and-listrunsfilter) |
+| 7 | [`GET /runs/:runId`](#7-get-runsrunid) | Required | `{ data:` [`PipeRun`](/docs/reference/run-models/#piperun)` }` |
+| 8 | [`GET /runs/:runId/steps`](#8-get-runsrunidsteps) | Required | `Page<`[`StepAttemptRecord`](/docs/reference/run-models/#stepattemptrecord)`>` |
+| 9 | [`GET /runs/:runId/history`](#9-get-runsrunidhistory) | Required | `Page<`[`TransitionRecord`](/docs/reference/run-models/#transitionrecord)`>` |
 | 10 | [`POST /runs/:runId/signal`](#10-post-runsrunidsignal) | Required | `{ data:` [`SignalReceipt`](/docs/reference/pipe-client/#option-and-return-types)` }` |
-| 11 | [`POST /runs/:runId/cancel`](#11-post-runsrunidcancel) | Required | `{ data:` [`PipeRun`](/docs/reference/models/#piperun)` }` |
-| 12 | [`POST /runs/:runId/retry`](#12-post-runsrunidretry) | Required | `{ data:` [`PipeRun`](/docs/reference/models/#piperun)` }` (`201`) |
+| 11 | [`POST /runs/:runId/cancel`](#11-post-runsrunidcancel) | Required | `{ data:` [`PipeRun`](/docs/reference/run-models/#piperun)` }` |
+| 12 | [`POST /runs/:runId/retry`](#12-post-runsrunidretry) | Required | `{ data:` [`PipeRun`](/docs/reference/run-models/#piperun)` }` (`201`) |
 
 ## 1. `GET /health`
 
@@ -41,7 +41,7 @@ Readiness probe (auth exempt). Returns [`Readiness`](/docs/reference/pipe-api/#o
 
 ## 3. `GET /workflows`
 
-Lists all registered workflow specs with their static [`WorkflowGraph`](/docs/reference/workflows-and-steps/#workflowgraph). Returns [`WorkflowInfo[]`](/docs/reference/pipe-client/#workflow-inspection-types).
+Lists all registered workflow specs with their static [`WorkflowGraph`](/docs/reference/workflows/#workflowgraph). Returns [`WorkflowInfo[]`](/docs/reference/pipe-client/#workflow-inspection-types).
 
 - **Status:** `200`
 - **Response:**
@@ -67,7 +67,7 @@ Lists all registered workflow specs with their static [`WorkflowGraph`](/docs/re
 
 ## 4. `GET /workflows/:workflowId`
 
-Returns one workflow spec, its [`WorkflowGraph`](/docs/reference/workflows-and-steps/#workflowgraph), and live run counts grouped by status and active `currentStep`. Returns [`WorkflowDetail`](/docs/reference/pipe-client/#workflow-inspection-types).
+Returns one workflow spec, its [`WorkflowGraph`](/docs/reference/workflows/#workflowgraph), and live run counts grouped by status and active `currentStep`. Returns [`WorkflowDetail`](/docs/reference/pipe-client/#workflow-inspection-types).
 
 - **Status:** `200`, `404` ([`workflow_not_found`](/docs/reference/errors/#client-and-control-plane-errors))
 - **Response:**
@@ -97,7 +97,7 @@ Returns one workflow spec, its [`WorkflowGraph`](/docs/reference/workflows-and-s
 
 ## 5. `POST /workflows/:workflowId/runs`
 
-Validates initial `state` against the workflow's Standard Schema and creates (or idempotently replays) a run. Returns [`PipeRun`](/docs/reference/models/#piperun).
+Validates initial `state` against the workflow's Standard Schema and creates (or idempotently replays) a run. Returns [`PipeRun`](/docs/reference/run-models/#piperun).
 
 - **Headers:** `Content-Type: application/json`, optional `Idempotency-Key` (overrides `body.idempotencyKey`)
 - **Request JSON:**
@@ -145,11 +145,11 @@ Validates initial `state` against the workflow's Standard Schema and creates (or
 
 ## 6. `GET /runs`
 
-Lists runs ordered newest first by `createdAt` descending, then `id` descending. Returns [`Page<PipeRun>`](/docs/reference/models/#page-pagerequest-and-listrunsfilter).
+Lists runs ordered newest first by `createdAt` descending, then `id` descending. Returns [`Page<PipeRun>`](/docs/reference/run-models/#page-pagerequest-and-listrunsfilter).
 
 - **Query parameters:**
   - `workflowId` (`string`)
-  - `status` ([`RunStatus`](/docs/reference/models/#piperun): `pending | running | waiting | sleeping | completed | failed | canceled`)
+  - `status` ([`RunStatus`](/docs/reference/run-models/#piperun): `pending | running | waiting | sleeping | completed | failed | canceled`)
   - `step` (`string`, filters by `currentStep`)
   - `externalKey` (`string`)
   - `limit` (`1`–`200`, default `50`)
@@ -159,14 +159,14 @@ Lists runs ordered newest first by `createdAt` descending, then `id` descending.
 
 ## 7. `GET /runs/:runId`
 
-Fetches a single [`PipeRun`](/docs/reference/models/#piperun).
+Fetches a single [`PipeRun`](/docs/reference/run-models/#piperun).
 
 - **Status:** `200`, `404` ([`run_not_found`](/docs/reference/errors/#client-and-control-plane-errors))
 - **Response:** `{ "data": /* PipeRun */ }`
 
 ## 8. `GET /runs/:runId/steps`
 
-Lists step attempts for a run ordered chronologically by `createdAt` ascending, then `id` ascending. Returns `Page<`[`StepAttemptRecord`](/docs/reference/models/#stepattemptrecord)`>`.
+Lists step attempts for a run ordered chronologically by `createdAt` ascending, then `id` ascending. Returns `Page<`[`StepAttemptRecord`](/docs/reference/run-models/#stepattemptrecord)`>`.
 
 - **Query parameters:** `limit` (`1`–`200`, default `50`), `cursor`
 - **Status:** `200`, `400` (`invalid_request`, `invalid_cursor`), `404` (`run_not_found`)
@@ -199,7 +199,7 @@ Lists step attempts for a run ordered chronologically by `createdAt` ascending, 
 
 ## 9. `GET /runs/:runId/history`
 
-Lists append-only state transitions (including RFC-6902 Immer `patches`) ordered by `seq` ascending. Returns `Page<`[`TransitionRecord`](/docs/reference/models/#transitionrecord)`>`.
+Lists append-only state transitions (including RFC-6902 Immer `patches`) ordered by `seq` ascending. Returns `Page<`[`TransitionRecord`](/docs/reference/run-models/#transitionrecord)`>`.
 
 - **Query parameters:** `limit` (`1`–`200`, default `50`), `cursor`
 - **Status:** `200`, `400` (`invalid_request`, `invalid_cursor`), `404` (`run_not_found`)
@@ -272,14 +272,14 @@ Buffers and attempts to deliver a signal to an active run (idempotent when `Idem
 
 ## 11. `POST /runs/:runId/cancel`
 
-Durably cancels an active run and broadcasts cancellation to active workers. Idempotent when already `"canceled"`. Returns [`PipeRun`](/docs/reference/models/#piperun).
+Durably cancels an active run and broadcasts cancellation to active workers. Idempotent when already `"canceled"`. Returns [`PipeRun`](/docs/reference/run-models/#piperun).
 
 - **Status:** `200`, `404` (`run_not_found`), `409` ([`run_finished`](/docs/reference/errors/#client-and-control-plane-errors) if `"completed"` or `"failed"`)
 - **Response:** `{ "data": /* PipeRun with status: "canceled" */ }`
 
 ## 12. `POST /runs/:runId/retry`
 
-Creates a new run (`retriedFromRunId: runId`) from a `"failed"` or `"canceled"` run, cloning `source.state` (optionally updated by `patch`) and `source.externalKey`. Returns [`PipeRun`](/docs/reference/models/#piperun).
+Creates a new run (`retriedFromRunId: runId`) from a `"failed"` or `"canceled"` run, cloning `source.state` (optionally updated by `patch`) and `source.externalKey`. Returns [`PipeRun`](/docs/reference/run-models/#piperun).
 
 - **Headers:** `Content-Type: application/json` (when sending a body; empty body is also accepted)
 - **Request JSON (all fields optional):**

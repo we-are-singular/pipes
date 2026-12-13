@@ -3,7 +3,7 @@ title: Errors & error codes
 description: Complete reference for PipeError, NonRetriableError, isNonRetriableError, and every machine-readable error code emitted by Pipes.
 ---
 
-Pipes uses two error classes — `PipeError` and `NonRetriableError` — with stable snake_case `code` strings preserved across in-process calls, [HTTP `/v1` error envelopes](/docs/reference/pipe-api/#response-envelopes), and [`createHttpPipeClient`](/docs/reference/pipe-client/#createhttppipeclient). All symbols on this page are exported from `@we-are-singular/pipes`.
+Pipes uses two error classes — `PipeError` and `NonRetriableError` — with stable snake_case `code` strings preserved across in-process calls, [HTTP `/v1` error envelopes](/docs/reference/pipe-api/#response-envelopes), and [`createHttpPipeClient`](/docs/reference/http-client/#createhttppipeclient). All symbols on this page are exported from `@we-are-singular/pipes`.
 
 ## `PipeError`
 
@@ -28,13 +28,13 @@ export class PipeError extends Error {
 ```
 
 - `name` is set to `new.target.name` (`"PipeError"` or `"NonRetriableError"`).
-- `code` is a stable snake_case identifier mirrored in HTTP `{ error: { code, message, details? } }` responses and [`RunError.code`](/docs/reference/models/#piperun).
+- `code` is a stable snake_case identifier mirrored in HTTP `{ error: { code, message, details? } }` responses and [`RunError.code`](/docs/reference/run-models/#piperun).
 - `status` carries the HTTP status code when applicable (`400`, `401`, `404`, `409`, `410`, `413`, `415`, `500`).
 - `details` carries optional structured diagnostics (schema issues, conflicting keys, limits, or abort reason).
 
 ## `NonRetriableError`
 
-Subclass of `PipeError` thrown inside `step.run`, `step.decide`, or [`PipeServer`'s `ctx()` factory](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo) to fail the run immediately and bypass [`step.retryPolicy`](/docs/reference/workflows-and-steps/#stepretrypolicy).
+Subclass of `PipeError` thrown inside `step.run`, `step.decide`, or [`PipeServer`'s `ctx()` factory](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo) to fail the run immediately and bypass [`step.retryPolicy`](/docs/reference/steps/#stepretrypolicy).
 
 ```ts
 export class NonRetriableError extends PipeError {
@@ -63,7 +63,7 @@ Returns `true` when `error instanceof NonRetriableError` or when `error` is a no
 
 ## Complete error code catalog
 
-Every `PipeError` and [`RunError`](/docs/reference/models/#piperun) produced by Pipes uses one of the stable `code` strings below. See [Errors, retries & cancellation](/docs/errors-and-retries/) for retry and recovery patterns.
+Every `PipeError` and [`RunError`](/docs/reference/run-models/#piperun) produced by Pipes uses one of the stable `code` strings below. See [Errors & retries](/docs/errors-and-retries/) and [Cancellation & recovery](/docs/cancellation/) for retry and recovery patterns.
 
 ### HTTP and request guard errors
 
@@ -72,7 +72,7 @@ Every `PipeError` and [`RunError`](/docs/reference/models/#piperun) produced by 
 | `unauthorized` | `401` | [`PipeApi`](/docs/reference/pipe-api/#authentication-pipeauth) | Missing or invalid bearer token, or `verify(request)` returned `false` or threw. Includes `WWW-Authenticate: Bearer realm="pipes"`. |
 | `not_found` | `404` | [`PipeApi`](/docs/reference/pipe-api/) | No control-plane route matches method and path. |
 | `invalid_request` | `400` | [`PipeClient`](/docs/reference/pipe-client/) / `PipeApi` / adapters | Invalid JSON body, wrong field type, unknown `startAt` / `status` / `goto`, or out-of-range `limit`. |
-| `invalid_cursor` | `400` | `PipeClient` / `PipeApi` | Malformed base64url pagination cursor in [`PageRequest.cursor`](/docs/reference/models/#page-pagerequest-and-listrunsfilter). |
+| `invalid_cursor` | `400` | `PipeClient` / `PipeApi` | Malformed base64url pagination cursor in [`PageRequest.cursor`](/docs/reference/run-models/#page-pagerequest-and-listrunsfilter). |
 | `unsupported_media_type` | `415` | `PipeApi` / [Fastify adapter](/docs/reference/pipe-api/#we-are-singularpipeshttpfastify) | Non-empty request body without `Content-Type: application/json`. |
 | `payload_too_large` | `413` | `PipeApi` / Fastify / Express | Request body exceeds `maxBodyBytes` (or adapter `bodyLimit`). |
 | `internal_error` | `500` | `PipeApi` | Unhandled server exception (logged internally; never exposes stack traces). |
@@ -83,13 +83,13 @@ Every `PipeError` and [`RunError`](/docs/reference/models/#piperun) produced by 
 | --- | --- | --- | --- |
 | `workflow_not_found` | `404` | [`PipeClient`](/docs/reference/pipe-client/) / `PipeApi` | Workflow ID is not registered on this client or API. |
 | `run_not_found` | `404` | `PipeClient` / `PipeApi` | Run ID does not exist in this namespace. |
-| `duplicate_external_key` | `409` | `PipeClient` / [`PipeServer`](/docs/reference/pipe-server/) | [`uniqueExternalKey: true`](/docs/reference/database-operations/#uniqueexternalkey-index-safety) rejected a second non-retried run for `(workflowId, externalKey)`, or existing duplicates blocked index creation. |
+| `duplicate_external_key` | `409` | `PipeClient` / [`PipeServer`](/docs/reference/pipe-server/) | [`uniqueExternalKey: true`](/docs/deploying/database/) rejected a second non-retried run for `(workflowId, externalKey)`, or existing duplicates blocked index creation. |
 | `idempotency_conflict` | `409` | `PipeClient` | Existing trigger or signal `idempotencyKey` was reused with different parameters or content. |
 | `run_finished` | `410` (signal) / `409` (cancel) | `PipeClient` | Signal sent to a terminal run (`410`), or cancel called on a `"completed"` or `"failed"` run (`409`). |
 | `run_not_retryable` | `409` | `PipeClient` | `retry()` called on an active or `"completed"` run. |
 | `signal_invalid` | `400` | `PipeClient` | Signal payload or patch is not JSON-serializable. |
-| `run_wait_timeout` | — | `PipeClient` / [`createHttpPipeClient`](/docs/reference/pipe-client/#createhttppipeclient) / [`pipes/testing`](/docs/reference/testing/#timeout-and-error-semantics) | `waitForRun()`, `waitFor()`, or `waitForEnd()` exceeded `timeoutMs`. |
-| `api_timeout` | — | `createHttpPipeClient` | HTTP request exceeded [`HttpPipeClientOptions.timeoutMs`](/docs/reference/pipe-client/#createhttppipeclient) (`details: { timeoutMs }`). |
+| `run_wait_timeout` | — | `PipeClient` / [`createHttpPipeClient`](/docs/reference/http-client/#createhttppipeclient) / [`pipes/testing`](/docs/reference/testing/#timeout-and-error-semantics) | `waitForRun()`, `waitFor()`, or `waitForEnd()` exceeded `timeoutMs`. |
+| `api_timeout` | — | `createHttpPipeClient` | HTTP request exceeded [`HttpPipeClientOptions.timeoutMs`](/docs/reference/http-client/#httppipeclientoptions) (`details: { timeoutMs }`). |
 | `api_unreachable` | — | `createHttpPipeClient` | Network or DNS failure prevented reaching `baseUrl`. |
 | `api_error` | *(upstream status)* | `createHttpPipeClient` | Non-envelope HTTP error response or unparseable JSON body from server or proxy. |
 
@@ -97,8 +97,8 @@ Every `PipeError` and [`RunError`](/docs/reference/models/#piperun) produced by 
 
 | Error code | HTTP status | Source | Meaning |
 | --- | --- | --- | --- |
-| `definition_error` | — | [`definePipeWorkflowSpec`](/docs/reference/workflows-and-steps/#definepipeworkflowspec) / `defineWorkflow` / `defineStep` | Invalid workflow/step ID, missing or duplicate step, invalid bounds, or invalid `onExhausted` / `signals` key. |
-| `invalid_config` | — | [`PipeServer`](/docs/reference/pipe-server/) / [`PipeApi`](/docs/reference/pipe-api/) / [`createHttpPipeClient`](/docs/reference/pipe-client/#createhttppipeclient) | Invalid auth combination, `maxBodyBytes`, `worker.*` option, `maxTransitions > 300`, duplicate workflow ID, bad [`DatabaseConfig`](/docs/reference/pipe-server/#databaseconfig), invalid HTTP client `timeoutMs`, throwing `headers()` factory, or already-listening `PipeApi`. |
+| `definition_error` | — | [`definePipeWorkflowSpec`](/docs/reference/workflows/#definepipeworkflowspec) / `defineWorkflow` / `defineStep` | Invalid workflow/step ID, missing or duplicate step, invalid bounds, or invalid `onExhausted` / `signals` key. |
+| `invalid_config` | — | [`PipeServer`](/docs/reference/pipe-server/) / [`PipeApi`](/docs/reference/pipe-api/) / [`createHttpPipeClient`](/docs/reference/http-client/#createhttppipeclient) | Invalid auth combination, `maxBodyBytes`, `worker.*` option, `maxTransitions > 300`, duplicate workflow ID, bad [`DatabaseConfig`](/docs/reference/pipe-server/#databaseconfig), invalid HTTP client `timeoutMs`, throwing `headers()` factory, or already-listening `PipeApi`. |
 | `server_not_started` | — | `PipeServer` | Accessed `server.client` or `server.api()` before `start()` resolved or after `stop()`. |
 | `http_listen_failed` | — | `PipeApi` | `api.listen()` failed to bind `host:port` (for example, `EADDRINUSE`). |
 | `database_unavailable` | — | `PipeServer` / `openPipeClient` | Database connection failed or optional `postgres` peer dependency could not be loaded. |
@@ -108,7 +108,7 @@ Every `PipeError` and [`RunError`](/docs/reference/models/#piperun) produced by 
 | Error code | HTTP status | Source | Meaning |
 | --- | --- | --- | --- |
 | `state_validation_failed` | `400` (or run error) | `PipeClient` / Step execution | Initial state, step patch, retry patch, or signal patch failed `workflow.state` Standard Schema validation (`details: issues`). |
-| `state_not_serializable` | `400` (or run error) | `PipeClient` / Step execution | State, patch, `waiting.meta`, or `StepMetrics` violated [JSON state rules](/docs/reference/workflows-and-steps/#json-state-rules) (`details: { path }`). |
+| `state_not_serializable` | `400` (or run error) | `PipeClient` / Step execution | State, patch, `waiting.meta`, or `StepMetrics` violated [JSON state rules](/docs/reference/workflows/#json-state-rules) (`details: { path }`). |
 | `output_validation_failed` | *(run error)* | Step execution | `step.run()` output failed `step.output` Standard Schema validation (non-retriable, `details: issues`). |
 | `signal_validation_failed` | *(run error)* | Step execution | Delivered signal failed step or workflow declarative `signals[name]` schema validation or carried a malformed envelope. |
 | `invalid_directive` | *(run error)* | Step execution | Invalid `retry.delayMs`, `waitFor` signal/timeout, `sleep.durationMs`, non-directive `decide()` return, or `goto()` unknown step. See [Directive validation rules](/docs/reference/directives/#directive-validation-rules). |

@@ -1,6 +1,6 @@
 ---
-title: Errors, retries & cancellation
-description: Separate semantic retries from infrastructure backoff, classify NonRetriableError, handle AbortSignal events cleanly, and cancel or retry failed runs.
+title: Errors & retries
+description: Separate semantic retries from infrastructure backoff, classify PipeError and NonRetriableError, and understand every step failure code.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
@@ -12,7 +12,7 @@ Pipes separates business retries (work ran cleanly but missed criteria) from inf
 
 ## Two independent retry axes
 
-| Dimension | Semantic retry ([`retry()`](/docs/reference/directives/)) | Infrastructure retry ([`step.retryPolicy`](/docs/reference/workflows-and-steps/)) |
+| Dimension | Semantic retry ([`retry()`](/docs/reference/directives/)) | Infrastructure retry ([`step.retryPolicy`](/docs/reference/steps/)) |
 | --- | --- | --- |
 | **Triggered by** | Returning `retry({ patch?, note?, delayMs? })` | Uncaught error in `run()`, `decide()`, or `ctx()`, or `step_timeout` |
 | **Counter** | `attempt` (`1..maxAttempts`); resets `infraAttempt = 1` | `infraAttempt` (`1..retryPolicy.maximumAttempts`) |
@@ -73,7 +73,7 @@ const fetchAccount = workflow.step("fetch_account", {
 })
 ```
 
-Errors thrown inside [`ctx()`](/docs/runtime-and-topologies/) follow the same `step.retryPolicy`, `NonRetriableError`, and abort classification as `step.run()`.
+Errors thrown inside [`ctx()`](/docs/steps/) follow the same `step.retryPolicy`, `NonRetriableError`, and abort classification as `step.run()`.
 
 <Aside type="note" title="Why maximumAttempts defaults to 1">
   LLM calls, payments, and external mutations are expensive or non-idempotent. Defaulting `retryPolicy.maximumAttempts` to `1` prevents silent double-billing; opt in explicitly on idempotent steps.
@@ -83,7 +83,7 @@ Errors thrown inside [`ctx()`](/docs/runtime-and-topologies/) follow the same `s
 
 Pipes uses two error classes (documented in full in [Errors & error codes](/docs/reference/errors/)):
 
-- **[`PipeError(message, { code, status?, details?, cause? })`](/docs/reference/errors/):** Standard error for definition, client, and HTTP API errors. Every error thrown by [`PipeClient`](/docs/reference/pipe-client/) and [`createHttpPipeClient`](/docs/reference/pipe-client/) is a `PipeError`.
+- **[`PipeError(message, { code, status?, details?, cause? })`](/docs/reference/errors/):** Standard error for definition, client, and HTTP API errors. Every error thrown by [`PipeClient`](/docs/reference/pipe-client/) and [`createHttpPipeClient`](/docs/reference/http-client/) is a `PipeError`.
 - **[`NonRetriableError(message, { code?, details?, cause? })`](/docs/reference/errors/):** Subclass of `PipeError` (default `code: "non_retriable"`), branded so [`isNonRetriableError(error)`](/docs/reference/errors/) works across bundle boundaries.
 
 Throw `NonRetriableError` for permanent failures (400 validation errors, declined cards, missing records). Even when `retryPolicy.maximumAttempts > 1`, Pipes fails the run immediately on attempt 1:
@@ -127,84 +127,14 @@ const charge = workflow.step("charge", {
 | `cycle_limit_exceeded` | No | `maxVisits` or `maxTransitions` exceeded |
 | `wait_timeout` | No | `waitFor` expired with `onTimeout: "fail"` |
 
-For all client, HTTP, and runtime `PipeError.code` values and status mappings, see [Errors & error codes](/docs/reference/errors/).
-
-## Cooperative cancellation and `AbortSignal`
-
-Every `step.run()`, `step.decide()`, and `ctx()` call receives a Web `AbortSignal` (`signal`). Forward it to `fetch()`, database drivers, and agent sessions. Four runtime events fire `signal`:
-
-| Event | Trigger | Behavior |
-| --- | --- | --- |
-| **Run canceled** | [`client.cancel(runId)`](/docs/reference/pipe-client/) (local, PostgreSQL `LISTEN`/`NOTIFY`, or `cancelCheckMs`) | Marks attempt canceled and halts; run stays `canceled`. |
-| **Step timeout** | `step.timeoutMs` or [`worker.stepTimeoutMs`](/docs/reference/pipe-server/) (default `300_000ms`; `0` disables) | Classifies as `step_timeout` and applies `step.retryPolicy` (takes precedence even if aborted code throws `NonRetriableError`). |
-| **Graceful shutdown** | `server.stop()` drain | Parks the run for 1 second and resumes on the next worker claim without spending `attempt` or `infraAttempt`. |
-| **Lease lost** | Run lease or entity lock renewal failed | Halts immediately without overwriting newer state. |
-
-`signal.reason` is a `PipeError` (`code: "run_aborted"`, `details: { reason }`) for cancel, shutdown, and lease loss, and an `Error` instance for step timeout.
-
-<Aside type="caution" title="Never swallow AbortError inside step.run()">
-  When catching around `fetch(..., { signal })` or an SDK call, always re-throw if `signal.aborted` is `true`. Returning a normal directive after swallowing an abort prevents Pipes from classifying the timeout, cancel, or graceful shutdown yield.
-</Aside>
-
-```ts
-const callWebhook = workflow.step("call_webhook", {
-  timeoutMs: 15_000,
-  retryPolicy: { maximumAttempts: 3 },
-  run: async ({ state, signal, next }) => {
-    const response = await fetch(state.webhookUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: state.id }),
-      signal,
-    })
-    if (!response.ok && response.status >= 400 && response.status < 500) {
-      throw new NonRetriableError(`Webhook rejected payload (${response.status})`, {
-        code: "webhook_rejected",
-      })
-    }
-    if (!response.ok) throw new Error(`Webhook transient failure (${response.status})`)
-    return next({ delivered: true })
-  },
-})
-```
-
-## Canceling runs with `client.cancel()`
-
-[`client.cancel(runId)`](/docs/reference/pipe-client/) is durable-first and cluster-safe:
-
-1. Commits `status = "canceled"` and a `cancel` transition so mid-step workers cannot overwrite state later.
-2. Aborts any local worker immediately and broadcasts cancellation to remote PostgreSQL workers via `LISTEN`/`NOTIFY` (`cancelCheckMs` fallback).
-3. Emits [`workflow:cancel`](/docs/reference/hooks/) and stops pending waits or timers.
-
-Canceling an already-`canceled` run is an idempotent no-op returning the [`PipeRun`](/docs/reference/models/). Canceling a `completed` or `failed` run throws `PipeError` (`409` [`run_finished`](/docs/reference/errors/)).
-
-## Retrying failed or canceled runs with `client.retry()`
-
-Terminal runs are immutable audit records. Recover a `failed` or `canceled` run with [`client.retry(runId, options?)`](/docs/reference/pipe-client/):
-
-```ts
-const retried = await client.retry(failedRun.id, {
-  // Omitted (`undefined`): resumes from `failedRun.currentStep`.
-  // `null`: restarts from step 0. Or pass any declared step ID:
-  startAt: "payout",
-  // Optional partial state patch validated against workflow.state.
-  patch: { accountNumber: "corrected-iban-123" },
-  note: "Corrected beneficiary account after bank rejection",
-})
-
-console.log(retried.id) // New run ID
-console.log(retried.retriedFromRunId) // failedRun.id
-console.log(retried.externalKey) // Inherited from failedRun.externalKey
-```
-
-Key rules for [`RetryOptions`](/docs/reference/pipe-client/):
-
-- **Only `failed` or `canceled` runs are retryable.** Active or `completed` runs throw `PipeError` (`409` [`run_not_retryable`](/docs/reference/errors/)).
-- **Not idempotent:** `RetryOptions` has no `idempotencyKey`; calling `retry()` twice creates two new runs.
-- **`startAt`:** Omit (`undefined`) to resume at `failedRun.currentStep`; pass `null` to restart at `steps[0]`.
-- **Fresh budgets & lineage:** Copies final state (plus optional `patch`), resets visit/transition counts and metrics to zero, sets `retriedFromRunId`, and inherits `externalKey` (exempt from `uniqueExternalKey: true` conflicts).
+For all client, HTTP, and runtime `PipeError.code` values and status mappings, see [Errors & error codes](/docs/reference/errors/). For cooperative `AbortSignal` handling, durable `client.cancel()`, and recovering terminal runs with `client.retry()`, see [Cancellation & recovery](/docs/cancellation/).
 
 <CardGrid>
+  <LinkCard
+    title="Cancellation & recovery"
+    href="/docs/cancellation/"
+    description="Propagate AbortSignal, cancel runs durably across nodes, and recover runs with client.retry()."
+  />
   <LinkCard
     title="Errors & error codes reference"
     href="/docs/reference/errors/"

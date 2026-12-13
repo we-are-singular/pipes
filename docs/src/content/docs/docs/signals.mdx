@@ -64,11 +64,11 @@ const approve = expenseFlow.step("approve", {
 | **`timeoutMs`** | `1_209_600_000` (14 days) | Positive finite duration up to 100 years. Sets `run.waiting.expiresAt`. |
 | **`onTimeout`** | `"fail"` | [`WaitTimeoutPolicy`](/docs/reference/directives/): `"fail"`, `"retry"`, or `{ goto: stepId }`. |
 
-While parked, `run.status` is `"waiting"`, `run.waiting` holds [`WaitInfo`](/docs/reference/models/) (`{ signal, stepId, waitKey, meta?, requestedAt, expiresAt }`), worker concurrency consumption is zero, and any `concurrencyKey` lock is released.
+While parked, `run.status` is `"waiting"`, `run.waiting` holds [`WaitInfo`](/docs/reference/run-models/) (`{ signal, stepId, waitKey, meta?, requestedAt, expiresAt }`), worker concurrency consumption is zero, and any `concurrencyKey` lock is released.
 
 ## Declarative cross-node signal schemas
 
-Declare signal schemas statically on [`workflow({ signals })` or `step({ signals })`](/docs/reference/workflows-and-steps/):
+Declare signal schemas statically on [`workflow({ signals })`](/docs/reference/workflows/) or [`step({ signals })`](/docs/reference/steps/):
 
 ```ts
 export const expenseFlow = pipes.workflow({
@@ -99,7 +99,7 @@ const escalate = expenseFlow.step("escalate", {
 Why check `signalName` instead of `if (!signalData)`?
 
 - [`client.signal()`](/docs/reference/pipe-client/) defaults omitted `data` to `null`. Checking `if (!signalData)` loops forever on `null`, `false`, `0`, or `""` payloads.
-- [`StepRunContext`](/docs/reference/workflows-and-steps/) types `signalData` as `unknown` because one step can handle multiple signal names. When a schema is declared under `workflow({ signals })` or `step({ signals })`, Pipes already validates the payload before waking the step—so handlers that check `signalName` can safely narrow `signalData` (for example, `signalData as ManagerDecision`) without mandatory double-parsing, or call `Schema.parse(signalData)` if you prefer runtime narrowing.
+- [`StepRunContext`](/docs/reference/steps/) types `signalData` as `unknown` because one step can handle multiple signal names. When a schema is declared under `workflow({ signals })` or `step({ signals })`, Pipes already validates the payload before waking the step—so handlers that check `signalName` can safely narrow `signalData` (for example, `signalData as ManagerDecision`) without mandatory double-parsing, or call `Schema.parse(signalData)` if you prefer runtime narrowing.
 
 Schema lookup order on resume:
 
@@ -129,7 +129,7 @@ Sending a signal right after `trigger()`—before the worker parks—never loses
 
 ## Sending signals with `client.signal()`
 
-In-process [`PipeClient`](/docs/reference/pipe-client/) and remote [`createHttpPipeClient`](/docs/reference/pipe-client/) share the exact same signature:
+In-process [`PipeClient`](/docs/reference/pipe-client/) and remote [`createHttpPipeClient`](/docs/reference/http-client/) share the exact same signature:
 
 ```ts
 const receipt = await client.signal(
@@ -160,7 +160,7 @@ console.log(receipt)
 - **`idempotencyKey`:** Guarantees at-most-once delivery across retries and webhook replays. Matching `(runId, name, idempotencyKey)` replays return the original `SignalReceipt` with `duplicate: true` (even after the run finishes); mismatched content throws `409` [`idempotency_conflict`](/docs/reference/errors/).
 - **`patch`:** Plain JSON object (not an Immer callback) merged into `state` and validated against `workflow.state` on consume. Invalid patches fail the run with [`state_validation_failed`](/docs/reference/errors/).
 - **`goto`:** Target step ID to jump to instead of resuming the parked step. Payload validation still uses the **parked** step's `signals` schema. Every explicit `goto` (including self-`goto`) increments `visit` and enforces `maxVisits`.
-- **`note`:** Audit note recorded on the `signal_received` [`TransitionRecord`](/docs/reference/models/).
+- **`note`:** Audit note recorded on the `signal_received` [`TransitionRecord`](/docs/reference/run-models/).
 
 ### Webhook callback pattern
 
@@ -182,11 +182,11 @@ if (run) {
 }
 ```
 
-See [Webhooks & wait timeouts](/docs/cookbook/webhooks-and-timeouts/) for a complete runnable recipe.
+See [Webhooks](/docs/cookbook/webhooks/) for a complete runnable callback recipe, and [Delays & timeouts](/docs/cookbook/delays-and-timeouts/) for reminder timeout patterns.
 
 ### Reading signal data in the resumed step
 
-Without `goto`, the parked step re-runs with `attempt = 1`, `infraAttempt = 1`, `signalName`, and `signalData`, while `run.stepVisits[stepId]` remains `1`. A `waitFor()` + `signal()` cycle persists two [`StepAttemptRecord`](/docs/reference/models/) rows in `listSteps()`: the first row records `status: "waiting"` and `directive: "wait"` when parking, and the second records `status: "succeeded"` (or the resumed outcome) on resume. Both `signalName` and `signalData` clear on the next transition—persist values later steps need into `state` via `next({ ... })` or `patch`.
+Without `goto`, the parked step re-runs with `attempt = 1`, `infraAttempt = 1`, `signalName`, and `signalData`, while `run.stepVisits[stepId]` remains `1`. A `waitFor()` + `signal()` cycle persists two [`StepAttemptRecord`](/docs/reference/run-models/) rows in `listSteps()`: the first row records `status: "waiting"` and `directive: "wait"` when parking, and the second records `status: "succeeded"` (or the resumed outcome) on resume. Both `signalName` and `signalData` clear on the next transition—persist values later steps need into `state` via `next({ ... })` or `patch`.
 
 ## Handling wait timeouts (`onTimeout`)
 
@@ -196,7 +196,7 @@ Without `goto`, the parked step re-runs with `attempt = 1`, `infraAttempt = 1`, 
 | **`"retry"`** | `wait_timeout` | Resumes the **same** step with `attempt = 1`, unchanged `visit`, `signalName = null`, `signalData = undefined`, and `timedOutSignal` set to the timed-out signal name. Counts against `maxTransitions`. |
 | **`{ goto: stepId }`** | `wait_timeout` | Jumps to `stepId` with `timedOutSignal` set to the timed-out signal name, incrementing `visit` and enforcing `maxVisits` and `maxTransitions`. |
 
-[`StepRunContext.timedOutSignal`](/docs/reference/workflows-and-steps/) (`string | null`) is `null` on initial entry, normal transitions, and after a real signal arrives, and is set to the timed-out signal name when `onTimeout: "retry"` or `onTimeout: { goto }` fires. That lets single-wait `onTimeout: "retry"` steps branch directly on timeout without synthetic state flags:
+[`StepRunContext.timedOutSignal`](/docs/reference/steps/) (`string | null`) is `null` on initial entry, normal transitions, and after a real signal arrives, and is set to the timed-out signal name when `onTimeout: "retry"` or `onTimeout: { goto }` fires. That lets single-wait `onTimeout: "retry"` steps branch directly on timeout without synthetic state flags:
 
 ```ts
 const awaitApproval = flow.step("await_approval", {
@@ -236,13 +236,18 @@ const cooldown = workflow.step("cooldown", {
 
 <CardGrid>
   <LinkCard
-    title="Webhooks & wait timeouts recipe"
-    href="/docs/cookbook/webhooks-and-timeouts/"
-    description="Runnable webhook correlation and reminder timeout pattern."
+    title="Webhooks recipe"
+    href="/docs/cookbook/webhooks/"
+    description="Runnable webhook correlation and idempotent signal delivery pattern."
   />
   <LinkCard
-    title="Errors, retries & cancellation"
+    title="Delays & timeouts recipe"
+    href="/docs/cookbook/delays-and-timeouts/"
+    description="Use sleep(), timedOutSignal, and onTimeout policies for reminder flows."
+  />
+  <LinkCard
+    title="Errors & retries"
     href="/docs/errors-and-retries/"
-    description="How retry(), step.retryPolicy, NonRetriableError, and AbortSignal interact."
+    description="How retry(), step.retryPolicy, and NonRetriableError interact."
   />
 </CardGrid>

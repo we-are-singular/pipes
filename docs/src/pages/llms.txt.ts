@@ -5,8 +5,9 @@ import { docsRouteFor, markdownPathForDocsRoute, sortDocEntries } from "../lib/d
 
 export const prerender = true
 
-const isAdapters = (id: string): boolean => id === "docs/adapters" || id.startsWith("docs/adapters/")
+const isDeploying = (id: string): boolean => id === "docs/deploying" || id.startsWith("docs/deploying/")
 const isCookbook = (id: string): boolean => id === "docs/cookbook" || id.startsWith("docs/cookbook/")
+const isAdapters = (id: string): boolean => id === "docs/adapters" || id.startsWith("docs/adapters/")
 const isReference = (id: string): boolean => id === "docs/reference" || id.startsWith("docs/reference/")
 const isOptional = (id: string): boolean => id === "docs/extending" || id.startsWith("docs/extending/")
 
@@ -14,10 +15,12 @@ const SECTIONS = [
   {
     heading: "Learn",
     match: (id: string) =>
-      id === "docs" || (!isAdapters(id) && !isCookbook(id) && !isReference(id) && !isOptional(id)),
+      id === "docs" ||
+      (!isDeploying(id) && !isCookbook(id) && !isAdapters(id) && !isReference(id) && !isOptional(id)),
   },
-  { heading: "Adapters", match: isAdapters },
+  { heading: "Deploying", match: isDeploying },
   { heading: "Cookbook", match: isCookbook },
+  { heading: "Adapters", match: isAdapters },
   { heading: "Reference", match: isReference },
 ] as const
 

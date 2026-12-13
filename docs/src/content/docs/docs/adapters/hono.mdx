@@ -5,11 +5,11 @@ description: Compose PipeApi inside Hono apps with pipesHonoApp and mountPipeApi
 
 import { Aside } from "@astrojs/starlight/components"
 
-`@we-are-singular/pipes/http/hono` composes [`PipeApi`](/docs/reference/pipe-api/) inside a Hono app. `PipeApi` also exposes Web Standard `api.fetch()` and `api.request()` directly for any Fetch host.
+[Hono](https://hono.dev/) is an ultrafast Web Standard router built on Fetch `Request` and `Response` primitives (see the [Hono documentation](https://hono.dev/docs/)). `@we-are-singular/pipes/http/hono` composes [`PipeApi`](/docs/reference/pipe-api/) inside a Hono app, and `PipeApi` also exposes Web Standard `api.fetch()` and `api.request()` directly for any Fetch host.
 
-## Dependency note (`pnpm` and duplicate `hono`)
+## Install
 
-`hono` (`^4.7.0`) is bundled with `@we-are-singular/pipes`. Under strict package managers like `pnpm`, declare `hono` directly if your own code executes `import { Hono } from "hono"`:
+`hono@^4.7.0` is bundled with `@we-are-singular/pipes`. Under strict package managers like `pnpm`, declare `hono` directly if your own code imports from `"hono"` and keep a single deduplicated version:
 
 ```bash
 pnpm add hono@^4.7.0
@@ -125,7 +125,7 @@ tenantApp.route("/projects/:projectId/pipes", pipesHonoApp(api))
 
 ### `api.fetch(request: Request): Promise<Response>`
 
-Call `api.fetch(request)` in custom Fetch hosts or wrappers (passing pure [`WorkflowSpec`](/docs/reference/workflows-and-steps/) modules):
+Call `api.fetch(request)` in custom Fetch hosts or wrappers (passing pure [`WorkflowSpec`](/docs/reference/workflows/) modules):
 
 ```ts
 import { PipeApi } from "@we-are-singular/pipes"
@@ -163,7 +163,7 @@ const runs = await api.request("/v1/runs?limit=10", {
 ```
 
 <Aside type="note" title="Node.js 26 runtime requirement">
-  `PipeApi.fetch()` uses Web Standard types, but storage drivers require Node.js 26+ (`node:sqlite`, `node:crypto`, `postgres.js`). From edge or browser runtimes, call `PipeApi` over HTTPS with [`createHttpPipeClient`](/docs/reference/pipe-client/) ([Remote client & parity](/docs/remote-client/)).
+  `PipeApi.fetch()` uses Web Standard types, but storage drivers require Node.js 26+ (`node:sqlite`, `node:crypto`, `postgres.js`). From edge or browser runtimes, call `PipeApi` over HTTPS with [`createHttpPipeClient`](/docs/reference/http-client/) ([Remote client](/docs/remote-client/)).
 </Aside>
 
 ## Troubleshooting
@@ -181,7 +181,7 @@ const runs = await api.request("/v1/runs?limit=10", {
 
 - [Adapters overview](/docs/adapters/)
 - [Node.js HTTP adapter](/docs/adapters/node/)
-- [HTTP control plane](/docs/http-api/)
+- [HTTP API](/docs/http-api/)
 - [PipeApi reference](/docs/reference/pipe-api/)
-- [HTTP endpoints](/docs/reference/http-endpoints/)
-- [Remote client & parity](/docs/remote-client/)
+- [HTTP /v1 endpoints](/docs/reference/http-endpoints/)
+- [Remote client](/docs/remote-client/)

@@ -5,7 +5,7 @@ description: Separate pure TypeScript workflow contracts from worker step implem
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 
-Pipes separates what a workflow *is* ([`WorkflowSpec`](/docs/reference/workflows-and-steps/)) from how its steps *run* ([`WorkflowDefinition`](/docs/reference/workflows-and-steps/)). Structuring your project around that seam lets web servers, CLIs, and standalone [`PipeApi`](/docs/reference/pipe-api/) processes trigger, validate, signal, and inspect runs without importing worker-only SDKs, model libraries, or JSX runtimes.
+Pipes separates what a workflow *is* ([`WorkflowSpec`](/docs/reference/workflows/)) from how its steps *run* ([`WorkflowDefinition`](/docs/reference/workflows/)). Structuring your project around that seam lets web servers, CLIs, and standalone [`PipeApi`](/docs/reference/pipe-api/) processes trigger, validate, signal, and inspect runs without importing worker-only SDKs, model libraries, or JSX runtimes.
 
 ## Canonical directory structure
 
@@ -16,7 +16,7 @@ src/
 ├── workflows/
 │   ├── spec.ts             # Shared contract: state schema, TAppCtx type, createPipes<TAppCtx>().workflow()
 │   └── steps.ts            # Worker-only: step handlers and workflow.build([...]) (or steps.tsx for JSX)
-├── components/             # Optional: JSX agent components (for example, AML)
+├── components/             # Optional: reusable agent, prompt, or JSX modules used by worker steps
 └── adapters/               # External SDK wrappers, API gateways, and test fakes injected via ctx()
 ```
 
@@ -32,7 +32,7 @@ Single-process deployments (such as Fastify + SQLite) boot both HTTP routes and 
 
 ## 1. Keep `src/workflows/spec.ts` free of worker dependencies
 
-Place the state schema, `TAppCtx` interface, declarative `signals` schemas, `concurrencyKey`, and [`createPipes`](/docs/reference/workflows-and-steps/) builder in `src/workflows/spec.ts`. Import zero database clients, AI SDKs, payment SDKs, or JSX components here.
+Place the state schema, `TAppCtx` interface, declarative `signals` schemas, `concurrencyKey`, and [`createPipes`](/docs/reference/workflows/) builder in `src/workflows/spec.ts`. Import zero database clients, AI SDKs, payment SDKs, or JSX components here.
 
 ```ts title="src/workflows/spec.ts"
 import { createPipes } from "@we-are-singular/pipes"
@@ -75,12 +75,12 @@ export const expenseClaim = pipes.workflow({
 
 Contract options:
 
-- **`version`:** Recorded on every [`PipeRun`](/docs/reference/models/) for audit trails and rollout diagnostics. `PipeServer` registers one active definition per `id`; bump `version` alongside compatible state defaults (see [FAQ](/docs/faq/)).
+- **`version`:** Recorded on every [`PipeRun`](/docs/reference/run-models/) for audit trails and rollout diagnostics. `PipeServer` registers one active definition per `id`; bump `version` alongside compatible state defaults (see [FAQ](/docs/faq/)).
 - **`concurrencyKey`:** Computed once from initial state at `trigger()`/`retry()` and scoped namespace-wide across workflows (prefix keys like `employee:${id}`). Only one run per key executes actively at a time; competing runs yield without failing, and parked [`waitFor`](/docs/reference/directives/)/[`sleep`](/docs/reference/directives/) runs release the lock.
 - **API-safe contract:** [`PipeApi.open`](/docs/reference/pipe-api/) and [`openPipeClient`](/docs/reference/pipe-client/) accept a `WorkflowSpec` directly to validate initial state, check step IDs, compute `concurrencyKey`, and serve workflow graphs without importing `steps.ts` or `adapters/`.
 
 <Aside type="note" title="What spec.ts isolates">
-  Separating `spec.ts` from `steps.ts` isolates **your application's** worker-side dependencies—step handlers, AI/agent SDKs, JSX runtimes, and service adapters—from `src/api.ts`. Use [`definePipeWorkflowSpec`](/docs/reference/workflows-and-steps/) if you prefer declaring a spec without instantiating `createPipes`.
+  Separating `spec.ts` from `steps.ts` isolates **your application's** worker-side dependencies—step handlers, AI/agent SDKs, JSX runtimes, and service adapters—from `src/api.ts`. Use [`definePipeWorkflowSpec`](/docs/reference/workflows/) if you prefer declaring a spec without instantiating `createPipes`.
 </Aside>
 
 ## 2. Keep step handlers in `src/workflows/steps.ts`
@@ -146,7 +146,7 @@ Production boots `createOrderWorkflow()`, while Vitest tests pass `createOrderWo
 
 ## 3. Keep external SDKs behind `src/adapters/` and `src/server.ts`
 
-Wrap third-party SDKs (agent runtimes, AI clients, payment gateways, repositories) in `src/adapters/` and inject them in `src/server.ts` through the per-step [`ctx()` factory](/docs/runtime-and-topologies/):
+Wrap third-party SDKs (AI SDKs, agent runtimes, payment gateways, HTTP services, repositories) in `src/adapters/` and inject them in `src/server.ts` through the per-step [`ctx()` factory](/docs/steps/):
 
 ```ts title="src/server.ts"
 import type { DatabaseConfig } from "@we-are-singular/pipes"

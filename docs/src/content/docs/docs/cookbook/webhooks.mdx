@@ -1,0 +1,301 @@
+---
+title: Webhooks
+description: Receive signed third-party webhooks in TypeScript with raw-body HMAC verification, HTTP 400 validation, idempotent signal delivery, and non-blocking PipeHooks.
+sidebar:
+  label: Webhooks
+---
+
+import { Aside, Badge, Steps } from "@astrojs/starlight/components"
+
+<div class="cookbook-intro">
+  <p>Verify inbound signed webhooks before touching workflow state, reject malformed payloads with HTTP 400, deliver idempotent signals to waiting runs, and forward completion notifications without blocking workflow commits.</p>
+  <div class="cookbook-intro__badges">
+    <Badge text="Node HTTP" variant="note" />
+    <Badge text="SQLite" variant="note" />
+  </div>
+</div>
+
+```text
+  startCheck ──▶ awaitWebhook ──▶ finalize (done)
+                     ▲
+                     │ POST /webhooks/vendor
+                     │ HMAC raw-body check -> Zod 400 check -> client.signal(idempotencyKey)
+```
+
+This standalone recipe runs on Node.js 26's built-in `node:crypto` and Web Standard `Request`/`Response` objects over [SQLite](/docs/adapters/sqlite/) (`":memory:"`). You can drop the same handler straight into [Node.js HTTP](/docs/adapters/node/), [Fastify](/docs/adapters/fastify/), [Express](/docs/adapters/express/), or [Hono](/docs/adapters/hono/).
+
+## Goal
+
+- **Verify raw-body HMAC signatures:** read raw wire bytes with `request.text()` and check `x-vendor-signature` with `timingSafeEqual` before parsing JSON or querying Pipes.
+- **Validate at the HTTP edge:** validate the parsed payload with Zod so malformed webhook requests receive HTTP `400` instead of failing the parked run inside the worker.
+- **Deliver idempotent signals:** resolve the active run by `externalKey` and pass `x-vendor-delivery-id` as `idempotencyKey` to [`client.signal()`](/docs/reference/pipe-client/) so vendor retries never double-deliver.
+- **React with non-blocking hooks:** forward `step:transition`, `workflow:complete`, and `workflow:fail` events via [`PipeHooks`](/docs/reference/hooks/) without stalling step commits.
+
+## Prerequisites
+
+- Node.js 26+ (`"type": "module"`), `@we-are-singular/pipes`, and `zod` (`^4.0.0`).
+
+## Complete source
+
+Save as `webhooks.ts` and run directly with Node 26.
+
+```ts title="webhooks.ts"
+import { createHmac, timingSafeEqual } from "node:crypto"
+import { createPipes, PipeError, PipeServer, type PipeClient } from "@we-are-singular/pipes"
+import { z } from "zod"
+
+// 1. Pure workflow contract & schemas
+const VendorWebhook = z.object({
+  orderId: z.string().min(1),
+  vendorJobId: z.string().min(1),
+  verificationRef: z.string().min(1),
+  approved: z.boolean(),
+})
+type VendorWebhook = z.infer<typeof VendorWebhook>
+
+const OrderState = z.object({
+  orderId: z.string().min(1),
+  vendorJobId: z.string().optional(),
+  verificationRef: z.string().optional(),
+  status: z.enum(["received", "awaiting_webhook", "verified", "fulfilled", "rejected"]).default("received"),
+})
+
+interface OrderContext {
+  readonly startVendorCheck: (orderId: string, signal: AbortSignal) => Promise<{ readonly vendorJobId: string }>
+  readonly completeOrder: (orderId: string, verificationRef: string, signal: AbortSignal) => Promise<void>
+}
+
+const pipes = createPipes<OrderContext>()
+
+const verification = pipes.workflow({
+  id: "vendor-verification",
+  state: OrderState,
+  steps: ["startCheck", "awaitWebhook", "finalize"] as const,
+  signals: { vendor_webhook: VendorWebhook },
+  maxTransitions: 10,
+})
+
+// 2. Workflow steps
+const startCheck = verification.step("startCheck", {
+  run: async ({ state, ctx, signal, next }) => {
+    const { vendorJobId } = await ctx.startVendorCheck(state.orderId, signal)
+    return next({ vendorJobId, status: "awaiting_webhook" })
+  },
+})
+
+const awaitWebhook = verification.step("awaitWebhook", {
+  run: ({ signalName, signalData, waitFor, next, done }) => {
+    if (signalName !== "vendor_webhook") {
+      return waitFor("vendor_webhook", { patch: { status: "awaiting_webhook" } })
+    }
+    const event = VendorWebhook.parse(signalData)
+    if (!event.approved) {
+      return done({ status: "rejected", verificationRef: event.verificationRef })
+    }
+    return next({ status: "verified", verificationRef: event.verificationRef })
+  },
+})
+
+const finalize = verification.step("finalize", {
+  run: async ({ state, ctx, signal, done }) => {
+    await ctx.completeOrder(state.orderId, state.verificationRef ?? "", signal)
+    return done({ status: "fulfilled" })
+  },
+})
+
+const verificationWorkflow = verification.build([startCheck, awaitWebhook, finalize])
+
+// 3. Inbound HMAC webhook handler (Web Standard Request/Response)
+function signPayload(rawBody: string, secret: string): string {
+  return `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`
+}
+
+function verifyHmac(rawBody: string, header: string | null, secret: string): boolean {
+  if (!header) return false
+  const expected = Buffer.from(signPayload(rawBody, secret), "utf8")
+  const actual = Buffer.from(header, "utf8")
+  return expected.length === actual.length && timingSafeEqual(expected, actual)
+}
+
+async function handleVendorWebhook(request: Request, client: PipeClient, secret: string): Promise<Response> {
+  // Always read the raw wire bytes before parsing JSON so HMAC verification matches the sender's bytes.
+  const rawBody = await request.text()
+  if (!verifyHmac(rawBody, request.headers.get("x-vendor-signature"), secret)) {
+    return Response.json(
+      { error: { code: "invalid_signature", message: "Invalid webhook signature." } },
+      { status: 401 }
+    )
+  }
+
+  let body: unknown
+  try {
+    body = JSON.parse(rawBody)
+  } catch {
+    return Response.json({ error: { code: "invalid_json", message: "Body must be valid JSON." } }, { status: 400 })
+  }
+
+  // Validate at the HTTP edge for a 400 response before calling `client.signal()`.
+  const parsed = VendorWebhook.safeParse(body)
+  if (!parsed.success) {
+    return Response.json(
+      { error: { code: "invalid_webhook", message: parsed.error.issues[0]?.message ?? "Invalid payload." } },
+      { status: 400 }
+    )
+  }
+
+  // Resolve the parked run by business key (`externalKey`), or read `runId` directly if the vendor echoes it.
+  const page = await client.listRuns({ workflowId: verification.id, externalKey: parsed.data.orderId })
+  const run = page.data[0]
+  if (!run) {
+    return Response.json(
+      { error: { code: "run_not_found", message: `No run for ${parsed.data.orderId}.` } },
+      { status: 404 }
+    )
+  }
+
+  const deliveryId = request.headers.get("x-vendor-delivery-id")
+  try {
+    const receipt = await client.signal(run.id, "vendor_webhook", parsed.data, {
+      ...(deliveryId ? { idempotencyKey: deliveryId } : {}),
+    })
+    return Response.json(
+      { runId: run.id, delivered: receipt.delivered, duplicate: receipt.duplicate },
+      { status: receipt.delivered ? 200 : 202 }
+    )
+  } catch (error) {
+    if (error instanceof PipeError) {
+      return Response.json({ error: { code: error.code, message: error.message } }, { status: error.status ?? 500 })
+    }
+    throw error
+  }
+}
+
+// 4. Runnable demo against SQLite `:memory:`
+const WEBHOOK_SECRET = "whsec_demo_secret"
+const notifications: string[] = []
+
+async function pushNotification(message: string): Promise<void> {
+  // Simulates async fan-out to SSE, WebSockets, or Slack.
+  notifications.push(message)
+}
+
+const server = new PipeServer<OrderContext>({
+  workflows: [verificationWorkflow],
+  database: { sqlite: ":memory:" },
+  uniqueExternalKey: true,
+  logger: { level: "silent" },
+  ctx: () => ({
+    startVendorCheck: async (orderId, signal) => {
+      signal.throwIfAborted()
+      return { vendorJobId: `vjob-${orderId}` }
+    },
+    completeOrder: async (_orderId, _ref, signal) => {
+      signal.throwIfAborted()
+    },
+  }),
+  hooks: {
+    // Pipes awaits promises returned from hook handlers before committing the next step.
+    // Fire-and-forget async I/O (with `.catch`) keeps notifications off the workflow critical path.
+    "step:transition": event => {
+      void pushNotification(
+        `transition ${event.runId.slice(0, 8)} ${event.fromStep ?? "start"} -> ${event.toStep ?? "end"} (${event.outcome})`
+      ).catch(() => {})
+    },
+    "workflow:complete": event => {
+      void pushNotification(`complete ${event.runId.slice(0, 8)} status=${event.status}`).catch(() => {})
+    },
+    "workflow:fail": event => {
+      void pushNotification(`alert ${event.runId.slice(0, 8)} failed: ${event.error?.code ?? "unknown"}`).catch(
+        () => {}
+      )
+    },
+  },
+})
+
+function buildWebhookRequest(payload: unknown, deliveryId: string, secret = WEBHOOK_SECRET): Request {
+  const rawBody = JSON.stringify(payload)
+  return new Request("https://app.local/webhooks/vendor", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-vendor-delivery-id": deliveryId,
+      "x-vendor-signature": signPayload(rawBody, secret),
+    },
+    body: rawBody,
+  })
+}
+
+await server.start()
+try {
+  // Path A: Bad signature -> 401; invalid payload -> 400 before touching Pipes
+  const badSig = await handleVendorWebhook(
+    buildWebhookRequest({ orderId: "ord-1" }, "del-bad", "wrong"),
+    server.client,
+    WEBHOOK_SECRET
+  )
+  const badBody = await handleVendorWebhook(
+    buildWebhookRequest({ orderId: "ord-1" }, "del-400"),
+    server.client,
+    WEBHOOK_SECRET
+  )
+  console.info(`edge checks -> bad signature: ${badSig.status}, invalid payload: ${badBody.status}`)
+
+  // Path B: Valid signed webhook + duplicate vendor retry
+  const { run } = await server.client.trigger(verification.id, {
+    externalKey: "ord-100",
+    state: { orderId: "ord-100" },
+  })
+  const webhookReq = buildWebhookRequest(
+    { orderId: "ord-100", vendorJobId: "vjob-ord-100", verificationRef: "ver-100", approved: true },
+    "del-100"
+  )
+  const firstDelivery = await handleVendorWebhook(webhookReq.clone(), server.client, WEBHOOK_SECRET)
+  const replayDelivery = await handleVendorWebhook(webhookReq.clone(), server.client, WEBHOOK_SECRET)
+  const done = await server.client.waitForRun(run.id, { timeoutMs: 5_000 })
+  console.info(
+    `ord-100 -> status=${done.state.status}, firstStatus=${firstDelivery.status}, replay=${JSON.stringify(await replayDelivery.json())}`
+  )
+  console.info(`hooks captured -> ${notifications.length} non-blocking events`)
+} finally {
+  await server.stop()
+}
+```
+
+## Run and expected output
+
+```sh
+node webhooks.ts
+```
+
+```text
+edge checks -> bad signature: 401, invalid payload: 400
+ord-100 -> status=fulfilled, firstStatus=202, replay={"runId":"<uuid>","delivered":true,"duplicate":true}
+hooks captured -> 6 non-blocking events
+```
+
+`firstStatus` is `202` when the webhook arrives before `awaitWebhook` finishes parking (buffered durably and drained immediately on park), or `200` if `awaitWebhook` is already parked.
+
+## Key takeaways
+
+<Steps>
+1. **Raw-body HMAC, then edge validation.** `handleVendorWebhook` hashes `await request.text()` before parsing JSON and validates with `VendorWebhook.safeParse(body)` prior to [`client.signal()`](/docs/reference/pipe-client/), returning HTTP `400` to malformed callers instead of waking the worker and failing the run with [`signal_validation_failed`](/docs/reference/errors/).
+2. **Idempotent webhook delivery.** Forwarding `x-vendor-delivery-id` as `idempotencyKey` makes vendor retries safe: replays return a [`SignalReceipt`](/docs/reference/pipe-client/) with `{ duplicate: true }`, while reusing a delivery ID with a different body throws `409` [`idempotency_conflict`](/docs/reference/errors/).
+3. **Race-free early webhooks.** Vendors sometimes fire callbacks before `awaitWebhook` finishes parking. Pipes buffers early signals and drains them automatically when [`waitFor()`](/docs/reference/directives/) executes.
+4. **Non-blocking [`PipeHooks`](/docs/reference/hooks/).** Pipes awaits promises returned by hook handlers before committing the next transition. Fire-and-forget async I/O (`void pushNotification(...).catch(...)`) keeps downstream webhook or Slack latency off the workflow critical path.
+</Steps>
+
+## Failure and security notes
+
+- **Edge validation vs. worker signal validation.** `signals: { vendor_webhook: VendorWebhook }` on [`createPipes().workflow()`](/docs/reference/workflows/) guards the worker on resume (failing the run with `signal_validation_failed` on bad payloads from any caller). Keep edge validation in your webhook route so bad third-party payloads return `400` without harming the active run.
+- **At-least-once hook delivery.** Hooks fire before the transition commits, so a worker crash between hook and commit can replay a hook. Key downstream alerts by `(runId, transitionSeq)` or `(runId, stepId, signal)`.
+- **Handling `410 run_finished`.** Late webhooks arriving after completion throw [`PipeError`](/docs/reference/errors/) (`status: 410`, `code: "run_finished"`). Return `200` if you want the vendor to stop retrying, or surface `410` for ops alerting.
+- **Adding SLA timers to webhook waits.** Need automatic reminders or escalation if the vendor never calls back? Pair this handler with `waitFor()` timeouts in [Delays & SLA timeouts](/docs/cookbook/delays-and-timeouts/).
+
+<Aside type="tip" title="Adapting to Fastify, Express, or Hono">
+  The same `handleVendorWebhook(request, client, secret)` flow works behind [Fastify](/docs/adapters/fastify/) (`fastify-raw-body`), [Express](/docs/adapters/express/) (`express.raw({ type: "application/json" })`), [Hono](/docs/adapters/hono/), or [Node.js HTTP](/docs/adapters/node/): capture raw wire bytes before JSON parsing, verify the HMAC, validate with Zod, and call `client.signal()`.
+</Aside>
+
+## Related docs
+
+- [Delays & SLA timeouts](/docs/cookbook/delays-and-timeouts/) · [Signals & waits](/docs/signals/) · [Lifecycle hooks](/docs/deploying/hooks/) · [Errors & retries](/docs/errors-and-retries/)
+- Reference: [Directives](/docs/reference/directives/) · [Workflows](/docs/reference/workflows/) · [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/) · [Lifecycle hooks](/docs/reference/hooks/) · [Errors](/docs/reference/errors/)

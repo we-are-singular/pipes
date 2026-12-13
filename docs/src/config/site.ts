@@ -28,27 +28,47 @@ export const siteMeta = {
 export const siteMetadata = siteMeta
 
 /**
- * Authoritative ordering of all 41 documentation slugs across the four sidebar areas
- * (Learn -> Adapters -> Cookbook -> Reference), used by `/llms.txt` and `/docs/llms.txt`.
+ * Authoritative ordering of all 54 documentation slugs across the three sidebar areas
+ * (Learn -> Adapters -> Reference), used by `/llms.txt` and `/docs/llms.txt`.
  */
 export const sectionOrder = [
   // Learn — Start here
   "docs",
   "docs/getting-started",
   "docs/project-layout",
+  "docs/concepts",
   "docs/faq",
   "docs/changelog",
-  // Learn — Core concepts
-  "docs/concepts",
-  "docs/workflows-and-state",
+  // Learn — Building workflows
+  "docs/workflows",
+  "docs/steps",
+  "docs/directives",
   "docs/signals",
   "docs/errors-and-retries",
-  // Learn — Runtime & operations
-  "docs/runtime-and-topologies",
+  "docs/cancellation",
+  // Learn — HTTP & clients
   "docs/http-api",
   "docs/remote-client",
+  // Learn — Testing
   "docs/testing",
-  "docs/observability",
+  // Learn — Deploying
+  "docs/deploying",
+  "docs/deploying/topologies",
+  "docs/deploying/worker-lifecycle",
+  "docs/deploying/database",
+  "docs/deploying/telemetry",
+  "docs/deploying/hooks",
+  "docs/deploying/logging",
+  // Learn — Cookbook
+  "docs/cookbook",
+  "docs/cookbook/webhooks",
+  "docs/cookbook/delays-and-timeouts",
+  "docs/cookbook/vercel-ai",
+  "docs/cookbook/opencode",
+  "docs/cookbook/support-triage-aml",
+  "docs/cookbook/fastify-sqlite",
+  "docs/cookbook/multi-node-postgres",
+  "docs/cookbook/testing-workflows",
   // Learn — Extending Pipes
   "docs/extending/architecture",
   "docs/extending/contributing",
@@ -58,31 +78,28 @@ export const sectionOrder = [
   "docs/adapters/fastify",
   "docs/adapters/express",
   "docs/adapters/hono",
-  "docs/adapters/storage",
-  // Cookbook
-  "docs/cookbook",
-  "docs/cookbook/support-triage-aml",
-  "docs/cookbook/vercel-ai-and-opencode",
-  "docs/cookbook/fastify-sqlite",
-  "docs/cookbook/webhooks-and-timeouts",
-  "docs/cookbook/multi-node-postgres",
-  "docs/cookbook/testing-workflows",
+  "docs/adapters/sqlite",
+  "docs/adapters/postgresql",
   // Reference — Index
   "docs/reference",
-  // Reference — Core API
-  "docs/reference/workflows-and-steps",
+  // Reference — Authoring
+  "docs/reference/workflows",
+  "docs/reference/steps",
   "docs/reference/directives",
-  "docs/reference/models",
   "docs/reference/errors",
-  // Reference — Runtime & Client
+  // Reference — Models
+  "docs/reference/run-models",
+  "docs/reference/telemetry-models",
+  // Reference — Runtime
   "docs/reference/pipe-server",
   "docs/reference/pipe-client",
+  "docs/reference/http-client",
   "docs/reference/hooks",
-  // Reference — HTTP, Testing & Operations
+  // Reference — HTTP
   "docs/reference/pipe-api",
   "docs/reference/http-endpoints",
+  // Reference — Testing
   "docs/reference/testing",
-  "docs/reference/database-operations",
 ] as const
 
 export type DocSlug = (typeof sectionOrder)[number]

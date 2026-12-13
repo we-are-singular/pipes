@@ -5,7 +5,7 @@ description: Mount PipeApi inside a Fastify v5 application with pipesFastifyPlug
 
 import { Aside } from "@astrojs/starlight/components"
 
-`@we-are-singular/pipes/http/fastify` mounts [`PipeApi`](/docs/reference/pipe-api/) inside Fastify v5 while preserving [`PipeAuth`](/docs/reference/pipe-api/), body guards, and [`{ error }` JSON envelopes](/docs/reference/http-endpoints/).
+[Fastify](https://fastify.dev/) is a low-overhead Node.js web framework built around plugin encapsulation and schema-based serialization (see the [Fastify documentation](https://fastify.dev/docs/latest/)). `@we-are-singular/pipes/http/fastify` mounts [`PipeApi`](/docs/reference/pipe-api/) inside a Fastify v5 application while preserving [`PipeAuth`](/docs/reference/pipe-api/), body guards, and [`{ error }` JSON envelopes](/docs/reference/http-endpoints/).
 
 Install the optional `fastify@^5.0.0` peer dependency:
 
@@ -151,8 +151,8 @@ Incoming HTTP request
 
 ## References
 
-- [Fastify + SQLite recipe](/docs/cookbook/fastify-sqlite/)
+- [Fastify + SQLite service recipe](/docs/cookbook/fastify-sqlite/)
 - [Adapters overview](/docs/adapters/)
-- [HTTP control plane](/docs/http-api/)
+- [HTTP API](/docs/http-api/)
 - [PipeApi reference](/docs/reference/pipe-api/)
-- [HTTP endpoints](/docs/reference/http-endpoints/)
+- [HTTP /v1 endpoints](/docs/reference/http-endpoints/)

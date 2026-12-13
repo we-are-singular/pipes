@@ -1,0 +1,70 @@
+---
+title: Production overview
+description: Choose a deployment topology, review the production readiness checklist, and operate Pipes workers, databases, and observability reliably.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Pipes runs inside your existing Node.js 26+ services with no external orchestrator cluster or message broker to manage. Production operations reduce to three choices: how you arrange API and worker processes, how you provision SQLite or PostgreSQL, and how you wire lifecycle, telemetry, and logs into your platform.
+
+## Choosing a topology
+
+Start with the simplest process layout that matches your throughput and availability requirements. Workflow definitions stay identical across every topology.
+
+| Topology | Process shape | Storage | Best for |
+| --- | --- | --- | --- |
+| **1. Embedded single-process** | Host HTTP app ([Node.js](/docs/adapters/node/), [Fastify](/docs/adapters/fastify/), [Express](/docs/adapters/express/), [Hono](/docs/adapters/hono/)) + `PipeServer` in one process | [SQLite WAL](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Internal tools, sidecars, monoliths, single-host apps |
+| **2. Standalone worker + HTTP** | One `PipeServer` with `http: { port, auth }` | [SQLite WAL](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Dedicated workflow service called over [`createHttpPipeClient`](/docs/remote-client/) |
+| **3. Multi-node split** | Stateless `PipeApi.open({ workflows: [spec] })` replicas + N `PipeServer` worker nodes | [PostgreSQL](/docs/adapters/postgresql/) | High availability, independent API/worker scaling, isolating worker SDKs from API pods |
+
+See [Topologies & scaling](/docs/deploying/topologies/) for cross-node entity locks, crash takeover, and connection budgeting.
+
+## Production readiness checklist
+
+Verify every item below before serving live traffic:
+
+- **Fail-closed HTTP authentication:** Configure `auth` on [`PipeApi`](/docs/reference/pipe-api/) (bearer token, header, or custom verifier) and terminate TLS at your ingress or reverse proxy. Never deploy `allowUnauthenticated: true` outside local development. See [HTTP API](/docs/http-api/).
+- **Database provisioning, backups, and migrations:** Use [PostgreSQL](/docs/adapters/postgresql/) for multi-node deployments, size connection limits for up to 3 connections/pools per `PipeServer`, configure `listenUrl` or `listen: false` behind PgBouncer transaction pooling, enable automated database backups, and choose between automatic startup migrations or a deploy-time migration job. Plan archival for terminal runs because Pipes does not auto-prune. See [Database & migrations](/docs/deploying/database/).
+- **Health and readiness probes:** Point orchestrator liveness checks at auth-exempt [`GET /v1/health`](/docs/reference/http-endpoints/) and readiness checks at auth-exempt `GET /v1/ready` (which verifies database connectivity and reports active runs). See [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/).
+- **Graceful shutdown headroom:** Keep `worker.shutdownMs` (default `30_000ms`) below your container `terminationGracePeriodSeconds` so in-flight steps yield, database pools close, and the 5-second logger flush completes before `SIGKILL`. Use `handleSignals: true` only on dedicated worker processes; keep `handleSignals: false` when embedded inside a host web server. See [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/).
+- **Safe rolling deploys:** Keep persisted state schemas backwards-compatible (optional fields or `.default(...)`), preserve step IDs and signal names until parked runs drain, and tag releases with `workflow.version`. For breaking changes alongside long-lived waits, deploy a new `workflow.id`. See [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/).
+- **Observability and alerting:** Record step usage and sub-operation timings via `recordMetrics()`, export metrics and alerts through non-blocking lifecycle hooks (`step:after`, `step:error`, `workflow:fail`), keep `logger.errorMode: "safe"` so credentials stay out of log sinks, and monitor queue depth via `client.getWorkflowSummary()`. See [Telemetry & metrics](/docs/deploying/telemetry/), [Lifecycle hooks](/docs/deploying/hooks/), and [Logging](/docs/deploying/logging/).
+
+<Aside type="tip" title="Validate the full stack before production">
+  Use [`createTestServer`](/docs/testing/) to test retries, signal races, timeouts, and hook emissions in Vitest before provisioning PostgreSQL. For a complete multi-node starter, see the [Multi-node PostgreSQL workers cookbook](/docs/cookbook/multi-node-postgres/).
+</Aside>
+
+## Deploying guides
+
+<CardGrid>
+  <LinkCard
+    title="Topologies & scaling"
+    href="/docs/deploying/topologies/"
+    description="Embedded, standalone, and multi-node split architectures, concurrencyKey locks, crash takeover, and cross-node cancellation."
+  />
+  <LinkCard
+    title="Worker lifecycle & shutdown"
+    href="/docs/deploying/worker-lifecycle/"
+    description="Atomic start() and rollback, /v1/health and /v1/ready probes, Kubernetes shutdown budgets, worker tuning, ctx() disposal, and rolling deploys."
+  />
+  <LinkCard
+    title="Database & migrations"
+    href="/docs/deploying/database/"
+    description="pipes_* and OpenWorkflow tables, advisory-locked migrations, PostgreSQL privileges, PgBouncer, retention, and uniqueExternalKey safety."
+  />
+  <LinkCard
+    title="Telemetry & metrics"
+    href="/docs/deploying/telemetry/"
+    description="StepMetrics and RunMetrics rollups with recordMetrics(), OpenTelemetry and Prometheus export, and run history or backlog queries."
+  />
+  <LinkCard
+    title="Lifecycle hooks"
+    href="/docs/deploying/hooks/"
+    description="All 14 typed hooks, commit-before-emit ordering, split-node workflow:cancel rules, error isolation, and non-blocking alerting."
+  />
+  <LinkCard
+    title="Logging"
+    href="/docs/deploying/logging/"
+    description="Safe @we-are-singular/logger defaults, immutable per-step child loggers, custom log levels, shutdown flushing, and hook warning routing."
+  />
+</CardGrid>

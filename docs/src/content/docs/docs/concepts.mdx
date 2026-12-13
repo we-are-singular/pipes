@@ -22,9 +22,9 @@ Pipes separates workflow **contracts** from **execution** and the **HTTP control
 
 Codebases divide along three runtime roles:
 
-- **Shared workflow contract ([`WorkflowSpec`](/docs/reference/workflows-and-steps/)):** State schema, ordered step IDs, signal schemas, `concurrencyKey`, and transition limits. Imported by both API/client processes and workers.
-- **Worker process ([`PipeServer`](/docs/reference/pipe-server/)):** Loads the executable [`WorkflowDefinition`](/docs/reference/workflows-and-steps/) (step handlers and adapters), polls storage, invokes `ctx()`, commits transitions, and emits [lifecycle hooks](/docs/reference/hooks/).
-- **Control plane ([`PipeApi`](/docs/reference/pipe-api/) & [`PipeClient`](/docs/reference/pipe-client/)):** Stateless operations (`trigger`, `signal`, `cancel`, `retry`, `getRun`, `listSteps`, `listHistory`) over direct database access or HTTP via [`createHttpPipeClient`](/docs/reference/pipe-client/).
+- **Shared workflow contract ([`WorkflowSpec`](/docs/reference/workflows/)):** State schema, ordered step IDs, signal schemas, `concurrencyKey`, and transition limits. Imported by both API/client processes and workers.
+- **Worker process ([`PipeServer`](/docs/reference/pipe-server/)):** Loads the executable [`WorkflowDefinition`](/docs/reference/workflows/) (step handlers and adapters), polls storage, invokes `ctx()`, commits transitions, and emits [lifecycle hooks](/docs/reference/hooks/).
+- **Control plane ([`PipeApi`](/docs/reference/pipe-api/) & [`PipeClient`](/docs/reference/pipe-client/)):** Stateless operations (`trigger`, `signal`, `cancel`, `retry`, `getRun`, `listSteps`, `listHistory`) over direct database access or HTTP via [`createHttpPipeClient`](/docs/reference/http-client/).
 
 ## `WorkflowSpec` vs `WorkflowDefinition`
 
@@ -32,10 +32,10 @@ Splitting contracts from handlers keeps API processes free of step handlers, AI/
 
 | Artifact | Created by | Contains | Used by |
 | --- | --- | --- | --- |
-| **[`WorkflowSpec`](/docs/reference/workflows-and-steps/)** | `pipes.workflow(...)` or `definePipeWorkflowSpec(...)` | `id`, `version`, `state` schema, `steps`, `maxTransitions`, `concurrencyKey`, `signals`, `defaults`, `toGraph()` | Standalone [`PipeApi`](/docs/reference/pipe-api/), [`openPipeClient`](/docs/reference/pipe-client/), CLIs, and workers |
-| **[`WorkflowDefinition`](/docs/reference/workflows-and-steps/)** | `spec.build([...])`, `pipes.defineWorkflow(...)`, or `defineWorkflow(...)` | Everything in `WorkflowSpec` plus executable `run()` and `decide()` handlers | [`PipeServer`](/docs/reference/pipe-server/) workers and tests |
+| **[`WorkflowSpec`](/docs/reference/workflows/)** | `pipes.workflow(...)` or `definePipeWorkflowSpec(...)` | `id`, `version`, `state` schema, `steps`, `maxTransitions`, `concurrencyKey`, `signals`, `defaults`, `toGraph()` | Standalone [`PipeApi`](/docs/reference/pipe-api/), [`openPipeClient`](/docs/reference/pipe-client/), CLIs, and workers |
+| **[`WorkflowDefinition`](/docs/reference/workflows/)** | `spec.build([...])`, `pipes.defineWorkflow(...)`, or `defineWorkflow(...)` | Everything in `WorkflowSpec` plus executable `run()` and `decide()` handlers | [`PipeServer`](/docs/reference/pipe-server/) workers and tests |
 
-[`createPipes<TAppCtx>()`](/docs/reference/workflows-and-steps/) binds your context type once across authoring and server construction:
+[`createPipes<TAppCtx>()`](/docs/reference/workflows/) binds your context type once across authoring and server construction:
 
 ```ts
 import { createPipes } from "@we-are-singular/pipes"
@@ -80,9 +80,9 @@ Calling `createPipes()` with no type argument (`TAppCtx = Record<string, never>`
 
 Pipes embeds no LLM clients, prompt templates, token schemas, or tool loops:
 
-- **Per-step [`ctx()`](/docs/runtime-and-topologies/):** `PipeServer` calls `ctx(info)` once per step attempt with `{ runId, workflowId, stepId, externalKey, signal, logger }`. Return an AML runner, Vercel AI SDK client, OpenCode client, browser context, or plain services.
+- **Per-step [`ctx()`](/docs/steps/):** `PipeServer` calls `ctx(info)` once per step attempt with `{ runId, workflowId, stepId, externalKey, signal, logger }`. Return AI SDKs, agent runtimes, browser contexts, or HTTP services.
 - **Deterministic cleanup:** If `ctx()` returns an object with `[Symbol.asyncDispose]()`, Pipes awaits it in a `finally` block after every attempt—whether it succeeded, threw, timed out, or aborted.
-- **Generic telemetry:** [`StepMetrics`](/docs/reference/models/) records `durationMs`, additive numeric `counters` (such as `inputTokens`, `costUsd`, or `rowsProcessed`), `spans`, and `meta`. [`RunMetrics`](/docs/reference/models/) rolls up `durationMs`, `stepCount`, and `counters` with no AI-specific fields.
+- **Generic telemetry:** [`StepMetrics`](/docs/reference/telemetry-models/) records `durationMs`, additive numeric `counters` (such as `inputTokens`, `costUsd`, or `rowsProcessed`), `spans`, and `meta`. [`RunMetrics`](/docs/reference/telemetry-models/) rolls up `durationMs`, `stepCount`, and `counters` with no AI-specific fields.
 
 ## Durable execution and replay contract
 
@@ -100,39 +100,39 @@ Curious how replay, leases, and the OpenWorkflow bridge work under the hood? See
 
 ## Run lifecycle statuses
 
-Every [`PipeRun`](/docs/reference/models/) has one of seven [`RunStatus`](/docs/reference/models/) values (four active, three terminal):
+Every [`PipeRun`](/docs/reference/run-models/) has one of seven [`RunStatus`](/docs/reference/run-models/) values (four active, three terminal):
 
 | Status | Category | Meaning |
 | --- | --- | --- |
 | `pending` | Active | Queued for a worker to claim. |
 | `running` | Active | Actively executing on a worker. |
-| `waiting` | Active | Parked on `waitFor(signal)` at 0 worker slots; `run.waiting` holds [`WaitInfo`](/docs/reference/models/). |
+| `waiting` | Active | Parked on `waitFor(signal)` at 0 worker slots; `run.waiting` holds [`WaitInfo`](/docs/reference/run-models/). |
 | `sleeping` | Active | Parked on `sleep()`, delayed `retry()`, backoff, or graceful shutdown pause at 0 worker slots. |
 | `completed` | Terminal | Finished via `done()` or `next()` on the final step. |
-| `failed` | Terminal | Stopped with an unrecoverable [`RunError`](/docs/reference/models/). Eligible for [`client.retry()`](/docs/reference/pipe-client/). |
+| `failed` | Terminal | Stopped with an unrecoverable [`RunError`](/docs/reference/run-models/). Eligible for [`client.retry()`](/docs/reference/pipe-client/). |
 | `canceled` | Terminal | Stopped by [`client.cancel()`](/docs/reference/pipe-client/). Eligible for `client.retry()`. |
 
 ## Where to go next
 
 <CardGrid>
   <LinkCard
-    title="Workflows, state & directives"
-    href="/docs/workflows-and-state/"
-    description="State schemas, Immer patches, JSON guards, StepRunContext, directives, and loop bounds."
+    title="Workflows & state"
+    href="/docs/workflows/"
+    description="Define typed contracts, immutable Immer JSON state, Standard Schema validation, and concurrencyKey."
   />
   <LinkCard
-    title="Signals & human-in-the-loop"
-    href="/docs/signals/"
-    description="Declarative signal schemas, waitFor timeouts, and race-free buffering."
+    title="Steps"
+    href="/docs/steps/"
+    description="Write run() and decide() handlers, validate outputs, and inject disposable ctx() dependencies."
   />
   <LinkCard
-    title="Errors, retries & cancellation"
-    href="/docs/errors-and-retries/"
-    description="Semantic retries vs infrastructure backoff, AbortSignal, and retrying failed runs."
+    title="Directives & loops"
+    href="/docs/directives/"
+    description="Use next, done, goto, retry, waitFor, sleep, state patches, and bounded loops."
   />
   <LinkCard
-    title="Runtime & deployment topologies"
-    href="/docs/runtime-and-topologies/"
-    description="PipeServer lifecycle, entity locks, cross-node cancellation, and deployment modes."
+    title="Deploying & operations"
+    href="/docs/deploying/"
+    description="Run single-process SQLite or multi-node PostgreSQL topologies, worker lifecycle, and telemetry."
   />
 </CardGrid>

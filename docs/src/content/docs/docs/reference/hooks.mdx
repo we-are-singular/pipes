@@ -5,7 +5,7 @@ description: Reference for PipeHooks, PipeHookName, PipeHookRegistry, RunEvent, 
 
 import { Aside } from "@astrojs/starlight/components"
 
-Pipes uses `hookable` to expose 14 typed lifecycle hooks on [`PipeServer.hooks`](/docs/reference/pipe-server/#lifecycle-methods-and-properties) (or via [`PipeServerOptions.hooks`](/docs/reference/pipe-server/#pipeserveroptions)). All symbols on this page are exported from `@we-are-singular/pipes`. See [Metrics, hooks & logging](/docs/observability/) for OpenTelemetry and metrics integration patterns.
+Pipes uses `hookable` to expose 14 typed lifecycle hooks on [`PipeServer.hooks`](/docs/reference/pipe-server/#lifecycle-methods-and-properties) (or via [`PipeServerOptions.hooks`](/docs/reference/pipe-server/#pipeserveroptions)). All symbols on this page are exported from `@we-are-singular/pipes`. See [Lifecycle hooks](/docs/deploying/hooks/) and [Telemetry & metrics](/docs/deploying/telemetry/) for OpenTelemetry and metrics integration patterns.
 
 ## Event types
 
@@ -29,8 +29,8 @@ export interface StepEvent {
 export type TransitionEvent = Omit<TransitionRecord, "id">
 ```
 
-- `RunEvent` mirrors [`PipeRun`](/docs/reference/models/#piperun) with `runId` in place of `id` and without timestamp or `workflowVersion` fields.
-- `TransitionEvent` mirrors [`TransitionRecord`](/docs/reference/models/#transitionrecord) minus its database `id`.
+- `RunEvent` mirrors [`PipeRun`](/docs/reference/run-models/#piperun) with `runId` in place of `id` and without timestamp or `workflowVersion` fields.
+- `TransitionEvent` mirrors [`TransitionRecord`](/docs/reference/run-models/#transitionrecord) minus its database `id`.
 
 ## `PipeHooks`
 
@@ -81,7 +81,7 @@ export type PipeHookRegistry = Hookable<PipeHooks>
 | `"step:after"` | `event: StepEvent & { readonly outcome }` | After a directive step outcome commits. |
 | `"step:error"` | `event: StepEvent & { readonly error: RunError }` | After a retriable infrastructure error (`infra_retry`) or fatal step failure commits. |
 | `"step:transition"` | `event: TransitionEvent` | After any committed run transition (including signal resume, timeout, sleep, exhaustion, or completion). |
-| `"wait:parked"` | `event: { readonly runId: string; readonly waiting:` [`WaitInfo`](/docs/reference/models/#piperun)` }` | After an explicit [`waitFor()`](/docs/reference/directives/#stephelpers) directive commits and parks the run in `"waiting"`. Does **not** fire for [`onExhausted: { waitFor }`](/docs/reference/directives/#exhaustedpolicy). |
+| `"wait:parked"` | `event: { readonly runId: string; readonly waiting:` [`WaitInfo`](/docs/reference/run-models/#piperun)` }` | After an explicit [`waitFor()`](/docs/reference/directives/#stephelpers) directive commits and parks the run in `"waiting"`. Does **not** fire for [`onExhausted: { waitFor }`](/docs/reference/directives/#exhaustedpolicy). |
 | `"wait:resolved"` | `event: { readonly runId: string; readonly signal: string; readonly data: unknown }` | After a buffered or live signal wakes a parked wait and commits its transition. |
 | `"wait:timeout"` | `event: { readonly runId: string; readonly signal: string; readonly stepId: string }` | After a parked wait expires and commits its [`onTimeout`](/docs/reference/directives/#waittimeoutpolicy) transition. |
 

@@ -16,15 +16,15 @@ Pipes ships as a single ESM TypeScript library split into five modules with stri
 | `src/core/` | Workflow authoring (`workflow.ts`, `step.ts`), branded directives (`directives.ts`), Immer + Standard Schema state transitions (`state.ts`), single-attempt execution (`step-runner.ts`), pure deterministic reducer (`reducer.ts`), domain models (`types.ts`), and errors (`errors.ts`). | **Zero** database, HTTP, OpenWorkflow, or AI/agent SDK imports. |
 | `src/runtime/` | `PipeServer`, `PipeClient`, OpenWorkflow driver trampoline (`driver/`), backend proxy and budget guards (`engine/`), companion `pipes_*` stores (`stores/`), claim admission (`admission.ts`), `ControlBus`, `AbortRegistry`, logger, and `hookable` lifecycle hooks. | Isolates all I/O, timers, database drivers, and OpenWorkflow details behind `PipeStore` and `RunDriverDependencies`. |
 | `src/http/` | Stateless Web Standard [`PipeApi`](/docs/reference/pipe-api/) (`api.ts`), fail-closed auth (`auth.ts`), JSON/body guards (`request.ts`, `routes.ts`), and framework adapters (`node.ts`, `fastify.ts`, `express.ts`, `hono.ts`). | Depends only on `PipeClient` and pure `WorkflowSpec` contracts; never starts a worker or imports step code. |
-| `src/client/` | Remote `createHttpPipeClient` (`http-client.ts`). | Implements the full [`PipeClient`](/docs/reference/pipe-client/) interface and [`PipeError`](/docs/reference/errors/) contract over HTTP. |
+| `src/client/` | Remote [`createHttpPipeClient`](/docs/reference/http-client/) (`http-client.ts`). | Implements the full [`PipeClient`](/docs/reference/pipe-client/) interface and [`PipeError`](/docs/reference/errors/) contract over HTTP. |
 | `src/testing/` | Deterministic test helpers (`createTestServer`, signal helpers) exported at `@we-are-singular/pipes/testing`. | Wraps in-memory runtime wiring for fast behavior tests; see [Testing reference](/docs/reference/testing/). |
 
 ### Why `src/core/` stays pure
 
 Keeping `src/core/` free of runtime, database, HTTP, and AI SDK dependencies gives Pipes three structural properties:
 
-- **Split-process safety:** Web apps and standalone [`PipeApi`](/docs/reference/pipe-api/) nodes import only pure [`WorkflowSpec`](/docs/reference/workflows-and-steps/) definitions (state schemas, step order, signal schemas, `concurrencyKey`, and `toGraph()`). They never pull in worker-only dependencies such as database drivers, OpenWorkflow workers, or agent SDKs.
-- **Zero agent-framework coupling:** Core [data models](/docs/reference/models/) (`StepMetrics`, `RunMetrics`, `StepSpan`, `PipeRun`) never hardcode LLM or agent fields. External SDKs enter strictly through `PipeServer`'s per-step `ctx()` factory and release resources deterministically via `[Symbol.asyncDispose]`.
+- **Split-process safety:** Web apps and standalone [`PipeApi`](/docs/reference/pipe-api/) nodes import only pure [`WorkflowSpec`](/docs/reference/workflows/) definitions (state schemas, step order, signal schemas, `concurrencyKey`, and `toGraph()`). They never pull in worker-only dependencies such as database drivers, OpenWorkflow workers, or agent SDKs.
+- **Zero agent-framework coupling:** Core [run models](/docs/reference/run-models/) (`PipeRun`) and [telemetry models](/docs/reference/telemetry-models/) (`StepMetrics`, `RunMetrics`, `StepSpan`) never hardcode LLM or agent fields. External SDKs enter strictly through `PipeServer`'s per-step `ctx()` factory and release resources deterministically via `[Symbol.asyncDispose]`.
 - **Pure unit testing:** State validation, Immer patch reconciliation, directive resolution, and reducer state transitions execute synchronously or against plain promises with zero database, network, or engine overhead.
 
 ## Deterministic replay and the driver trampoline
@@ -139,7 +139,7 @@ Cancellation is durable first and low-latency second:
 4. Every subscribed `PipeServer` receives the notification and calls `AbortRegistry.abort(runId, "cancel")` (`src/runtime/abort-registry.ts`), immediately aborting the active step's `AbortSignal` and emitting `workflow:cancel` on the worker node.
 5. Because `LISTEN`/`NOTIFY` does not buffer messages across dropped connections, `PipeServer` also polls durable cancels on `worker.cancelCheckMs` (default `15_000` ms) and sweeps buffered signals every `1_000` ms to recover any missed wake-up from database state.
 
-For deployment tuning and operational queries over these tables, see [Database operations reference](/docs/reference/database-operations/) and [PipeServer reference](/docs/reference/pipe-server/).
+For deployment tuning and operational queries over these tables, see [Database & migrations](/docs/deploying/database/) and [PipeServer reference](/docs/reference/pipe-server/).
 
 ## Migration immutability contract
 
@@ -171,8 +171,8 @@ The optional `uniqueExternalKey` index is intentionally outside `pipesMigrations
     description="Worker options, graceful shutdown, ctx() disposal, and lifecycle methods."
   />
   <LinkCard
-    title="Database operations reference"
-    href="/docs/reference/database-operations/"
+    title="Database & migrations"
+    href="/docs/deploying/database/"
     description="Schema details, PostgreSQL pooling, PgBouncer settings, and operational queries."
   />
   <LinkCard

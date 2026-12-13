@@ -1,0 +1,116 @@
+---
+title: Logging
+description: Configure safe structured logging with @we-are-singular/logger, use immutable per-step child loggers, protect state and secrets, flush logs on stop(), and monitor hook warnings.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Pipes ships with structured logging powered by `@we-are-singular/logger`. Pass plain `LoggerOptions`—or a pre-built `LoggerClass` instance—to [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), or [`openPipeClient()`](/docs/reference/pipe-client/) with no extra logging package required.
+
+## Safe defaults and redaction boundaries
+
+Omitting `logger` or passing plain `LoggerOptions` merges over `{ app: "pipes", errorMode: "safe" }`:
+
+- **`errorMode: "safe"` by default:** Strips raw error messages and stack traces from log records—including errors bridged from the OpenWorkflow worker engine (which emit only error `type` and `code`)—so SQL fragments, database URLs, and bearer tokens stay out of log aggregators.
+- **Workflow `state` is never auto-logged:** Pipes omits `state` from all default log bindings so PII and sensitive payloads never spill into log sinks automatically. Log explicit, non-sensitive identifiers instead.
+
+<Aside type="caution" title='errorMode: "safe" applies to logs only'>
+  Safe error redaction protects log output, not persisted run records. `RunError.message` and `StepAttemptRecord.errorMessage` returned by [`PipeClient`](/docs/reference/pipe-client/) and HTTP `/v1` routes still contain `error.message`. Never put secrets, tokens, or connection strings inside thrown `Error` messages.
+</Aside>
+
+## Immutable per-step child loggers
+
+Every `ctx({ logger })` and `step.run({ logger })` receives an immutable child logger derived from the server logger and scoped to that exact attempt:
+
+| Log field | Value |
+| --- | --- |
+| `module` | `workflowId` (bound via `logger.withModule(workflowId)`) |
+| `context` | `stepId` (bound via `.withContext(stepId)`) |
+| `runId` | Active workflow run ID |
+| `externalKey` | Run `externalKey` or `null` |
+| `attempt` | Logical step attempt number |
+| `visit` | Step visit count for loops and retries |
+
+Because child loggers are immutable, adding step-local bindings with `logger.withBindings(...)` never mutates sibling steps or `server.logger`:
+
+```ts
+const submitClaim = claimWorkflow.step("submit", {
+  run: async ({ state, ctx, logger, next }) => {
+    const stepLog = logger.withBindings({ claimId: state.claimId })
+    stepLog.info("Submitting claim to carrier")
+
+    const receipt = await ctx.carrier.submit(state.claimId)
+    stepLog.info("Carrier accepted claim", { receiptId: receipt.id })
+
+    return next({ receiptId: receipt.id })
+  },
+})
+```
+
+## Configuring log levels or a pre-built logger
+
+### Tuning `LoggerOptions`
+
+Pass a partial `LoggerOptions` object to customize application name, log level, or error mode while keeping Pipes' defaults for any omitted fields:
+
+```ts
+const server = new pipes.PipeServer({
+  workflows: [invoiceWorkflow],
+  database: { postgresUrl: process.env.DATABASE_URL! },
+  logger: {
+    app: "billing-workers",
+    level: process.env.LOG_LEVEL ?? "info",
+    errorMode: "safe",
+  },
+})
+```
+
+In tests or quiet scripts, pass `logger: { level: "silent" }`.
+
+### Sharing a pre-built `LoggerClass` instance
+
+If your application already constructs a `@we-are-singular/logger` instance with custom transports or formatting, pass it directly. Pipes uses a `LoggerClass` instance **untouched** without overriding its `app`, `level`, or `errorMode`:
+
+```ts
+import { createLogger } from "@we-are-singular/logger"
+
+const appLogger = createLogger({
+  app: "checkout-service",
+  level: process.env.LOG_LEVEL ?? "info",
+  errorMode: "safe",
+})
+
+const server = new pipes.PipeServer({
+  workflows: [orderWorkflow],
+  database: { postgresUrl: process.env.DATABASE_URL! },
+  logger: appLogger,
+})
+```
+
+## Shutdown flushing and hook error routing
+
+- **Bounded flush on `server.stop()`:** Near the end of graceful shutdown—after closing database pools and before emitting `server:stopped`—Pipes flushes `server.logger` with a **5-second cap** so a stuck log destination can never hang container teardown. Account for this 5-second ceiling alongside `worker.shutdownMs` when sizing Kubernetes or ECS `terminationGracePeriodSeconds` (see [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/)).
+- **Hook errors route to `logger.warn`:** Whenever a [lifecycle hook](/docs/deploying/hooks/) handler throws or rejects, Pipes catches the error and writes `logger.warn("Lifecycle hook failed", { hook, error })` without failing the workflow run. Alert on `Lifecycle hook failed` warnings in your log sink so broken metric exporters or notification hooks are surfaced promptly.
+
+<CardGrid>
+  <LinkCard
+    title="Lifecycle hooks"
+    href="/docs/deploying/hooks/"
+    description="Error isolation for all 14 hooks and non-blocking alerting patterns."
+  />
+  <LinkCard
+    title="Worker lifecycle & shutdown"
+    href="/docs/deploying/worker-lifecycle/"
+    description="Graceful stop() ordering, shutdownMs vs terminationGracePeriodSeconds, and ctx() logging."
+  />
+  <LinkCard
+    title="Telemetry & metrics"
+    href="/docs/deploying/telemetry/"
+    description="Combine structured step logs with recordMetrics() counters and spans."
+  />
+  <LinkCard
+    title="PipeServer reference"
+    href="/docs/reference/pipe-server/"
+    description="PipeLogger type definition and server.logger property reference."
+  />
+</CardGrid>

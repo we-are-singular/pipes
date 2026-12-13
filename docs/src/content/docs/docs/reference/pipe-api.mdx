@@ -134,7 +134,7 @@ export interface PipeApiAuthOptions {
 ### Response envelopes
 
 - **Single resource:** `{ "data": <resource> }`
-- **Paginated list ([`Page<T>`](/docs/reference/models/#page-pagerequest-and-listrunsfilter)):** `{ "data": [<items>], "pagination": { "next": "<cursor>" | null } }`
+- **Paginated list ([`Page<T>`](/docs/reference/run-models/#page-pagerequest-and-listrunsfilter)):** `{ "data": [<items>], "pagination": { "next": "<cursor>" | null } }`
 - **Health / Readiness:** `{ "status": "ok" }`, `{ "status": "ready", "worker": { "running": true, "activeRuns": 2 } | null }`, or `{ "status": "unavailable" }` (`503`)
 - **Error:** `{ "error": { "code": "<snake_case>", "message": "<diagnostic>", "details"?: <unknown> } }` (see [Errors & error codes](/docs/reference/errors/))
 

@@ -1,0 +1,53 @@
+---
+title: Telemetry models
+description: Reference for StepMetrics, RunMetrics, and StepSpan framework-agnostic telemetry types in @we-are-singular/pipes.
+---
+
+Telemetry in Pipes is framework-agnostic — there are no hardcoded LLM, token, or billing fields. Steps emit arbitrary additive counters, spans, and metadata through [`StepRunContext.recordMetrics()`](/docs/reference/steps/#stepruncontext-and-stepdecidecontext), which Pipes persists on [`StepAttemptRecord.metrics`](/docs/reference/run-models/#stepattemptrecord) and [`TransitionRecord.metrics`](/docs/reference/run-models/#transitionrecord) and rolls up into [`PipeRun.metrics`](/docs/reference/run-models/#piperun).
+
+All symbols on this page are exported from `@we-are-singular/pipes`. For collection patterns and OpenTelemetry / Prometheus forwarding, see [Telemetry & metrics](/docs/deploying/telemetry/).
+
+## `StepMetrics`, `RunMetrics`, and `StepSpan`
+
+```ts
+export interface StepSpan {
+  readonly name: string
+  readonly durationMs: number
+  readonly attrs?: Readonly<Record<string, unknown>>
+}
+
+export interface StepMetrics {
+  readonly durationMs?: number
+  readonly counters?: Readonly<Record<string, number>>
+  readonly spans?: readonly StepSpan[]
+  readonly meta?: Readonly<Record<string, unknown>>
+}
+
+export interface RunMetrics {
+  readonly durationMs: number
+  readonly stepCount: number
+  readonly counters: Readonly<Record<string, number>>
+}
+```
+
+| Type | Field | Description |
+| --- | --- | --- |
+| `StepSpan` | `name` | Label for a sub-operation inside a step (for example, `"db.query"` or `"model.generate"`). |
+| `StepSpan` | `durationMs` | Elapsed milliseconds for the span. |
+| `StepSpan` | `attrs` | Optional JSON-serializable span attributes. |
+| `StepMetrics` | `durationMs` | Optional explicit step duration in milliseconds. Overrides automatic wall-clock timing when set. |
+| `StepMetrics` | `counters` | Additive numeric counters (for example, `inputTokens`, `outputTokens`, `costUsd`, or `rowsProcessed`). |
+| `StepMetrics` | `spans` | Ordered sub-operation spans recorded during the step attempt. |
+| `StepMetrics` | `meta` | Optional JSON-serializable metadata attached to the step attempt (not rolled into `RunMetrics`). |
+| `RunMetrics` | `durationMs` | Sum of `durationMs` across all finalized step attempts in the run. |
+| `RunMetrics` | `stepCount` | Total count of finalized step attempts in the run. |
+| `RunMetrics` | `counters` | Sum of finite numeric values per counter key across all finalized step attempts. |
+
+## Aggregation and validation rules
+
+- **Multiple `recordMetrics()` calls per attempt:** Calling `recordMetrics()` more than once in the same step attempt sums numeric keys in `counters`, appends entries to `spans`, shallow-merges `meta`, and overrides elapsed duration when `durationMs` is supplied.
+- **Automatic wall-clock timing:** When a step omits `durationMs`, Pipes records elapsed wall-clock milliseconds automatically.
+- **Run-level rollup:** `PipeRun.metrics` (`RunMetrics`) adds each finalized attempt's `durationMs`, increments `stepCount` by `1`, and accumulates every finite numeric entry in `counters`.
+- **JSON serializability:** All values passed to `StepMetrics` (including `spans[].attrs` and `meta`) must satisfy [JSON state rules](/docs/reference/workflows/#json-state-rules); non-serializable values fail with [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) (`code: "state_not_serializable"`).
+
+For production instrumentation patterns, see [Telemetry & metrics](/docs/deploying/telemetry/), [Lifecycle hooks](/docs/deploying/hooks/), and [Run models](/docs/reference/run-models/).

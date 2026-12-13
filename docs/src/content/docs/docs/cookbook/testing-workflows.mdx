@@ -1,20 +1,21 @@
 ---
-title: Testing durable workflows deterministically
-description: Write fast, deterministic Vitest suites for Pipes workflows using @we-are-singular/pipes/testing (createTestServer), covering signals, wait timeouts, goto loops, NonRetriableError, cancellation, pure spec checks, in-memory PipeApi, and SQLite restart recovery.
+title: Testing with Vitest
+description: Write fast, deterministic Vitest suites for Pipes workflows using @we-are-singular/pipes/testing (createTestServer), covering signals, wait timeouts, goto loops, NonRetriableError, cancellation, pure spec checks, authenticated HTTP control-plane tests, and SQLite restart recovery.
 sidebar:
-  label: Testing durable workflows
+  label: Testing with Vitest
 ---
 
 import { Badge, Steps } from "@astrojs/starlight/components"
 
 <div class="cookbook-intro">
-  <p>Test full durable workflow execution in Vitest without external databases, live LLM credentials, or hand-rolled sleep loops using <code>@we-are-singular/pipes/testing</code>.</p>
+  <p>Test full durable workflow execution in <a href="https://vitest.dev/">Vitest</a> without external databases, live LLM credentials, or hand-rolled sleep loops using <code>@we-are-singular/pipes/testing</code>.</p>
   <div class="cookbook-intro__badges">
-    <Badge text="No credentials needed" variant="success" />
+    <Badge text="Vitest" variant="note" />
+    <Badge text="SQLite" variant="note" />
   </div>
 </div>
 
-[`createTestServer()`](/docs/reference/testing/) wraps a real [`PipeServer`](/docs/reference/pipe-server/) on SQLite `":memory:"` with silent logging, automatic [`PipeHooks`](/docs/reference/hooks/) recording from `server:ready` onward, and deterministic polling helpers (`waitFor`, `waitForEnd`, `waitForHook`).
+[Vitest](https://vitest.dev/) is a fast ESM-native TypeScript test runner. Pairing it with [`createTestServer()`](/docs/reference/testing/) gives each test an isolated [`PipeServer`](/docs/reference/pipe-server/) on in-memory [SQLite](/docs/adapters/sqlite/) with silent logging, automatic [`PipeHooks`](/docs/reference/hooks/) recording from `server:ready` onward, and deterministic polling helpers (`waitFor`, `waitForEnd`, `waitForHook`).
 
 ## Goal
 
@@ -22,7 +23,7 @@ import { Badge, Steps } from "@astrojs/starlight/components"
 - Assert immediate failure on [`NonRetriableError`](/docs/reference/errors/) (zero retries, custom `error.code`).
 - Test race-free mid-step cancellation (`cancel()`), `AbortSignal` delivery, `[Symbol.asyncDispose]` cleanup on fake [`ctx()`](/docs/reference/pipe-server/) resources, and [`retry()`](/docs/reference/pipe-client/) linking (`retriedFromRunId`).
 - Prove restart recovery across `stop()` and reopen on a temporary SQLite file.
-- Cover [`waitFor({ timeoutMs, onTimeout })`](/docs/reference/directives/) timeouts, pure spec checks ([`toGraph()`](/docs/reference/workflows-and-steps/), `definition_error`), and in-memory HTTP testing via [`PipeApi.request()`](/docs/reference/pipe-api/).
+- Cover [`waitFor({ timeoutMs, onTimeout })`](/docs/reference/directives/) timeouts, pure spec checks ([`toGraph()`](/docs/reference/workflows/), `definition_error`), and authenticated HTTP control-plane tests via [`PipeApi.request()`](/docs/reference/pipe-api/) and [`createHttpPipeClient()`](/docs/reference/http-client/).
 
 ## Prerequisites
 
@@ -316,7 +317,7 @@ describe("article-review workflow", () => {
 
 ### Pure spec tests and in-memory HTTP tests
 
-Test workflow structure with [`createPipes()`](/docs/reference/workflows-and-steps/) without a server, or exercise [`PipeApi`](/docs/reference/pipe-api/) in memory via `api.request()`:
+Test workflow structure with [`createPipes()`](/docs/reference/workflows/) without a server, or exercise [`PipeApi`](/docs/reference/pipe-api/) in memory via `api.request()`:
 
 ```ts title="tests/spec-and-api.test.ts"
 import { describe, expect, it } from "vitest"
@@ -371,7 +372,7 @@ describe("spec contracts and in-memory PipeApi", () => {
 
 ### Authenticated HTTP control plane & remote client
 
-Bind [`PipeApi`](/docs/reference/pipe-api/) on an ephemeral port (`port: 0`) with bearer auth and drive the full control-plane lifecycle through [`createHttpPipeClient`](/docs/reference/pipe-client/):
+Bind [`PipeApi`](/docs/reference/pipe-api/) on an ephemeral port (`port: 0`) with bearer auth and drive the full control-plane lifecycle through [`createHttpPipeClient`](/docs/reference/http-client/):
 
 ```ts title="tests/http-control-plane.test.ts"
 import { describe, expect, it } from "vitest"
@@ -489,6 +490,6 @@ npx vitest run tests/article-workflow.test.ts
 
 ## Related docs
 
-- [Testing workflows](/docs/testing/) · [Workflows, state & directives](/docs/workflows-and-state/) · [Signals & human-in-the-loop](/docs/signals/) · [Errors, retries & cancellation](/docs/errors-and-retries/) · [Metrics, hooks & logging](/docs/observability/)
-- Reference: [Testing helpers](/docs/reference/testing/) · [Workflows & steps](/docs/reference/workflows-and-steps/) · [Directives](/docs/reference/directives/) · [Errors](/docs/reference/errors/) · [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/) · [Hooks](/docs/reference/hooks/) · [PipeApi](/docs/reference/pipe-api/)
+- [Testing workflows](/docs/testing/) · [Workflows & state](/docs/workflows/) · [Directives & loops](/docs/directives/) · [Signals & waits](/docs/signals/) · [Errors & retries](/docs/errors-and-retries/) · [Lifecycle hooks](/docs/deploying/hooks/)
+- Reference: [Testing harness](/docs/reference/testing/) · [Workflows](/docs/reference/workflows/) · [Steps](/docs/reference/steps/) · [Directives](/docs/reference/directives/) · [Errors](/docs/reference/errors/) · [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/) · [HTTP client](/docs/reference/http-client/) · [Lifecycle hooks](/docs/reference/hooks/) · [PipeApi](/docs/reference/pipe-api/)
 - Source: [`src/testing/index.ts`](https://github.com/we-are-singular/pipes/blob/main/src/testing/index.ts) · [`tests/integration/testing/test-server.test.ts`](https://github.com/we-are-singular/pipes/blob/main/tests/integration/testing/test-server.test.ts)

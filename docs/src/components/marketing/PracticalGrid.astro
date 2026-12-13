@@ -4,27 +4,27 @@ import { withBase } from "../../config/site"
 const topologies = [
   {
     railColor: "bg-[var(--home-blue)]",
-    title: "SQLite",
-    body: 'Built-in node:sqlite in ":memory:" or WAL file—zero Docker or broker.',
-    snippet: 'database: { sqlite: ":memory:" }',
-    href: withBase("docs/adapters/storage/"),
-    linkLabel: "Storage backends",
+    title: "SQLite & PostgreSQL",
+    body: "Start with built-in SQLite in development or connect directly to PostgreSQL—same workflow code.",
+    snippet: 'database: { sqlite: ":memory:" }\n// or postgresUrl',
+    href: withBase("docs/adapters/#storage-backends"),
+    linkLabel: "Storage adapters",
   },
   {
     railColor: "bg-[var(--home-gold)]",
     title: "Embedded HTTP",
     body: "Mount fail-closed /v1 routes on Node, Fastify v5, Express, or Hono.",
-    snippet: 'server.api({ auth: { type: "bearer", token } })',
+    snippet: 'server.api({\n  auth: { type: "bearer", token },\n})',
     href: withBase("docs/adapters/"),
     linkLabel: "HTTP adapters",
   },
   {
     railColor: "bg-[var(--home-emerald)]",
-    title: "Multi-node Postgres",
-    body: "Scale stateless PipeApi pods separately from PipeServer workers over PostgreSQL.",
-    snippet: "PipeApi.open({ workflows, database, auth })",
-    href: withBase("docs/cookbook/multi-node-postgres/"),
-    linkLabel: "Multi-node recipe",
+    title: "Multi-node workers",
+    body: "Scale stateless PipeApi pods independently from PipeServer workers over a shared database.",
+    snippet: "PipeApi.open({\n  workflows, database, auth,\n})",
+    href: withBase("docs/deploying/"),
+    linkLabel: "Deploying guide",
   },
 ] as const
 
@@ -37,7 +37,7 @@ const pipesOwns = [
 ] as const
 
 const youKeep = [
-  { term: "Any AI or SDK", detail: "Inject AML, Vercel AI, or provider clients via ctx()" },
+  { term: "Any AI or SDK", detail: "Inject any AI SDK, HTTP client, or service via ctx()" },
   { term: "Prompts & tools", detail: "Plain TypeScript modules with zero vendor lock-in" },
   { term: "Auth & tenancy", detail: "Bearer tokens, JWTs, or custom verify(req) checks" },
   { term: "Your database", detail: "Keep your ORM and tables; Pipes uses its own schema" },
@@ -65,10 +65,12 @@ const youKeep = [
             </h3>
             <p class="mt-2 flex-1 text-[0.94rem] leading-[1.5] text-[var(--home-ink-soft)]">{card.body}</p>
 
-            <div class="mt-4 overflow-x-auto rounded border border-[var(--home-rule-strong)] bg-[var(--home-surface-muted)] px-2.5 py-1.5">
-              <code class="home-mono whitespace-nowrap text-[11px] font-medium text-[var(--home-ink)]">
-                {card.snippet}
-              </code>
+            <div
+              class="mt-4 flex items-center rounded border border-[var(--home-rule-strong)] bg-[var(--home-surface-muted)] px-3 py-2 md:min-h-[4.35rem]"
+            >
+              <code
+                class="home-mono block w-full whitespace-pre-wrap break-words text-[11px] leading-[1.48] font-medium text-[var(--home-ink)]"
+              >{card.snippet}</code>
             </div>
 
             <a

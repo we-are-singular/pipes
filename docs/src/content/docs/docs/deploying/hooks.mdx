@@ -1,0 +1,117 @@
+---
+title: Lifecycle hooks
+description: Subscribe to all 14 PipeServer lifecycle hooks, understand commit-before-emit ordering, handle split-node workflow:cancel events, and isolate hook errors without adding step latency.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+[`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open({ hooks })`](/docs/reference/pipe-api/), and [`openPipeClient({ hooks })`](/docs/reference/pipe-client/) expose a typed [`PipeHooks`](/docs/reference/hooks/) registry powered by `hookable`. Hooks let you emit alerts, forward [telemetry](/docs/deploying/telemetry/), and trigger notifications without coupling observability code into workflow steps.
+
+## Subscribing to hooks
+
+Pass `hooks` to the `PipeServer` constructor to capture startup events such as `server:ready`, or register handlers at any time via `server.hooks.hook(...)`:
+
+```ts
+const server = new pipes.PipeServer({
+  workflows: [orderWorkflow],
+  database: { postgresUrl: process.env.DATABASE_URL! },
+  hooks: {
+    "server:ready": () => {
+      metricsRegistry.gauge("pipes_worker_ready", 1)
+    },
+    "workflow:fail": ({ runId, workflowId, error }) => {
+      alertQueue.enqueue({ runId, workflowId, code: error?.code, stepId: error?.stepId })
+    },
+  },
+})
+
+server.hooks.hook("wait:parked", ({ runId, waiting }) => {
+  notificationQueue.enqueue({
+    idempotencyKey: waiting.waitKey,
+    runId,
+    signal: waiting.signal,
+    meta: waiting.meta,
+  })
+})
+
+await server.start()
+```
+
+`server.hooks.hook(...)` returns an unregister function if you need to detach a handler later.
+
+## All 14 lifecycle hooks by phase
+
+Every hook belongs to one of four lifecycle phases. See [Lifecycle hooks reference](/docs/reference/hooks/) for exact TypeScript payload definitions.
+
+| Phase | Hook | Key payload fields | When it fires |
+| --- | --- | --- | --- |
+| **Server (3)** | `server:ready` | *(none)* | After `server.start()` finishes opening DB, worker, control bus, and optional HTTP listener. Register via `options.hooks` to receive it. |
+| | `server:stopping` | *(none)* | At the start of `server.stop()`, after closing attached HTTP servers and before draining active runs. |
+| | `server:stopped` | *(none)* | At the end of `server.stop()`, after draining runs, closing connections, and flushing logs. |
+| **Workflow (4)** | `workflow:start` | [`RunEvent`](/docs/reference/hooks/) (`runId`, `workflowId`, `externalKey`, `status`, `state`, `metrics`) | When the first step (`transitionSeq === 0`) begins execution, right before `step:before`. |
+| | `workflow:complete` | `RunEvent` | After a transition commits terminal status `"completed"`. |
+| | `workflow:fail` | `RunEvent` (with `error`) | After a transition commits terminal status `"failed"`, or after an engine-level failure marks the run failed. |
+| | `workflow:cancel` | `RunEvent` | After `client.cancel()` durably cancels a run, and on a worker node that aborts an actively executing step. |
+| **Step (4)** | `step:before` | [`StepEvent`](/docs/reference/hooks/) (`runId`, `stepId`, `stepKey`, `visit`, `attempt`, `infraAttempt`) | After the step attempt row is recorded and before `ctx()` and `step.run()` execute. |
+| | `step:after` | `StepEvent & { outcome }` | After a directive step outcome (`next`, `done`, `goto`, `retry`, `wait`, `sleep`) commits. |
+| | `step:error` | `StepEvent & { error }` | After a retriable infrastructure error (`infra_retry`) or fatal step failure commits. |
+| | `step:transition` | [`TransitionEvent`](/docs/reference/hooks/) | After any committed run transition (including signal resume, timeout, sleep, exhaustion, or completion). |
+| **Wait (3)** | `wait:parked` | `{ runId, waiting }` ([`WaitInfo`](/docs/reference/run-models/)) | After an explicit `waitFor()` directive commits and parks the run in `"waiting"`. Does **not** fire for `onExhausted: { waitFor }`. |
+| | `wait:resolved` | `{ runId, signal, data }` | After a buffered or live signal wakes a parked wait and commits its transition. |
+| | `wait:timeout` | `{ runId, signal, stepId }` | After a parked wait expires and commits its `onTimeout` transition. |
+
+Note that `RunEvent` uses **`runId`** (not `id`).
+
+## Commit-before-emit ordering and idempotency
+
+Step, wait, and transition hooks fire **only after** the matching database commit succeeds—never when a canceled or fenced stale worker loses a write race. After a step commits, hooks fire in strict order:
+
+1. `step:transition`
+2. `wait:parked` *(only for an explicit `waitFor()` directive)*
+3. `step:after` *(on a directive)* **or** `step:error` *(on `infra_retry` or fatal failure)*
+4. `workflow:complete` *(if `"completed"`)* **or** `workflow:fail` *(if `"failed"`)*
+
+Delivery is **at-least-once**: hooks run on the node performing the work, and a process crash around commit or replay boundaries can fire a hook more than once. Deduplicate external side effects (Slack prompts, PagerDuty incidents, outgoing webhooks) using `runId`, `stepKey`, `waiting.waitKey`, or `transition.seq`.
+
+## Split-node `workflow:cancel` behavior
+
+In a split deployment ([`PipeApi.open({ hooks })`](/docs/reference/pipe-api/) or [`openPipeClient({ hooks })`](/docs/reference/pipe-client/) separate from `PipeServer` workers):
+
+- Calling `client.cancel(runId)` emits `workflow:cancel` on the **canceling API or client node** if `hooks` were configured there (`workflow:cancel` is the only hook `PipeApi.open()` and `openPipeClient()` emit).
+- A remote `PipeServer` worker emits `workflow:cancel` **only if that worker is actively executing a step** for `runId` when aborted.
+- Canceling a `"pending"`, `"waiting"`, or `"sleeping"` run fires `workflow:cancel` on the API/client node and **not** on idle workers. Register cancel telemetry and alerts on your API/client nodes too.
+- In a single-process `PipeServer` calling `server.client.cancel(runId)`, `workflow:cancel` fires once on `server.hooks`.
+
+## Error isolation and avoiding step latency
+
+Handlers registered for a hook execute **sequentially in registration order** and are **awaited** before the transition returns:
+
+- **Error isolation:** If a handler throws or rejects, Pipes catches the error, logs a warning through `logger.warn("Lifecycle hook failed", { hook, error })`, continues running every remaining handler, and never fails the workflow run. See [Logging](/docs/deploying/logging/) for how to monitor these warnings.
+- **Keep handlers fast:** Because hooks are awaited inline on the commit path, slow network calls (Slack, PagerDuty, webhooks) add directly to step latency.
+
+<Aside type="tip" title="Offload slow alerts and webhooks">
+  Record in-memory metrics (Prometheus histograms/counters, OpenTelemetry spans) directly inside hooks, and push slow outbound notifications onto an async background queue or fire-and-forget dispatcher with its own error handler so external outages never slow down workflow execution.
+</Aside>
+
+<CardGrid>
+  <LinkCard
+    title="Lifecycle hooks reference"
+    href="/docs/reference/hooks/"
+    description="Complete TypeScript interfaces for PipeHooks, RunEvent, StepEvent, and TransitionEvent."
+  />
+  <LinkCard
+    title="Telemetry & metrics"
+    href="/docs/deploying/telemetry/"
+    description="Export StepMetrics and StepSpan records to Prometheus and OpenTelemetry via hooks."
+  />
+  <LinkCard
+    title="Logging"
+    href="/docs/deploying/logging/"
+    description="How hook errors route to logger.warn and how Pipes protects secrets in logs."
+  />
+  <LinkCard
+    title="Testing harness reference"
+    href="/docs/reference/testing/"
+    description="Assert hook deliveries deterministically in Vitest with hooksOf() and waitForHook()."
+  />
+</CardGrid>

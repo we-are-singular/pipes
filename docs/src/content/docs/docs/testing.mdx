@@ -5,7 +5,7 @@ description: Test pure workflow contracts and full durable runs deterministicall
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 
-Test pure [`WorkflowSpec`](/docs/reference/workflows-and-steps/) contracts directly with zero runtime overhead, then execute full durable runs against in-memory SQLite using [`@we-are-singular/pipes/testing`](/docs/reference/testing/)—no Docker, external database, or module mocking needed.
+Test pure [`WorkflowSpec`](/docs/reference/workflows/) contracts directly with zero runtime overhead, then execute full durable runs against in-memory SQLite using [`@we-are-singular/pipes/testing`](/docs/reference/testing/)—no Docker, external database, or module mocking needed.
 
 ## Testing layers
 
@@ -14,7 +14,7 @@ Test pure [`WorkflowSpec`](/docs/reference/workflows-and-steps/) contracts direc
 | **1. Pure contracts & schemas** | Initial state validation, defaults/transforms, `toGraph()`, `concurrencyKey`, [`definition_error`](/docs/reference/errors/) | Vitest + `src/workflows/spec.ts` |
 | **2. Full durable runs** | Transitions, [`goto`](/docs/reference/directives/) cycles, `retry()` + `onExhausted`, `waitFor` + `signal`, [`NonRetriableError`](/docs/reference/errors/), cancellation, `ctx()` disposal, [hooks](/docs/reference/hooks/), metrics | [`createTestServer`](/docs/reference/testing/) |
 | **3. Restart & crash recovery** | Persistence across `stop()` and restart | `createTestServer({ database: tempFilePath })` |
-| **4. HTTP control plane** | Auth, `415`/`413`/`400` guards, idempotent triggers, [`createHttpPipeClient`](/docs/reference/pipe-client/) parity | `api.request(...)`, `api.fetch(...)`, or `TestServerOptions.http` (`port: 0`) |
+| **4. HTTP control plane** | Auth, `415`/`413`/`400` guards, idempotent triggers, [`createHttpPipeClient`](/docs/reference/http-client/) parity | `api.request(...)`, `api.fetch(...)`, or `TestServerOptions.http` (`port: 0`) |
 
 ## Layer 1: Pure contract & schema tests
 
@@ -104,7 +104,7 @@ describe("support-triage workflow", () => {
 ```
 
 <Aside type="note" title="Signature difference: testServer.trigger vs client.trigger">
-  `testServer.trigger(workflowId, state, options?)` accepts `state` as the **second positional argument** and returns [`PipeRun`](/docs/reference/models/) directly. [`PipeClient.trigger(workflowId, { state, ... })`](/docs/reference/pipe-client/) wraps `state` in an options object and returns `{ run, created }`.
+  `testServer.trigger(workflowId, state, options?)` accepts `state` as the **second positional argument** and returns [`PipeRun`](/docs/reference/run-models/) directly. [`PipeClient.trigger(workflowId, { state, ... })`](/docs/reference/pipe-client/) wraps `state` in an options object and returns `{ run, created }`.
 </Aside>
 
 Key `TestPipeServer` helpers: `trigger`, `signal`, `cancel`, `retry`, `waitFor` / `waitForEnd` (10s default timeout), `events`, `hooksOf(name)`, `waitForHook(name, { after?, timeoutMs? })` (5s default timeout; rejects with a plain `Error`—not [`PipeError`](/docs/reference/errors/)—on timeout or `stop()`), and `stop()`. See [Testing harness reference](/docs/reference/testing/) for full signatures.

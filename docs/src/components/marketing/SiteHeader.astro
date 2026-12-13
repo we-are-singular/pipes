@@ -11,7 +11,6 @@ const { version, homeHref = withBase() } = Astro.props
 const navLinks = [
   { label: "Docs", href: withBase("docs/"), isExternal: false },
   { label: "Adapters", href: withBase("docs/adapters/"), isExternal: false },
-  { label: "Cookbook", href: withBase("docs/cookbook/"), isExternal: false },
   { label: "Reference", href: withBase("docs/reference/"), isExternal: false },
   { label: "GitHub", href: siteMeta.repository, isExternal: true },
 ] as const

@@ -34,7 +34,6 @@ assertTopLevelGroups(sidebar)
 const areaTones = {
   Learn: "blue",
   Adapters: "gold",
-  Cookbook: "red",
   Reference: "emerald",
 } as const
 
@@ -137,10 +136,6 @@ const activeArea = sidebar.find(area => containsCurrentPage(area.entries)) ?? si
 
     .docs-area-switcher__pip[data-tone="gold"] {
       background: var(--pipes-rail-gold);
-    }
-
-    .docs-area-switcher__pip[data-tone="red"] {
-      background: var(--pipes-rail-red);
     }
 
     .docs-area-switcher__pip[data-tone="emerald"] {
