@@ -14,7 +14,7 @@
     "es2024": true,
     "node": true
   },
-  "ignorePatterns": ["dist/**", "coverage/**", "docs/**", ".pipes/**", "**/*.gen.ts"],
+  "ignorePatterns": ["dist/**", "coverage/**", "docs/**", "examples/**", ".pipes/**", "**/*.gen.ts"],
   "rules": {
     "eslint/no-unused-vars": "error",
     "typescript/no-unused-vars": "error",

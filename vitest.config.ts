@@ -24,6 +24,12 @@ export default mergeConfig(
         exclude: ["**/*.config.*", "**/*.d.ts", "**/*.gen.ts", "**/tests/**", "**/*.{test,spec}.*"],
         reporter: ["text", "json-summary", "lcov"],
         reportsDirectory: "coverage",
+        thresholds: {
+          lines: 85,
+          statements: 85,
+          functions: 85,
+          branches: 80,
+        },
       },
     },
   })

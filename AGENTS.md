@@ -29,6 +29,7 @@ Read the matching document before making architectural or contract changes:
 - **OpenWorkflow boundaries:** Never wrap `step.sleep` or `step.waitForSignal` in outer `try/catch` (private unwind errors must propagate). Always pass `retryPolicy: { maximumAttempts: 1 }` to OpenWorkflow so `pipes` owns step retries and `NonRetriableError` classification.
 - **Resource ownership:** Never call `.end()` on externally injected database pools. Dispose per-step `ctx()` resources via `[Symbol.asyncDispose]` when present.
 - **Error model:** Use `PipeError` (with string `code`, optional HTTP `status`, and `details`) and branded `NonRetriableError`. Do not introduce one-off error subclasses unless callers need distinct runtime behavior.
+- **Migration immutability:** Entries in `pipesMigrations()` (`src/runtime/stores/schema.ts`) are immutable once shipped and locked by SHA-256 digests in `tests/unit/runtime/schema.test.ts`. Never edit existing migration versions; always append a new version entry.
 
 ## Testing standards
 

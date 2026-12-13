@@ -5,6 +5,7 @@
   "description": "Embeddable TypeScript durable workflow orchestrator with immutable Immer state, OpenWorkflow execution, and framework-agnostic HTTP control APIs.",
   "license": "MIT",
   "files": [
+    "assets/logo.jpg",
     "dist",
     "LICENSE",
     "README.md"
@@ -15,6 +16,26 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "import": "./dist/testing/index.js"
+    },
+    "./http/node": {
+      "types": "./dist/http/node.d.ts",
+      "import": "./dist/http/node.js"
+    },
+    "./http/fastify": {
+      "types": "./dist/http/fastify.d.ts",
+      "import": "./dist/http/fastify.js"
+    },
+    "./http/express": {
+      "types": "./dist/http/express.d.ts",
+      "import": "./dist/http/express.js"
+    },
+    "./http/hono": {
+      "types": "./dist/http/hono.d.ts",
+      "import": "./dist/http/hono.js"
     }
   },
   "scripts": {
@@ -27,7 +48,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
     "prepare": "husky"
   },
   "dependencies": {
@@ -41,8 +62,10 @@
   "devDependencies": {
     "@commitlint/cli": "^21.2.4",
     "@commitlint/config-conventional": "^21.2.4",
+    "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
     "@vitest/coverage-v8": "^5.1.2",
+    "express": "^5.3.0",
     "fastify": "^5.0.0",
     "husky": "^9.1.7",
     "knip": "^6.48.0",
@@ -57,10 +80,14 @@
     "zod": "^4.6.7"
   },
   "peerDependencies": {
+    "express": "^4.18.0 || ^5.0.0",
     "fastify": "^5.0.0",
     "postgres": "^3.4.0 || ^4.0.0"
   },
   "peerDependenciesMeta": {
+    "express": {
+      "optional": true
+    },
     "fastify": {
       "optional": true
     },
