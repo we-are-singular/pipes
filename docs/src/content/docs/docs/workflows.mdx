@@ -117,7 +117,7 @@ Invalid definitions throw [`PipeError`](/docs/reference/errors/) (`code: "defini
 
 ## Immutable JSON state & Standard Schema v1
 
-Workflow `state`, step `output`, and declarative `signals` accept any [Standard Schema v1](https://standardschema.dev/) validator (Zod, Valibot, ArkType), sync or async. [`client.trigger()`](/docs/reference/pipe-client/) validates initial input against `workflow.state` and deeply freezes it (`DeepReadonly<TState>`) via Immer before step 0 runs. Root state must be a plain JSON object (`Record<string, unknown>`).
+Workflow `state`, step `output`, and declarative `signals` accept any [Standard Schema v1](https://standardschema.dev/) validator (Zod, Valibot, ArkType), sync or async. [`client.trigger()`](/docs/reference/pipe-client/) validates initial input against `workflow.state` and deeply freezes it via Immer before step 0 runs. Root state must be a plain JSON object (`Record<string, unknown>`).
 
 Inside `run()` and `decide()`, `state` is deeply frozen on both fresh and replayed runs—direct mutation throws a `TypeError`. Apply all updates through a shallow partial object or Immer draft recipe on a [directive](/docs/directives/).
 

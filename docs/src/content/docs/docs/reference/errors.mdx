@@ -10,21 +10,27 @@ Pipes uses two error classes — `PipeError` and `NonRetriableError` — with st
 Base error class for workflow authoring, configuration, runtime, client, and HTTP control-plane failures.
 
 ```ts
-export class PipeError extends Error {
-  readonly code: string
-  readonly status?: number
-  readonly details?: unknown
+import { PipeError } from "@we-are-singular/pipes"
 
-  constructor(
-    message: string,
-    options: {
-      readonly code: string
-      readonly status?: number
-      readonly details?: unknown
-      readonly cause?: unknown
-    }
-  )
+try {
+  await client.getRun("run_missing")
+} catch (err) {
+  if (err instanceof PipeError) {
+    err.name    // "PipeError"
+    err.code    // "run_not_found"
+    err.status  // 404 (present when mapped to an HTTP status)
+    err.message // 'Run "run_missing" not found'
+    err.details // optional structured diagnostics (schema issues, limits, etc.)
+  }
 }
+
+// Constructing one directly:
+throw new PipeError("Custom control error", {
+  code: "custom_error",
+  status: 400,          // optional
+  details: { id: "1" }, // optional
+  cause: originalError, // optional
+})
 ```
 
 - `name` is set to `new.target.name` (`"PipeError"` or `"NonRetriableError"`).
@@ -37,29 +43,29 @@ export class PipeError extends Error {
 Subclass of `PipeError` thrown inside `step.run`, `step.decide`, or [`PipeServer`'s `ctx()` factory](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo) to fail the run immediately and bypass [`step.retryPolicy`](/docs/reference/steps/#stepretrypolicy).
 
 ```ts
-export class NonRetriableError extends PipeError {
-  readonly [Symbol.for("pipes/non-retriable")] = true
+import { NonRetriableError } from "@we-are-singular/pipes"
 
-  constructor(
-    message: string,
-    options?: {
-      readonly code?: string // default: "non_retriable"
-      readonly details?: unknown
-      readonly cause?: unknown
-    }
-  )
-}
+// Default code is "non_retriable"
+throw new NonRetriableError("Payment card declined", {
+  code: "card_declined",        // optional (default: "non_retriable")
+  details: { declineCode: "insufficient_funds" }, // optional
+  cause: upstreamError,         // optional
+})
 ```
 
-Carries the cross-bundle brand `Symbol.for("pipes/non-retriable") = true`, so classification works even when a step and the runtime load different module instances.
+Carries a cross-bundle brand (`Symbol.for("pipes/non-retriable")`), so classification still works when a step and the runtime load different module instances.
 
 ## `isNonRetriableError`
 
-```ts
-export function isNonRetriableError(error: unknown): error is NonRetriableError
-```
+Returns `true` when `error` is a `NonRetriableError` (including across bundle boundaries).
 
-Returns `true` when `error instanceof NonRetriableError` or when `error` is a non-null object with `Reflect.get(error, Symbol.for("pipes/non-retriable")) === true`.
+```ts
+import { isNonRetriableError } from "@we-are-singular/pipes"
+
+if (isNonRetriableError(err)) {
+  console.error("Permanent failure:", err.code, err.details)
+}
+```
 
 ## Complete error code catalog
 

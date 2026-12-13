@@ -9,23 +9,38 @@ import RequestGuardFlow from "../../../../components/docs/RequestGuardFlow.astro
 
 ## `PipeApi`
 
-Exported from `@we-are-singular/pipes`.
+Exported from `@we-are-singular/pipes`. Create a `PipeApi` in one of three ways:
 
 ```ts
-export class PipeApi implements FetchHandler {
-  readonly client: PipeClient
-  readonly basePath: string
+import { PipeApi } from "@we-are-singular/pipes"
 
-  constructor(deps: PipeApiDeps)
-  static open(options: StandalonePipeApiOptions): Promise<PipeApi>
+// 1. Standalone API pod (opens its own DB connection, no worker)
+const api = await PipeApi.open({
+  workflows: [orderSpec],
+  database: process.env.DATABASE_URL!,
+  auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
+  basePath: "/v1",         // default: "/v1"
+  maxBodyBytes: 1_048_576, // default: 1 MiB
+})
 
-  get address(): PipeApiAddress | null
+// 2. Wrap an existing PipeClient (for custom wiring or testing)
+const wrapped = new PipeApi({
+  client,
+  auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
+  ready: async () => ({ worker: null }), // optional custom GET /ready check
+})
 
-  fetch(request: Request): Promise<Response>
-  request(input: string | URL | Request, init?: RequestInit): Promise<Response>
-  listen(options?: PipeApiBindOptions): Promise<this>
-  close(): Promise<void>
-}
+// 3. Attach to a running PipeServer (shares DB pool and reports worker readiness)
+const attached = server.api({
+  auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
+})
+
+// Serve directly over node:http, or call fetch()/request() in-process:
+await api.listen({ host: "127.0.0.1", port: 3000 }) // defaults: 127.0.0.1:3000 (port 0 = ephemeral)
+api.address // { host: "127.0.0.1", port: 3000, url: "http://127.0.0.1:3000/v1" }
+
+const res = await api.request("/v1/health")
+await api.close()
 ```
 
 ### Construction and lifecycle methods
@@ -42,74 +57,40 @@ export class PipeApi implements FetchHandler {
 
 ### Option interfaces
 
-`PipeApiOptions` is accepted by [`PipeServer.api()`](/docs/reference/pipe-server/#lifecycle-methods-and-properties). `PipeApiListenOptions` combines `PipeApiOptions` with `host`/`port` binding fields and is accepted by [`PipeServerOptions.http`](/docs/reference/pipe-server/#pipeserveroptions).
-
-```ts
-export interface PipeApiOptions extends PipeApiAuthOptions {
-  /** Path prefix in front of every route (default: "/v1"). */
-  readonly basePath?: string
-  /** Largest request body accepted, in bytes (default: 1_048_576). */
-  readonly maxBodyBytes?: number
-  readonly logger?: PipeLogger
-}
-
-export interface PipeApiDeps extends PipeApiOptions {
-  readonly client: PipeClient
-  /** Answers GET /ready (default: async () => ({ worker: null }), with no DB ping). */
-  readonly ready?: () => Promise<Readiness>
-}
-
-export interface StandalonePipeApiOptions extends PipeApiOptions {
-  readonly workflows: readonly AnyWorkflowSpec[]
-  readonly database?: DatabaseConfig
-  readonly uniqueExternalKey?: boolean
-  readonly hooks?: Partial<PipeHooks>
-}
-
-/** Parameter shape for PipeApi.listen() (inherited by exported PipeApiListenOptions). */
-export interface PipeApiBindOptions {
-  /** Interface to bind (default: "127.0.0.1"). */
-  readonly host?: string
-  /** Port to bind (default: 3000; 0 picks an ephemeral port). */
-  readonly port?: number
-}
-
-/** Accepted by PipeServerOptions.http to serve and bind PipeApi alongside a worker. */
-export interface PipeApiListenOptions extends PipeApiOptions, PipeApiBindOptions {}
-
-export interface PipeApiAddress {
-  readonly host: string
-  readonly port: number
-  readonly url: string
-}
-
-export interface Readiness {
-  readonly worker: { readonly running: boolean; readonly activeRuns: number } | null
-}
-```
-
-`PipeApiOptions`, `PipeApiDeps`, `StandalonePipeApiOptions`, `PipeApiListenOptions`, `PipeApiAddress`, `PipeApiAuthOptions`, and `Readiness` are exported from `@we-are-singular/pipes`. `PipeApi.listen()` accepts `{ host?: string; port?: number }` (`Parameters<PipeApi["listen"]>[0]`, inherited by `PipeApiListenOptions`).
+| Option | Used by | Default | Description |
+| --- | --- | --- | --- |
+| `auth` | All | — | [`BearerAuth` or `VerifyAuth`](#authentication-pipeauth). Required unless `allowUnauthenticated: true`. |
+| `allowUnauthenticated` | All | `false` | Explicitly opt out of auth (for local dev or tests). Cannot be combined with `auth`. |
+| `basePath` | All | `"/v1"` | Path prefix mounted in front of every route. |
+| `maxBodyBytes` | All | `1_048_576` | Largest request body accepted in bytes (1 MiB). |
+| `logger` | All | Pipes default | [`PipeLogger`](/docs/reference/pipe-server/#pipelogger) instance or options. |
+| `client` | `new PipeApi()` | *(required)* | Existing [`PipeClient`](/docs/reference/pipe-client/) instance. |
+| `ready` | `new PipeApi()` | `() => ({ worker: null })` | Async readiness check returning `{ worker: { running, activeRuns } \| null }`. |
+| `workflows`, `database`, `uniqueExternalKey`, `hooks` | `PipeApi.open()` | Same as [`openPipeClient`](/docs/reference/pipe-client/#openpipeclient) | Pure workflow specs and database settings for standalone API pods. |
+| `host`, `port` | `api.listen()`, `PipeServerOptions.http` | `"127.0.0.1"`, `3000` | Interface and port to bind (`port: 0` picks an ephemeral port). |
 
 ## Authentication (`PipeAuth`)
 
 Construction is **fail-closed**. Supply either `auth` or `allowUnauthenticated: true` — never both.
 
 ```ts
-export interface BearerAuth {
-  readonly type: "bearer"
-  readonly token: string
+// 1. Static bearer token (compared via SHA-256 + timingSafeEqual)
+auth: {
+  type: "bearer",
+  token: process.env.PIPES_TOKEN!,
 }
 
-export interface VerifyAuth {
-  readonly verify: (request: Request) => boolean | Promise<boolean>
+// 2. Custom request verifier (JWT, HMAC, API keys, mTLS, etc.)
+auth: {
+  async verify(request) {
+    // Always clone before reading the body so route handlers can still read it
+    const rawBody = await request.clone().text()
+    return verifyHmacSignature(request.headers.get("x-signature"), rawBody)
+  },
 }
 
-export type PipeAuth = BearerAuth | VerifyAuth
-
-export interface PipeApiAuthOptions {
-  readonly auth?: PipeAuth
-  readonly allowUnauthenticated?: boolean
-}
+// 3. Explicit opt-out for local tests or private loopback sockets
+allowUnauthenticated: true
 ```
 
 - **`BearerAuth`:** Requires `Authorization: Bearer <token>` (case-insensitive scheme, single token segment). Pipes hashes both values with SHA-256 and compares fixed-length digests via `node:crypto` `timingSafeEqual` so neither token bytes nor length leak through timing. Empty tokens throw `invalid_config`.
@@ -133,10 +114,21 @@ export interface PipeApiAuthOptions {
 
 ### Response envelopes
 
-- **Single resource:** `{ "data": <resource> }`
-- **Paginated list ([`Page<T>`](/docs/reference/run-models/#page-pagerequest-and-listrunsfilter)):** `{ "data": [<items>], "pagination": { "next": "<cursor>" | null } }`
-- **Health / Readiness:** `{ "status": "ok" }`, `{ "status": "ready", "worker": { "running": true, "activeRuns": 2 } | null }`, or `{ "status": "unavailable" }` (`503`)
-- **Error:** `{ "error": { "code": "<snake_case>", "message": "<diagnostic>", "details"?: <unknown> } }` (see [Errors & error codes](/docs/reference/errors/))
+```jsonc
+// Single resource
+{ "data": { "id": "run_01J...", "status": "running" } }
+
+// Paginated list
+{ "data": [], "pagination": { "next": null } }
+
+// Health & readiness
+{ "status": "ok" }
+{ "status": "ready", "worker": { "running": true, "activeRuns": 2 } }
+{ "status": "unavailable" }
+
+// Error
+{ "error": { "code": "run_not_found", "message": "Run not found", "details": {} } }
+```
 
 ## HTTP adapter exports
 
@@ -144,43 +136,38 @@ All four framework adapters forward requests into `PipeApi.fetch()` while preser
 
 ### `@we-are-singular/pipes/http/node`
 
-| Export | Kind | Signature / Role |
-| --- | --- | --- |
-| `toNodeHandler` | function | `(fetcher: FetchHandler) => RequestListener` — Adapts `PipeApi` to `node:http` / `node:https`. |
-| `toWebRequest` | function | `(incoming: IncomingMessage) => Request` — Converts a Node request with streaming `duplex: "half"`. |
-| `answerWith` | function | `(outgoing: ServerResponse, respond: () => Response \| Promise<Response>) => Promise<void>` — Streams a Web `Response` (including `Set-Cookie` headers) to `ServerResponse`. |
-| `requestHead` | function | `(incoming: IncomingMessage) => { readonly headers: Headers; readonly url: URL }` — Extracts normalized headers and URL. |
-| `hasWireBody` | function | `(incoming: IncomingMessage) => boolean` — Detects RFC 9112 message body presence. |
-| `FetchHandler` | type | `{ fetch(request: Request): Response \| Promise<Response> }` |
-| `StreamingRequestInit` | type | `RequestInit & { readonly duplex: "half" }` |
+| Export | Usage / Role |
+| --- | --- |
+| `toNodeHandler(api)` | Returns a `node:http` / `node:https` `RequestListener` backed by `api.fetch()`. |
+| `toWebRequest(req)` | Converts a Node `IncomingMessage` to a streaming Web `Request` (`duplex: "half"`). |
+| `answerWith(res, respond)` | Streams a Web `Response` (including `Set-Cookie` headers) to a Node `ServerResponse`. |
+| `requestHead(req)` | Extracts normalized `{ headers, url }` from a Node `IncomingMessage`. |
+| `hasWireBody(req)` | Detects RFC 9112 message body presence on a Node `IncomingMessage`. |
 
 Guide: [Node.js HTTP adapter](/docs/adapters/node/).
 
 ### `@we-are-singular/pipes/http/fastify`
 
-| Export | Kind | Signature / Role |
-| --- | --- | --- |
-| `pipesFastifyPlugin` | function | `(api: FetchHandler, options?: PipesFastifyPluginOptions) => FastifyPluginAsync<PipesFastifyPluginOptions>` — Encapsulated Fastify v5 plugin using buffer parsing so `PipeApi` enforces JSON guards and maps Fastify parser errors (`FST_ERR_CTP_*`) into Pipes error envelopes. |
-| `PipesFastifyPluginOptions` | type | `{ readonly prefix?: string; readonly bodyLimit?: number }` (`bodyLimit` defaults to `1_048_576`). |
+| Export | Usage / Role |
+| --- | --- |
+| `pipesFastifyPlugin(api, options?)` | Encapsulated Fastify v5 plugin using buffer parsing so `PipeApi` enforces JSON guards and maps Fastify parser errors (`FST_ERR_CTP_*`) into Pipes error envelopes. Options: `{ prefix?, bodyLimit? }` (`bodyLimit` defaults to `1_048_576`). |
 
 Guide: [Fastify v5 adapter](/docs/adapters/fastify/).
 
 ### `@we-are-singular/pipes/http/express`
 
-| Export | Kind | Signature / Role |
-| --- | --- | --- |
-| `pipesExpressMiddleware` | function | `(api: FetchHandler, options?: PipesExpressMiddlewareOptions) => RequestHandler` — Streams unparsed bodies or re-serializes bodies already parsed by `express.json()`, `express.text()`, or `express.raw()`. |
-| `pipesExpressErrorHandler` | const (`ErrorRequestHandler`) | Maps upstream `body-parser` errors (`entity.parse.failed` → `400 invalid_request`, `entity.too.large` → `413 payload_too_large`) into the Pipes JSON error envelope. |
-| `PipesExpressMiddlewareOptions` | type | `{ readonly prefix?: string }` — Strip a prefix when mounted at root (`app.use(...)`); omit when mounted with Express's path prefix (`app.use("/pipes", ...)`). |
+| Export | Usage / Role |
+| --- | --- |
+| `pipesExpressMiddleware(api, options?)` | Express middleware that streams unparsed bodies or re-serializes bodies already parsed by `express.json()`, `express.text()`, or `express.raw()`. Options: `{ prefix? }` — set when mounted at root (`app.use(...)`), omit when mounted on a path (`app.use("/pipes", ...)`). |
+| `pipesExpressErrorHandler` | Express error middleware mapping upstream `body-parser` errors (`entity.parse.failed` → `400 invalid_request`, `entity.too.large` → `413 payload_too_large`) into the Pipes JSON error envelope. |
 
 Guide: [Express adapter](/docs/adapters/express/).
 
 ### `@we-are-singular/pipes/http/hono`
 
-| Export | Kind | Signature / Role |
-| --- | --- | --- |
-| `pipesHonoApp` | function | `(api: FetchHandler) => Hono` — Wraps `PipeApi` as a Hono sub-app for `app.route("/pipes", pipesHonoApp(api))`, stripping static or parameterized mount prefixes without buffering bodies. |
-| `mountPipeApi` | function | `<E, S, BasePath>(app: Hono<E, S, BasePath>, api: FetchHandler, options?: MountPipeApiOptions) => Hono<E, S, BasePath>` — Mounts `pipesHonoApp(api)` onto `app` at `options.prefix` (default `"/"`). |
-| `MountPipeApiOptions` | type | `{ readonly prefix?: string }` |
+| Export | Usage / Role |
+| --- | --- |
+| `pipesHonoApp(api)` | Wraps `PipeApi` as a Hono sub-app for `app.route("/pipes", pipesHonoApp(api))`, stripping static or parameterized mount prefixes without buffering bodies. |
+| `mountPipeApi(app, api, options?)` | Mounts `pipesHonoApp(api)` onto `app` at `options.prefix` (default `"/"`) and returns `app`. |
 
 Guide: [Hono adapter](/docs/adapters/hono/).

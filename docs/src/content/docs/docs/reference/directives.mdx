@@ -1,43 +1,47 @@
 ---
 title: Directives & transitions
-description: Reference for StepHelpers, branded StepDirective types, isPipeDirective, StatePatch, ExhaustedPolicy, WaitTimeoutPolicy, and the counter transition table.
+description: Reference for step directive helpers, isPipeDirective, StatePatch, ExhaustedPolicy, WaitTimeoutPolicy, and the counter transition table.
 ---
 
 import { Aside } from "@astrojs/starlight/components"
 
-Steps control workflow execution by returning branded directives from the helpers exposed on [`StepRunContext`](/docs/reference/steps/#stepruncontext-and-stepdecidecontext) and `StepDecideContext`. Directives carry the runtime brand `Symbol.for("pipes/directive")` so Pipes distinguishes control directives from plain state patches and step outputs. All symbols on this page are exported from `@we-are-singular/pipes`.
+Steps control workflow execution by returning directives created with the helpers on [`StepRunContext`](/docs/reference/steps/#stepruncontext-and-stepdecidecontext) and `StepDecideContext`. Always construct directives through these helpers rather than plain objects — Pipes tags each directive with an internal brand (`Symbol.for("pipes/directive")`) to tell control directives apart from state patches and step outputs. All symbols on this page are exported from `@we-are-singular/pipes`.
 
 ## `StepHelpers`
 
 ```ts
-export interface StepHelpers<TState extends Record<string, unknown>, TStepId extends string> {
-  next(patch?: StatePatch<TState>): StepDirective<TState, TStepId>
-  done(patch?: StatePatch<TState>): StepDirective<TState, TStepId>
-  goto(
-    to: TStepId,
-    opts?: { readonly patch?: StatePatch<TState>; readonly note?: string }
-  ): StepDirective<TState, TStepId>
-  retry(opts?: {
-    readonly patch?: StatePatch<TState>
-    readonly note?: string
-    readonly delayMs?: number
-  }): StepDirective<TState, TStepId>
-  waitFor(
-    signal: string,
-    opts?: {
-      /** @deprecated Ignored at runtime. Declare schemas on workflow({ signals }) or step({ signals }). */
-      readonly schema?: StandardSchemaV1
-      readonly patch?: StatePatch<TState>
-      readonly meta?: Readonly<Record<string, unknown>>
-      readonly timeoutMs?: number
-      readonly onTimeout?: WaitTimeoutPolicy<TStepId>
-    }
-  ): StepDirective<TState, TStepId>
-  sleep(
-    durationMs: number,
-    opts?: { readonly patch?: StatePatch<TState> }
-  ): StepDirective<TState, TStepId>
-}
+// Advance to the next step (or complete if this is the last step)
+return next()
+return next({ status: "validated" })
+
+// Complete the run immediately from any step
+return done({ status: "skipped" })
+
+// Jump forward or backward to any declared step ID
+return goto("draft", {
+  patch: { feedback: "Add more detail" },
+  note: "Returned by reviewer",
+})
+
+// Semantic retry of the current step (counts toward maxAttempts)
+return retry({
+  patch: { lastError: "Rate limited" },
+  note: "Waiting for upstream quota",
+  delayMs: 5_000, // optional durable backoff before re-running
+})
+
+// Park in "waiting" (0 worker slots) until a signal arrives or timeoutMs elapses
+return waitFor("approval", {
+  patch: { pendingReview: true },
+  meta: { assignee: "alice@example.com" }, // exposed on run.waiting.meta
+  timeoutMs: 24 * 60 * 60 * 1000,          // default: 14 days (DEFAULT_WAIT_TIMEOUT_MS)
+  onTimeout: { goto: "escalate" },         // "fail" (default) | "retry" | { goto }
+})
+
+// Park in "sleeping" (0 worker slots), then advance to the next step
+return sleep(60_000, {
+  patch: { cooldownStartedAt: new Date().toISOString() },
+})
 ```
 
 ### Directive summary
@@ -53,85 +57,59 @@ export interface StepHelpers<TState extends Record<string, unknown>, TStepId ext
 
 ## `StepDirective` and `StepDirectiveKind`
 
-Always construct directives through `StepHelpers`, never plain object literals. Every directive carries `[Symbol.for("pipes/directive")]: true` at runtime.
+Every helper above returns a `StepDirective` whose `kind` is one of `"next" | "done" | "goto" | "retry" | "wait" | "sleep"` (`StepDirectiveKind`), carrying the fields passed to the helper (for example `{ kind: "goto", to: "draft", note: "..." }` or `{ kind: "wait", signal: "approval", timeoutMs: 86400000, onTimeout: "fail" }`).
 
-```ts
-export type StepDirectiveKind = "next" | "done" | "goto" | "retry" | "wait" | "sleep"
-
-// Internal runtime brand is Symbol.for("pipes/directive"); never construct object literals directly.
-declare const directiveBrand: unique symbol
-
-export type StepDirective<
-  TState extends Record<string, unknown> = Record<string, unknown>,
-  TStepId extends string = string,
-> =
-  | { readonly [directiveBrand]: true; readonly kind: "next"; readonly patch?: StatePatch<TState> }
-  | { readonly [directiveBrand]: true; readonly kind: "done"; readonly patch?: StatePatch<TState> }
-  | {
-      readonly [directiveBrand]: true
-      readonly kind: "goto"
-      readonly to: TStepId
-      readonly patch?: StatePatch<TState>
-      readonly note?: string
-    }
-  | {
-      readonly [directiveBrand]: true
-      readonly kind: "retry"
-      readonly patch?: StatePatch<TState>
-      readonly note?: string
-      readonly delayMs?: number
-    }
-  | {
-      readonly [directiveBrand]: true
-      readonly kind: "wait"
-      readonly signal: string
-      /** @deprecated Ignored at runtime. */
-      readonly schema?: StandardSchemaV1
-      readonly patch?: StatePatch<TState>
-      readonly meta?: Readonly<Record<string, unknown>>
-      readonly timeoutMs: number
-      readonly onTimeout: WaitTimeoutPolicy<TStepId>
-    }
-  | {
-      readonly [directiveBrand]: true
-      readonly kind: "sleep"
-      readonly durationMs: number
-      readonly patch?: StatePatch<TState>
-    }
-```
+Always construct directives with `StepHelpers` — plain object literals without the runtime brand are rejected or treated as state patches.
 
 ## `isPipeDirective`
 
-```ts
-export function isPipeDirective<
-  TState extends Record<string, unknown> = Record<string, unknown>,
-  TStepId extends string = string,
->(value: unknown): value is StepDirective<TState, TStepId>
-```
+Runtime type guard that returns `true` when `value` is a directive produced by `StepHelpers` (carries `Symbol.for("pipes/directive") === true` and a valid `kind`). Useful in shared helpers or unit tests that inspect step return values.
 
-Returns `true` when `value` is a non-null object with `Symbol.for("pipes/directive") === true` and a valid `StepDirectiveKind`.
+```ts
+import { isPipeDirective } from "@we-are-singular/pipes"
+
+const result = await step.run(ctx)
+if (isPipeDirective(result) && result.kind === "goto") {
+  console.log("Jumping to", result.to)
+}
+```
 
 ## `StatePatch`
 
+Every directive helper (and direct-step return values) accepts a `StatePatch` in two forms:
+
 ```ts
-export type StatePatch<TState extends Record<string, unknown>> =
-  | Partial<TState>
-  | ((draft: Draft<TState>) => void | TState)
+// 1. Shallow partial object: copies keys onto state; setting a key to undefined deletes it
+return next({
+  status: "approved",
+  draftNote: undefined, // deletes draftNote from state
+})
+
+// 2. Immer draft function: mutate nested objects/arrays in place or return a new state object
+return next(draft => {
+  draft.items.push({ sku: "A-1", qty: 2 })
+  draft.totals.count += 1
+})
 ```
 
-- **Shallow partial object (`Partial<TState>`):** Copies own enumerable keys onto the Immer draft. Keys set to `undefined` delete the corresponding property from the draft.
-- **Immer draft recipe (`(draft) => void | TState`):** Mutates the draft in place or returns a replacement state object.
 - Both forms record RFC-6902 Immer patches in [`TransitionRecord.patches`](/docs/reference/run-models/#transitionrecord), enforce [JSON state rules](/docs/reference/workflows/#json-state-rules) (`state_not_serializable`), and run `workflow.state` Standard Schema validation (`state_validation_failed`).
 
 ## `ExhaustedPolicy`
 
-Configured on [`WorkflowDefaults.onExhausted`](/docs/reference/workflows/#workflowspecoptions-and-workflowdefaults) or overridden per step on `step.onExhausted` (default: `"fail"`). Invoked when a step exceeds `maxAttempts` (via semantic `retry()`) or `maxVisits` (via `next`, `goto`, or signal `goto`). `maxTransitions` is always a hard fail cap and never escalates.
+Configured on [`workflow.defaults.onExhausted`](/docs/reference/workflows/#workflowspecoptions-and-workflowdefaults) or overridden per step on `step.onExhausted` (default: `"fail"`). Invoked when a step exceeds `maxAttempts` (via semantic `retry()`) or `maxVisits` (via `next`, `goto`, or signal `goto`). `maxTransitions` is always a hard fail cap and never escalates.
 
 ```ts
-export type ExhaustedPolicy<TStepId extends string = string> =
-  | "fail"
-  | { readonly waitFor: string; readonly meta?: Readonly<Record<string, unknown>> }
-  | { readonly goto: TStepId }
+// Option 1: fail the run (default)
+onExhausted: "fail"
+
+// Option 2: park in "waiting" for human intervention
+onExhausted: {
+  waitFor: "manual_override",
+  meta: { queue: "tier-2" }, // optional; merged with { exhausted: true, reason }
+}
+
+// Option 3: jump to a fallback step
+onExhausted: { goto: "fallback" }
 ```
 
 | Policy | Behavior |
@@ -149,10 +127,9 @@ export type ExhaustedPolicy<TStepId extends string = string> =
 Configured via `waitFor(signal, { onTimeout })` (default: `"fail"`). Applied when `timeoutMs` elapses without a matching signal arriving.
 
 ```ts
-export type WaitTimeoutPolicy<TStepId extends string = string> =
-  | "fail"
-  | "retry"
-  | { readonly goto: TStepId }
+waitFor("approval", { timeoutMs: 3_600_000, onTimeout: "fail" })              // fail the run (default)
+waitFor("approval", { timeoutMs: 3_600_000, onTimeout: "retry" })             // re-run this step with timedOutSignal set
+waitFor("approval", { timeoutMs: 3_600_000, onTimeout: { goto: "escalate" } }) // jump to another step
 ```
 
 | Policy | Behavior |

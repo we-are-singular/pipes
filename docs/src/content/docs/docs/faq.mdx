@@ -46,12 +46,12 @@ For compile-time checking at call sites, export a typed wrapper alongside `spec.
 
 Applications differ in authentication, RBAC, design systems, and domain views. Instead of shipping a rigid dashboard, Pipes exposes a typed control plane ([`PipeClient`](/docs/reference/pipe-client/) and the [`/v1` HTTP endpoints](/docs/reference/http-endpoints/)) with `listWorkflows`, `getWorkflow` (including static `graph` nodes/edges and live counts), `listRuns`, `listSteps`, `listHistory`, `signal`, `cancel`, and `retry`.
 
-## Why does state require plain JSON and Immer `DeepReadonly`?
+## Why does state require plain JSON and Immer freezing?
 
 Workflow state persists to SQLite `TEXT` or PostgreSQL `jsonb` and replays across restarts and worker nodes.
 
 - **JSON-only guard ([`state_not_serializable`](/docs/reference/errors/)):** Rejects `Date`, `Map`, `Set`, `BigInt`, `NaN`, `Infinity`, functions, symbols, circular references, and sparse array holes with [`NonRetriableError`](/docs/reference/errors/), preventing silent coercion bugs between fresh execution and replay. Aliased non-circular references are allowed.
-- **Immer `DeepReadonly` freeze:** Every step receives deeply frozen state on fresh and replayed runs. Direct mutation throws instead of diverging from persisted state. All updates go through [`StatePatch`](/docs/reference/directives/), generating minimal audit patches automatically.
+- **Immer deep freeze:** Every step receives deeply frozen state on fresh and replayed runs. Direct mutation throws instead of diverging from persisted state. All updates go through [`StatePatch`](/docs/reference/directives/), generating minimal audit patches automatically.
 
 ## When should I use SQLite vs PostgreSQL?
 

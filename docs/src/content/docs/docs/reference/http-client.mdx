@@ -5,15 +5,11 @@ description: Reference for createHttpPipeClient, HttpPipeClientOptions, header p
 
 import { Aside } from "@astrojs/starlight/components"
 
-`createHttpPipeClient()` returns a [`PipeClient`](/docs/reference/pipe-client/) backed by HTTP calls against a [`PipeApi`](/docs/reference/pipe-api/) instance. It shares the same method signatures, return types, and [`PipeError`](/docs/reference/errors/#pipeerror) codes as an in-process client so application code runs unchanged against a remote deployment. All symbols on this page are exported from `@we-are-singular/pipes`.
+`createHttpPipeClient()` returns a [`PipeClient`](/docs/reference/pipe-client/) backed by HTTP calls against a [`PipeApi`](/docs/reference/pipe-api/) instance. It shares the same method signatures, return values, and [`PipeError`](/docs/reference/errors/#pipeerror) codes as an in-process client so application code runs unchanged against a remote deployment. All symbols on this page are exported from `@we-are-singular/pipes`.
 
 For usage guides and deployment patterns, see [Remote client](/docs/remote-client/) and [HTTP `/v1` endpoints](/docs/reference/http-endpoints/).
 
 ## `createHttpPipeClient`
-
-```ts
-export function createHttpPipeClient(options: HttpPipeClientOptions): PipeClient
-```
 
 ```ts
 import { createHttpPipeClient } from "@we-are-singular/pipes"
@@ -32,20 +28,16 @@ Trailing slashes on `baseUrl` are normalized automatically. Negative or non-fini
 ## `HttpPipeClientOptions`
 
 ```ts
-export interface HttpPipeClientOptions {
-  /** Base URL including basePath (e.g. "http://127.0.0.1:3000/v1" or server.address.url). */
-  readonly baseUrl: string
-  /** Sent as `Authorization: Bearer <token>` on every request. */
-  readonly token?: string
-  /** Static headers or per-request async factory. Merged over `token`. */
-  readonly headers?:
-    | Readonly<Record<string, string>>
-    | (() => Readonly<Record<string, string>> | Promise<Readonly<Record<string, string>>>)
-  /** Custom fetch implementation (default: global `fetch`). */
-  readonly fetch?: typeof fetch
-  /** Per-request timeout in ms (default: 30_000). Set 0 to disable. */
-  readonly timeoutMs?: number
-}
+const client = createHttpPipeClient({
+  baseUrl: "https://pipes.internal/v1", // required; include basePath (or use server.address.url)
+  token: process.env.PIPES_TOKEN,       // optional; sends Authorization: Bearer <token>
+  headers: async () => ({               // optional; static map or sync/async factory merged over token
+    "X-Request-Id": crypto.randomUUID(),
+    Authorization: `Bearer ${await fetchShortLivedToken()}`,
+  }),
+  fetch: customFetch,                   // optional; defaults to global fetch
+  timeoutMs: 30_000,                    // optional; per-request timeout in ms (default: 30_000, 0 disables)
+})
 ```
 
 | Option | Required | Default | Behavior |

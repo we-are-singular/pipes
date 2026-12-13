@@ -105,7 +105,7 @@ Every `run(args)` receives [`StepRunContext`](/docs/reference/steps/), and `deci
 
 | Property | Type | Purpose |
 | --- | --- | --- |
-| `state` | `DeepReadonly<TState>` | Deeply frozen workflow state. |
+| `state` | `Readonly<State>` | Deeply frozen workflow state. |
 | `ctx` | `TAppCtx` | Per-attempt application context from `PipeServer`'s `ctx()` factory. |
 | `signalName` | `string \| null` | Signal name that woke `waitFor(...)`, or `null` on normal entry. |
 | `signalData` | `unknown` | Waking signal payload (cleared on the next hop). Check `signalName` and parse with your schema. |

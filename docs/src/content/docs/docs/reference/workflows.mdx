@@ -1,126 +1,85 @@
 ---
 title: Workflows
-description: Reference for createPipes, definePipeWorkflowSpec, defineWorkflow, WorkflowSpec, WorkflowBuilder, WorkflowDefinition, WorkflowGraph, default constants, and JSON state rules.
+description: Reference for createPipes, definePipeWorkflowSpec, defineWorkflow, workflow builder methods, WorkflowGraph, default constants, and JSON state rules.
 ---
 
 import { Aside } from "@astrojs/starlight/components"
 
-Workflow authoring APIs declare pure-TypeScript workflow contracts (`WorkflowSpec`), executable workflow definitions (`WorkflowDefinition`), static graph snapshots (`WorkflowGraph`), default bounds, and JSON state rules. All symbols on this page are exported from `@we-are-singular/pipes`. For step handlers, context types, and retry policies, see [Steps](/docs/reference/steps/).
+Workflow authoring APIs define pure-TypeScript workflow specs, attach typed step handlers, build executable workflow definitions, and export static workflow graphs. All symbols on this page are exported from `@we-are-singular/pipes`. For step handlers, context fields, and retry policies, see [Steps](/docs/reference/steps/).
 
 ## `createPipes`
 
-Creates a project-scoped builder pre-bound to your application context type `TAppCtx` (defaults to `Record<string, never>`). Declare it once (for example, in `src/pipes.ts`) so every workflow spec, step handler, and [`PipeServer`](/docs/reference/pipe-server/) shares `TAppCtx` without repeating type parameters.
+Creates a project-scoped helper pre-bound to your application context type. Declare it once (for example, in `src/pipes.ts`) so every workflow, step, and [`PipeServer`](/docs/reference/pipe-server/) shares the same `ctx` type without repeating generics.
 
 ```ts
-export function createPipes<TAppCtx = Record<string, never>>(): {
-  workflow<
-    TState extends Record<string, unknown>,
-    const TStepIds extends readonly [string, ...string[]],
-  >(
-    options: WorkflowSpecOptions<TState, TStepIds>
-  ): WorkflowBuilder<TState, TAppCtx, TStepIds>
+import { createPipes } from "@we-are-singular/pipes"
 
-  defineStep: typeof defineStep // pre-bound so ctx has type TAppCtx
-
-  defineWorkflow<
-    TState extends Record<string, unknown>,
-    const TSteps extends readonly [
-      StepDefinition<TState, TAppCtx, string, unknown, string>,
-      ...StepDefinition<TState, TAppCtx, string, unknown, string>[],
-    ],
-  >(
-    options: InlineWorkflowOptions<TState, TAppCtx, TSteps>
-  ): WorkflowDefinition<TState, TAppCtx, readonly [TSteps[number]["id"], ...TSteps[number]["id"][]]>
-
-  PipeServer: new (
-    options: [Record<string, never>] extends [TAppCtx]
-      ? PipeServerOptions<TAppCtx>
-      : Omit<PipeServerOptions<TAppCtx>, "ctx"> & { readonly ctx: PipeCtxFactory<TAppCtx> }
-  ) => PipeServer<TAppCtx>
+interface AppCtx {
+  db: Database
+  mailer: Mailer
 }
+
+export const pipes = createPipes<AppCtx>()
+
+// Returned helpers (all pre-bound to AppCtx):
+// - pipes.workflow(options)       -> workflow builder with typed .step() and .build()
+// - pipes.defineStep(config)      -> standalone step with typed ctx
+// - pipes.defineWorkflow(options) -> inline workflow from standalone steps
+// - new pipes.PipeServer(options) -> PipeServer that requires ctx() when AppCtx is set
 ```
 
 Compile-time `ctx` enforcement on `pipes.PipeServer`:
 
-- `createPipes()` with no type argument leaves [`PipeServerOptions.ctx`](/docs/reference/pipe-server/#pipeserveroptions) optional.
-- `createPipes<MyAppCtx>()` with a non-empty context type requires [`ctx: PipeCtxFactory<MyAppCtx>`](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo) on `new pipes.PipeServer(...)`.
+- `createPipes()` with no type argument leaves [`PipeServer` `ctx`](/docs/reference/pipe-server/#pipeserveroptions) optional.
+- `createPipes<AppCtx>()` with a non-empty context type requires [`ctx`](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo) on `new pipes.PipeServer(...)`.
 
 <Aside type="note" title="Pure-TS spec sharing">
-  Stateless API processes ([`PipeApi.open()`](/docs/reference/pipe-api/#pipeapi) or [`openPipeClient()`](/docs/reference/pipe-client/#openpipeclient)) only need pure specs declared with `definePipeWorkflowSpec`, keeping step handlers and AI SDK dependencies isolated to worker processes. See [Recommended project layout](/docs/project-layout/).
+  Stateless API processes ([`PipeApi.open()`](/docs/reference/pipe-api/#pipeapi) or [`openPipeClient()`](/docs/reference/pipe-client/#openpipeclient)) only need pure specs declared with `definePipeWorkflowSpec` or `pipes.workflow`, keeping step handlers and AI SDK dependencies isolated to worker processes. See [Recommended project layout](/docs/project-layout/).
 </Aside>
-
-## Utility types
-
-```ts
-import type { StandardSchemaV1 } from "@standard-schema/spec"
-
-/** Declarative Standard Schema v1 validators for waitFor() signals, keyed by signal name. */
-export type SignalSchemas = Readonly<Record<string, StandardSchemaV1>>
-
-/** Compile-time deep readonly view of workflow state (frozen at runtime by Immer). */
-export type DeepReadonly<T> = T extends (...args: unknown[]) => unknown
-  ? T
-  : T extends readonly (infer U)[]
-    ? readonly DeepReadonly<U>[]
-    : T extends object
-      ? { readonly [K in keyof T]: DeepReadonly<T[K]> }
-      : T
-```
 
 ## `definePipeWorkflowSpec`
 
-Declares a pure-TypeScript [`WorkflowSpec`](#workflowspec-and-anyworkflowspec) extended with typed `.step()` and `.build()` methods ([`WorkflowBuilder`](#workflowbuilder)). Validates static invariants eagerly and throws [`PipeError`](/docs/reference/errors/#pipeerror) (`code: "definition_error"`) on invalid input.
+Declares a pure-TypeScript workflow spec with typed `.step()` and `.build()` methods (same as `pipes.workflow()`, without pre-binding `AppCtx`). Validates static invariants eagerly and throws [`PipeError`](/docs/reference/errors/#pipeerror) (`code: "definition_error"`) on invalid input.
 
 ```ts
-export function definePipeWorkflowSpec<
-  TState extends Record<string, unknown>,
-  const TStepIds extends readonly [string, ...string[]],
-  TAppCtx = Record<string, never>,
->(
-  options: WorkflowSpecOptions<TState, TStepIds>
-): WorkflowBuilder<TState, TAppCtx, TStepIds>
+import { z } from "zod"
+import { definePipeWorkflowSpec } from "@we-are-singular/pipes"
+
+export const orderSpec = definePipeWorkflowSpec({
+  id: "order-fulfillment",
+  version: "1", // default: "1"
+  state: z.object({
+    orderId: z.string(),
+    approved: z.boolean().default(false),
+  }),
+  steps: ["validate", "await_approval", "ship"],
+  maxTransitions: 25, // default: 25 (PipeServer cap: 300)
+  concurrencyKey: state => `order:${state.orderId}`, // return null to skip locking
+  signals: {
+    approval: z.object({ approved: z.boolean(), reviewer: z.string() }),
+  },
+  defaults: {
+    maxAttempts: 3, // default: 3
+    maxVisits: 5, // default: 5
+    onExhausted: "fail", // default: "fail"
+  },
+  meta: { team: "commerce" }, // exposed via toGraph() and GET /v1/workflows
+})
 ```
 
 ### `WorkflowSpecOptions` and `WorkflowDefaults`
-
-```ts
-export interface WorkflowDefaults<TStepId extends string = string> {
-  readonly maxAttempts: number
-  readonly maxVisits: number
-  readonly onExhausted: ExhaustedPolicy<TStepId>
-}
-
-export interface WorkflowSpecOptions<
-  TState extends Record<string, unknown>,
-  TStepIds extends readonly [string, ...string[]],
-> {
-  readonly id: string
-  /** Workflow schema/logic version (default: "1"). */
-  readonly version?: string
-  readonly state: StandardSchemaV1<unknown, TState>
-  readonly steps: TStepIds
-  /** Hard safety cap on total transitions across one run (default: 25). */
-  readonly maxTransitions?: number
-  /** Optional entity lock key derived from initial state to serialize concurrent runs per entity. */
-  readonly concurrencyKey?: (state: DeepReadonly<TState>) => string | null
-  /** Declarative signal payload schemas keyed by signal name. */
-  readonly signals?: SignalSchemas
-  readonly defaults?: Partial<WorkflowDefaults<TStepIds[number]>>
-  readonly meta?: Readonly<Record<string, unknown>>
-}
-```
 
 | Property | Required | Default | Validation & behavior |
 | --- | --- | --- | --- |
 | `id` | Yes | — | Unique workflow identifier matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
 | `version` | No | `"1"` | Trimmed; must be non-empty. |
-| `state` | Yes | — | Standard Schema v1 validator for initial state and every patched state transition. |
-| `steps` | Yes | — | Ordered non-empty tuple of unique step IDs matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
+| `state` | Yes | — | Standard Schema v1 validator (`zod`, `valibot`, `arktype`, etc.) for initial state and every patched state transition. |
+| `steps` | Yes | — | Ordered non-empty list of unique step IDs matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
 | `maxTransitions` | No | `25` | Positive integer hard cap on total transitions per run. [`PipeServer`](/docs/reference/pipe-server/) rejects values above `300` at startup (`invalid_config`). |
-| `concurrencyKey` | No | `undefined` | Derives an entity lock key from initial state to serialize concurrent active runs on the same entity. |
-| `signals` | No | `undefined` | Declarative `SignalSchemas` map validated on resume on any worker node. Keys must be non-empty with no leading or trailing whitespace. |
+| `concurrencyKey` | No | `undefined` | `(state) => string \| null`. Derives an entity lock key from initial state to serialize concurrent active runs on the same entity. |
+| `signals` | No | `undefined` | Map of signal name to Standard Schema v1 validator (`Record<string, StandardSchemaV1>`), validated on resume on any worker node. Keys must be non-empty with no leading or trailing whitespace. |
 | `defaults` | No | `{ maxAttempts: 3, maxVisits: 5, onExhausted: "fail" }` | Default step bounds inherited by steps that omit them. `maxAttempts` and `maxVisits` must be positive integers; [`onExhausted`](/docs/reference/directives/#exhaustedpolicy) `{ goto }` must name a declared step and `{ waitFor }` must be non-empty after trimming. |
-| `meta` | No | `undefined` | Arbitrary workflow metadata exposed via [`toGraph()`](#workflowgraph) and [`GET /v1/workflows`](/docs/reference/http-endpoints/#3-get-workflows). |
+| `meta` | No | `undefined` | Arbitrary JSON-serializable workflow metadata exposed via [`toGraph()`](#workflowgraph) and [`GET /v1/workflows`](/docs/reference/http-endpoints/#3-get-workflows). |
 
 **`concurrencyKey` rules:**
 
@@ -130,227 +89,132 @@ export interface WorkflowSpecOptions<
 
 ### `WorkflowSpec` and `AnyWorkflowSpec`
 
-`WorkflowSpec` is the pure-TS contract accepted by [`openPipeClient()`](/docs/reference/pipe-client/#openpipeclient) and [`PipeApi.open()`](/docs/reference/pipe-api/#pipeapi).
+A `WorkflowSpec` is the read-only contract passed to [`openPipeClient()`](/docs/reference/pipe-client/#openpipeclient) and [`PipeApi.open()`](/docs/reference/pipe-api/#pipeapi). It carries the resolved options (`id`, `version`, `state`, `steps`, `maxTransitions`, `concurrencyKey`, `signals`, `defaults`, `meta`) plus `toGraph()`.
 
 ```ts
-export interface WorkflowSpec<
-  TState extends Record<string, unknown> = Record<string, unknown>,
-  TStepIds extends readonly string[] = readonly string[],
-> {
-  readonly id: string
-  readonly version: string
-  readonly state: StandardSchemaV1<unknown, TState>
-  readonly steps: TStepIds
-  readonly maxTransitions: number
-  readonly concurrencyKey?: (state: DeepReadonly<TState>) => string | null
-  readonly signals?: SignalSchemas
-  readonly defaults: WorkflowDefaults<TStepIds[number]>
-  readonly meta?: Readonly<Record<string, unknown>>
-  toGraph(): WorkflowGraph
-}
+const spec = orderSpec // WorkflowSpec: safe to import in stateless API pods
 
-/** Erased spec type for heterogeneous arrays passed to openPipeClient or PipeApi.open. */
-export type AnyWorkflowSpec = WorkflowSpec<any, any>
+spec.id             // "order-fulfillment"
+spec.version        // "1"
+spec.steps          // ["validate", "await_approval", "ship"]
+spec.defaults       // { maxAttempts: 3, maxVisits: 5, onExhausted: "fail" }
+spec.toGraph()      // static WorkflowGraph snapshot (JSON-serializable)
 ```
 
 ### `WorkflowBuilder`
 
-Extends `WorkflowSpec<TState, TStepIds>` with three typed [`step()`](/docs/reference/steps/#workflowstep) overloads (schema-decided, decided, and direct) and a compile-time-complete `build()` method.
+`pipes.workflow(...)` and `definePipeWorkflowSpec(...)` return a `WorkflowBuilder` — a `WorkflowSpec` with `.step(id, config)` and `.build(steps)`.
 
 ```ts
-export interface WorkflowBuilder<
-  TState extends Record<string, unknown>,
-  TAppCtx,
-  TStepIds extends readonly [string, ...string[]],
-> extends WorkflowSpec<TState, TStepIds> {
-  /** Schema-decided step: run() output is validated against `output` before decide(). */
-  step<const TId extends TStepIds[number], TOutputSchema extends StandardSchemaV1>(
-    id: TId,
-    config: {
-      readonly label?: string
-      readonly meta?: Readonly<Record<string, unknown>>
-      readonly maxAttempts?: number
-      readonly maxVisits?: number
-      readonly onExhausted?: ExhaustedPolicy<TStepIds[number]>
-      readonly retryPolicy?: StepRetryPolicy
-      readonly timeoutMs?: number
-      readonly signals?: SignalSchemas
-      readonly output: TOutputSchema
-      readonly run: (
-        args: StepRunContext<TState, TAppCtx, TStepIds[number]>
-      ) =>
-        | Promise<StandardSchemaV1.InferInput<TOutputSchema> | StepDirective<TState, TStepIds[number]>>
-        | StandardSchemaV1.InferInput<TOutputSchema>
-        | StepDirective<TState, TStepIds[number]>
-      readonly decide: (
-        args: StepDecideContext<TState, TAppCtx, StandardSchemaV1.InferOutput<TOutputSchema>, TStepIds[number]>
-      ) => Promise<StepDirective<TState, TStepIds[number]>> | StepDirective<TState, TStepIds[number]>
-    }
-  ): StepDefinition<TState, TAppCtx, TStepIds[number], StandardSchemaV1.InferOutput<TOutputSchema>, TId>
+import { z } from "zod"
 
-  /** Decided step: non-directive run() result flows straight into decide(). */
-  step<const TId extends TStepIds[number], TRunResult>(
-    id: TId,
-    config: {
-      readonly label?: string
-      readonly meta?: Readonly<Record<string, unknown>>
-      readonly maxAttempts?: number
-      readonly maxVisits?: number
-      readonly onExhausted?: ExhaustedPolicy<TStepIds[number]>
-      readonly retryPolicy?: StepRetryPolicy
-      readonly timeoutMs?: number
-      readonly signals?: SignalSchemas
-      readonly output?: undefined
-      readonly run: (args: StepRunContext<TState, TAppCtx, TStepIds[number]>) => TRunResult
-      readonly decide: (
-        args: StepDecideContext<
-          TState,
-          TAppCtx,
-          Exclude<Awaited<NoInfer<TRunResult>>, StepDirective<TState, TStepIds[number]>>,
-          TStepIds[number]
-        >
-      ) => Promise<StepDirective<TState, TStepIds[number]>> | StepDirective<TState, TStepIds[number]>
-    }
-  ): StepDefinition<
-    TState,
-    TAppCtx,
-    TStepIds[number],
-    Exclude<Awaited<TRunResult>, StepDirective<TState, TStepIds[number]>>,
-    TId
-  >
+// 1. Direct step: return a directive, a state patch, or void (shorthand for next())
+const validate = orderSpec.step("validate", {
+  async run({ state }) {
+    return { approved: state.orderId.startsWith("vip_") }
+  },
+})
 
-  /** Direct step: run() returns a StepDirective, a StatePatch, or void. */
-  step<const TId extends TStepIds[number]>(
-    id: TId,
-    config: {
-      readonly label?: string
-      readonly meta?: Readonly<Record<string, unknown>>
-      readonly maxAttempts?: number
-      readonly maxVisits?: number
-      readonly onExhausted?: ExhaustedPolicy<TStepIds[number]>
-      readonly retryPolicy?: StepRetryPolicy
-      readonly timeoutMs?: number
-      readonly signals?: SignalSchemas
-      readonly output?: undefined
-      readonly decide?: undefined
-      readonly run: (
-        args: StepRunContext<TState, TAppCtx, TStepIds[number]>
-      ) =>
-        | Promise<StepDirective<TState, TStepIds[number]> | StatePatch<TState> | void>
-        | StepDirective<TState, TStepIds[number]>
-        | StatePatch<TState>
-        | void
-    }
-  ): StepDefinition<TState, TAppCtx, TStepIds[number], void, TId>
+// 2. Schema-decided step: validate run() output before decide() picks the transition
+const awaitApproval = orderSpec.step("await_approval", {
+  output: z.object({ ok: z.boolean() }),
+  async run({ state, waitFor, signalName, signalData }) {
+    if (state.approved) return { ok: true }
+    if (!signalName) return waitFor("approval")
+    return { ok: Boolean((signalData as { approved?: boolean })?.approved) }
+  },
+  decide({ output, next, done }) {
+    return output.ok ? next({ approved: true }) : done()
+  },
+})
 
-  /**
-   * Assemble an executable WorkflowDefinition.
-   * Omitting any declared step ID produces a compile-time tuple error:
-   * `readonly ["Missing workflow step(s):", MissingId]`
-   */
-  build<
-    const TProvided extends readonly StepDefinition<
-      TState,
-      TAppCtx,
-      TStepIds[number],
-      unknown,
-      TStepIds[number]
-    >[],
-  >(
-    steps: Exclude<TStepIds[number], TProvided[number]["id"]> extends never
-      ? TProvided
-      : readonly ["Missing workflow step(s):", Exclude<TStepIds[number], TProvided[number]["id"]>]
-  ): WorkflowDefinition<TState, TAppCtx, TStepIds>
-}
+// 3. Direct terminal step
+const ship = orderSpec.step("ship", {
+  async run({ state, ctx, done }) {
+    await ctx.mailer.sendShipped(state.orderId)
+    return done()
+  },
+})
+
+// Assemble the executable WorkflowDefinition — TypeScript errors if any declared step is missing
+export const orderWorkflow = orderSpec.build([validate, awaitApproval, ship])
 ```
 
-At runtime, `step()` throws [`definition_error`](/docs/reference/errors/#authoring-config-and-lifecycle-errors) if `id` is not declared in `steps` or fails static validation, and `build()` rejects unknown, duplicate, or missing steps with `definition_error`.
+- **Three step shapes:** Direct (`run` only), decided (`run` + `decide`), and schema-decided (`output` + `run` + `decide`). See [Steps](/docs/reference/steps/#step-execution-shapes) for exact return rules.
+- **Exhaustive `build()` check:** Omitting a declared step ID produces a compile-time error naming the missing step ID (`["Missing workflow step(s):", "ship"]`).
+- **Runtime validation:** `step()` throws [`definition_error`](/docs/reference/errors/#authoring-config-and-lifecycle-errors) if `id` is not declared in `steps` or fails static validation; `build()` rejects unknown, duplicate, or missing steps with `definition_error`.
 
 ### `WorkflowDefinition` and `AnyWorkflowDefinition`
 
-Executable workflow returned by `builder.build(...)` or [`defineWorkflow(...)`](#defineworkflow) and registered on [`PipeServer`](/docs/reference/pipe-server/).
+`builder.build(...)` and [`defineWorkflow(...)`](#defineworkflow) return a `WorkflowDefinition`, which adds `stepMap` (a read-only map of step ID to [`StepDefinition`](/docs/reference/steps/#stepdefinition)) on top of `WorkflowSpec`. Pass your workflow definitions to [`new PipeServer({ workflows: [...] })`](/docs/reference/pipe-server/).
 
 ```ts
-export interface WorkflowDefinition<
-  TState extends Record<string, unknown> = Record<string, unknown>,
-  TAppCtx = unknown,
-  TStepIds extends readonly string[] = readonly string[],
-> extends WorkflowSpec<TState, TStepIds> {
-  readonly stepMap: Readonly<
-    Record<TStepIds[number], StepDefinition<TState, TAppCtx, TStepIds[number], unknown>>
-  >
-}
-
-/** Erased executable workflow type accepted by PipeServerOptions.workflows. */
-export type AnyWorkflowDefinition<TAppCtx> = WorkflowDefinition<any, TAppCtx, any>
+orderWorkflow.id                // "order-fulfillment"
+orderWorkflow.steps             // ["validate", "await_approval", "ship"]
+orderWorkflow.stepMap.validate  // StepDefinition for "validate"
+orderWorkflow.toGraph()         // WorkflowGraph including step labels, bounds, and exhausted edges
 ```
 
 ## `defineWorkflow`
 
-Use `defineWorkflow()` together with [`defineStep()`](/docs/reference/steps/#definestep) for single-file scripts or compact workflows without a separate spec module.
+Use `defineWorkflow()` together with [`defineStep()`](/docs/reference/steps/#definestep) for single-file scripts or compact workflows without a separate spec module. Accepts the same options as `definePipeWorkflowSpec()`, except `steps` takes step definitions directly.
 
 ```ts
-export interface InlineWorkflowOptions<
-  TState extends Record<string, unknown>,
-  TAppCtx,
-  TSteps extends readonly [
-    StepDefinition<TState, TAppCtx, string, unknown, string>,
-    ...StepDefinition<TState, TAppCtx, string, unknown, string>[],
-  ],
-> {
-  readonly id: string
-  readonly version?: string
-  readonly state: StandardSchemaV1<unknown, TState>
-  readonly steps: TSteps
-  readonly maxTransitions?: number
-  readonly concurrencyKey?: (state: DeepReadonly<TState>) => string | null
-  readonly signals?: SignalSchemas
-  readonly defaults?: Partial<WorkflowDefaults<TSteps[number]["id"]>>
-  readonly meta?: Readonly<Record<string, unknown>>
-}
+import { z } from "zod"
+import { defineStep, defineWorkflow } from "@we-are-singular/pipes"
 
-export function defineWorkflow<
-  TState extends Record<string, unknown>,
-  TAppCtx = Record<string, never>,
-  const TSteps extends readonly [
-    StepDefinition<TState, TAppCtx, string, unknown, string>,
-    ...StepDefinition<TState, TAppCtx, string, unknown, string>[],
-  ] = readonly [StepDefinition<TState, TAppCtx, string, unknown, string>],
->(
-  options: InlineWorkflowOptions<TState, TAppCtx, TSteps>
-): WorkflowDefinition<TState, TAppCtx, readonly [TSteps[number]["id"], ...TSteps[number]["id"][]]>
+const State = z.object({ count: z.number() })
+
+const increment = defineStep({
+  id: "increment",
+  state: State,
+  run({ state, next }) {
+    return next({ count: state.count + 1 })
+  },
+})
+
+const finish = defineStep({
+  id: "finish",
+  state: State,
+  run({ done }) {
+    return done()
+  },
+})
+
+export const counterWorkflow = defineWorkflow({
+  id: "counter",
+  state: State,
+  steps: [increment, finish],
+})
 ```
 
 ## `WorkflowGraph`
 
-`WorkflowSpec.toGraph()` and `WorkflowDefinition.toGraph()` return a JSON-serializable static graph snapshot. Calling `toGraph()` on a `WorkflowDefinition` adds step-level `label`, `meta`, `maxAttempts`, `maxVisits`, `timeoutMs`, and `{ kind: "exhausted" }` edges for steps with `onExhausted: { goto }`.
+`spec.toGraph()` and `workflow.toGraph()` return a JSON-serializable static graph snapshot. Calling `toGraph()` on a `WorkflowDefinition` includes step-level `label`, `meta`, `maxAttempts`, `maxVisits`, `timeoutMs`, and `{ kind: "exhausted" }` edges for steps with `onExhausted: { goto }`.
 
-```ts
-export interface WorkflowGraphNode {
-  readonly id: string
-  readonly index: number
-  readonly label?: string
-  readonly meta?: Readonly<Record<string, unknown>>
-  readonly maxAttempts?: number
-  readonly maxVisits?: number
-  readonly timeoutMs?: number
-}
-
-export interface WorkflowGraphEdge {
-  readonly from: string
-  readonly to: string
-  readonly kind: "next" | "exhausted"
-}
-
-export interface WorkflowGraph {
-  readonly id: string
-  readonly version: string
-  readonly maxTransitions: number
-  readonly steps: readonly WorkflowGraphNode[]
-  readonly edges: readonly WorkflowGraphEdge[]
-  readonly meta?: Readonly<Record<string, unknown>>
+```json
+{
+  "id": "order-fulfillment",
+  "version": "1",
+  "maxTransitions": 25,
+  "meta": { "team": "commerce" },
+  "steps": [
+    { "id": "validate", "index": 0, "label": "Validate order", "maxAttempts": 3, "maxVisits": 5 },
+    { "id": "await_approval", "index": 1, "timeoutMs": 60000 },
+    { "id": "ship", "index": 2, "meta": { "queue": "shipping" } }
+  ],
+  "edges": [
+    { "from": "validate", "to": "await_approval", "kind": "next" },
+    { "from": "await_approval", "to": "ship", "kind": "next" },
+    { "from": "await_approval", "to": "validate", "kind": "exhausted" }
+  ]
 }
 ```
+
+| Field | Description |
+| --- | --- |
+| `steps[]` (`WorkflowGraphNode`) | Ordered nodes with `id`, 0-based `index`, and optional `label`, `meta`, `maxAttempts`, `maxVisits`, `timeoutMs`. |
+| `edges[]` (`WorkflowGraphEdge`) | Sequential `"next"` edges between adjacent steps, plus `"exhausted"` edges for steps configured with `onExhausted: { goto }`. |
 
 ## Exported default constants
 

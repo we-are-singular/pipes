@@ -1,36 +1,46 @@
 ---
 title: Telemetry models
-description: Reference for StepMetrics, RunMetrics, and StepSpan framework-agnostic telemetry types in @we-are-singular/pipes.
+description: Reference for StepMetrics, RunMetrics, and StepSpan framework-agnostic telemetry objects in @we-are-singular/pipes.
 ---
 
 Telemetry in Pipes is framework-agnostic — there are no hardcoded LLM, token, or billing fields. Steps emit arbitrary additive counters, spans, and metadata through [`StepRunContext.recordMetrics()`](/docs/reference/steps/#stepruncontext-and-stepdecidecontext), which Pipes persists on [`StepAttemptRecord.metrics`](/docs/reference/run-models/#stepattemptrecord) and [`TransitionRecord.metrics`](/docs/reference/run-models/#transitionrecord) and rolls up into [`PipeRun.metrics`](/docs/reference/run-models/#piperun).
 
-All symbols on this page are exported from `@we-are-singular/pipes`. For collection patterns and OpenTelemetry / Prometheus forwarding, see [Telemetry & metrics](/docs/deploying/telemetry/).
+All types on this page are exported from `@we-are-singular/pipes`. For collection patterns and OpenTelemetry / Prometheus forwarding, see [Telemetry & metrics](/docs/deploying/telemetry/).
 
 ## `StepMetrics`, `RunMetrics`, and `StepSpan`
 
 ```ts
-export interface StepSpan {
-  readonly name: string
-  readonly durationMs: number
-  readonly attrs?: Readonly<Record<string, unknown>>
-}
+// Passed to recordMetrics(metrics) inside step.run() or step.decide()
+recordMetrics({
+  durationMs: 420, // optional; overrides automatic wall-clock timing
+  counters: {      // optional additive numeric counters
+    inputTokens: 1_240,
+    outputTokens: 380,
+    costUsd: 0.0042,
+  },
+  spans: [         // optional ordered StepSpan entries
+    {
+      name: "model.generate",
+      durationMs: 390,
+      attrs: { model: "gpt-4.1", cacheHit: false }, // optional JSON metadata
+    },
+  ],
+  meta: { provider: "openai" }, // optional step-level metadata (not rolled into RunMetrics)
+})
 
-export interface StepMetrics {
-  readonly durationMs?: number
-  readonly counters?: Readonly<Record<string, number>>
-  readonly spans?: readonly StepSpan[]
-  readonly meta?: Readonly<Record<string, unknown>>
-}
-
-export interface RunMetrics {
-  readonly durationMs: number
-  readonly stepCount: number
-  readonly counters: Readonly<Record<string, number>>
+// Rolled-up RunMetrics exposed on run.metrics:
+const runMetrics = {
+  durationMs: 845,
+  stepCount: 3,
+  counters: {
+    inputTokens: 2_480,
+    outputTokens: 710,
+    costUsd: 0.0084,
+  },
 }
 ```
 
-| Type | Field | Description |
+| Object | Field | Description |
 | --- | --- | --- |
 | `StepSpan` | `name` | Label for a sub-operation inside a step (for example, `"db.query"` or `"model.generate"`). |
 | `StepSpan` | `durationMs` | Elapsed milliseconds for the span. |

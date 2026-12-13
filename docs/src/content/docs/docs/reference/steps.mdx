@@ -1,126 +1,142 @@
 ---
 title: Steps
-description: Reference for workflow.step(), defineStep, StepDefinition, StepRunContext, StepDecideContext, StepRetryPolicy, and DEFAULT_STEP_RETRY_POLICY.
+description: Reference for workflow.step(), defineStep, step options, execution contexts, StepRetryPolicy, and DEFAULT_STEP_RETRY_POLICY.
 ---
 
 import StepLifecycleFlow from "../../../../components/docs/StepLifecycleFlow.astro"
 
-Step APIs declare typed step handlers (`StepDefinition`), runtime execution contexts (`StepRunContext`, `StepDecideContext`), and infrastructure retry policies (`StepRetryPolicy`, `DEFAULT_STEP_RETRY_POLICY`). All symbols on this page are exported from `@we-are-singular/pipes`. For workflow specs, builders, and JSON state rules, see [Workflows](/docs/reference/workflows/).
+Step APIs declare typed step handlers, runtime execution contexts (`StepRunContext`, `StepDecideContext`), and infrastructure retry policies (`StepRetryPolicy`, `DEFAULT_STEP_RETRY_POLICY`). All symbols on this page are exported from `@we-are-singular/pipes`. For workflow specs, builders, and JSON state rules, see [Workflows](/docs/reference/workflows/).
 
 ## `workflow.step()`
 
 Every [`WorkflowBuilder`](/docs/reference/workflows/#workflowbuilder) created with [`createPipes().workflow()`](/docs/reference/workflows/#createpipes) or [`definePipeWorkflowSpec()`](/docs/reference/workflows/#definepipeworkflowspec) exposes `workflow.step(id, config)`.
 
-- Constrains `id` to the workflow's declared `steps` tuple at compile time and validates it at runtime (`definition_error` on unknown IDs).
-- Infers `TState`, `TAppCtx`, and `TStepId` automatically so [`goto()`](/docs/reference/directives/#stephelpers) targets and [`onExhausted`](/docs/reference/directives/#exhaustedpolicy) targets are checked against the declared step tuple.
-- Supports three execution shapes (direct, decided, and schema-decided) detailed under [Step execution shapes](#step-execution-shapes).
+- Constrains `id` to the workflow's declared `steps` list at compile time and validates it at runtime (`definition_error` on unknown IDs).
+- Infers `state`, `ctx`, and valid [`goto()`](/docs/reference/directives/#stephelpers) / [`onExhausted`](/docs/reference/directives/#exhaustedpolicy) step IDs automatically.
+
+```ts
+import { z } from "zod"
+
+// Direct step: return a directive, a state patch, or nothing
+const fetchOrder = orderSpec.step("fetch", {
+  label: "Fetch order",
+  timeoutMs: 15_000,
+  retryPolicy: { maximumAttempts: 3 },
+  async run({ state, ctx, next }) {
+    const order = await ctx.db.getOrder(state.orderId)
+    return next({ total: order.total })
+  },
+})
+
+// Schema-decided step: validate run() output before decide() chooses the transition
+const reviewOrder = orderSpec.step("review", {
+  maxAttempts: 2,
+  onExhausted: { waitFor: "manual_review" },
+  signals: { manual_review: z.object({ approved: z.boolean() }) },
+  output: z.object({ score: z.number(), flagged: z.boolean() }),
+  async run({ state, ctx }) {
+    return ctx.fraud.scoreOrder(state.orderId)
+  },
+  decide({ output, next, retry }) {
+    if (output.flagged) return retry({ note: `High risk score: ${output.score}` })
+    return next({ riskScore: output.score })
+  },
+})
+```
 
 ## `defineStep`
 
-Creates a standalone [`StepDefinition`](#stepdefinition) for use with [`defineWorkflow()`](/docs/reference/workflows/#defineworkflow) in single-file scripts or compact workflows without a separate spec module.
-
-`defineStep(config)` accepts the same options and three execution shapes as `workflow.step(id, config)`, plus an inline `id` field and an optional `state: StateSchema` property (pass `state` to infer `state` and [`StatePatch`](/docs/reference/directives/#statepatch) without angle brackets). Prefer `workflow.step(id, config)` when you want compile-time [`goto()`](/docs/reference/directives/#stephelpers) target checking against declared step IDs.
-
-## `StepDefinition`
+Creates a standalone step for use with [`defineWorkflow()`](/docs/reference/workflows/#defineworkflow) in single-file scripts or compact workflows without a separate spec module. Accepts the same options as `workflow.step()`, plus `id` and an optional `state` schema to infer `state` and patch types without angle brackets.
 
 ```ts
-export interface StepDefinition<
-  TState extends Record<string, unknown> = Record<string, unknown>,
-  TAppCtx = unknown,
-  TStepId extends string = string,
-  TOutput = unknown,
-  TId extends TStepId = TStepId,
-> {
-  readonly id: TId
-  readonly label?: string
-  readonly meta?: Readonly<Record<string, unknown>>
-  readonly maxAttempts?: number
-  readonly maxVisits?: number
-  readonly onExhausted?: ExhaustedPolicy<TStepId>
-  readonly retryPolicy?: StepRetryPolicy
-  readonly timeoutMs?: number
-  readonly signals?: SignalSchemas
-  readonly output?: StandardSchemaV1<unknown, TOutput>
-  run(args: StepRunContext<TState, TAppCtx, TStepId>): unknown
-  decide?(
-    args: StepDecideContext<TState, TAppCtx, TOutput, TStepId>
-  ): Promise<StepDirective<TState, TStepId>> | StepDirective<TState, TStepId>
-}
+import { z } from "zod"
+import { defineStep } from "@we-are-singular/pipes"
+
+const State = z.object({ url: z.string(), statusCode: z.number().optional() })
+
+const checkUrl = defineStep({
+  id: "check_url",
+  state: State,
+  retryPolicy: { maximumAttempts: 3, initialIntervalMs: 500 },
+  async run({ state, signal, next }) {
+    const res = await fetch(state.url, { signal })
+    return next({ statusCode: res.status })
+  },
+})
 ```
+
+Prefer `workflow.step(id, config)` when you want compile-time [`goto()`](/docs/reference/directives/#stephelpers) target checking against declared step IDs.
+
+## `StepDefinition`
 
 ### Step options
 
 | Property | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `id` | `TStepId` | Yes (positional in `workflow.step`) | — | Step ID matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
-| `label` | `string` | No | `undefined` | Human-readable label exposed in [`WorkflowGraphNode`](/docs/reference/workflows/#workflowgraph). |
-| `meta` | `Readonly<Record<string, unknown>>` | No | `undefined` | Arbitrary step metadata exposed in `WorkflowGraphNode`. |
+| `id` | `string` | Yes (positional in `workflow.step`) | — | Step ID matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
+| `label` | `string` | No | `undefined` | Human-readable label exposed in [`WorkflowGraph`](/docs/reference/workflows/#workflowgraph). |
+| `meta` | `Record<string, unknown>` | No | `undefined` | Arbitrary JSON-serializable metadata exposed in `WorkflowGraph`. |
 | `maxAttempts` | `number` | No | workflow `defaults.maxAttempts` (`3`) | Maximum semantic attempts per visit (including the initial run). Positive integer. |
 | `maxVisits` | `number` | No | workflow `defaults.maxVisits` (`5`) | Maximum visits to this step across a run. Positive integer. |
-| `onExhausted` | [`ExhaustedPolicy<TStepId>`](/docs/reference/directives/#exhaustedpolicy) | No | workflow `defaults.onExhausted` (`"fail"`) | Policy applied when `maxAttempts` or `maxVisits` is exceeded. |
+| `onExhausted` | [`ExhaustedPolicy`](/docs/reference/directives/#exhaustedpolicy) | No | workflow `defaults.onExhausted` (`"fail"`) | Policy applied when `maxAttempts` or `maxVisits` is exceeded. |
 | `retryPolicy` | [`StepRetryPolicy`](#stepretrypolicy) | No | [`DEFAULT_STEP_RETRY_POLICY`](#default_step_retry_policy) | Infrastructure retry policy for uncaught errors and `step_timeout`. |
 | `timeoutMs` | `number` | No | [`PipeServer`](/docs/reference/pipe-server/#pipeserveroptions) `worker.stepTimeoutMs` (`300_000`) | Per-step attempt timeout in milliseconds. Positive finite number. |
-| `signals` | [`SignalSchemas`](/docs/reference/workflows/#utility-types) | No | `undefined` | Step-scoped declarative signal schemas. Overrides workflow-level `signals[name]` when a wait is parked on this step. |
+| `signals` | `Record<string, StandardSchemaV1>` | No | `undefined` | Step-scoped declarative signal schemas. Overrides workflow-level `signals[name]` when a wait is parked on this step. |
+| `output` | `StandardSchemaV1` | No | `undefined` | Optional schema validating `run()` output before `decide()`. |
+| `run` | `(ctx) => ...` | Yes | — | Step handler receiving [`StepRunContext`](#stepruncontext-and-stepdecidecontext). |
+| `decide` | `(ctx) => StepDirective` | No | `undefined` | Decision handler receiving [`StepDecideContext`](#stepruncontext-and-stepdecidecontext) with `output`. |
 
 ### Step execution shapes
 
 <StepLifecycleFlow />
 
 1. **Direct step** (`run` only, no `decide` or `output`):
-   - `run(ctx)` returns [`StepDirective`](/docs/reference/directives/#stepdirective-and-stepdirectivekind) | [`StatePatch`](/docs/reference/directives/#statepatch) | `void` (sync or async). `null` is not assignable under strict TypeScript; return `undefined` or `void`.
+   - `run(ctx)` returns a [directive](/docs/reference/directives/#stephelpers), a [`StatePatch`](/docs/reference/directives/#statepatch), or `void` (sync or async). `null` is not assignable under strict TypeScript; return `undefined` or `void`.
    - Returning `void` / `undefined` is shorthand for `next()`.
    - Returning a plain object or Immer draft function is shorthand for `next(patch)`.
    - Returning any other value at runtime fails with [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) (`code: "invalid_directive"`).
 2. **Decided step** (`run` + `decide`, no `output`):
-   - Only a branded `StepDirective` returned from `run(ctx)` bypasses `decide()` and executes immediately.
+   - Only a directive returned from `run(ctx)` bypasses `decide()` and executes immediately.
    - Any other awaited return value — including `undefined` / `void` — passes into `decide({ ...runCtx, output })`.
-   - `decide()` must return a `StepDirective`; any other value fails with `NonRetriableError` (`code: "invalid_directive"`).
+   - `decide()` must return a directive; any other value fails with `NonRetriableError` (`code: "invalid_directive"`).
 3. **Schema-decided step** (`output` + `run` + `decide`):
-   - Returning a branded `StepDirective` from `run(ctx)` bypasses `output` validation and `decide()`.
-   - Otherwise, `run(ctx)` output is validated against `output: StandardSchemaV1`. Failures throw `NonRetriableError` (`code: "output_validation_failed"`, `details: issues`).
-   - `decide({ ...runCtx, output })` receives `StandardSchemaV1.InferOutput<TOutputSchema>` and returns a `StepDirective`.
+   - Returning a directive from `run(ctx)` bypasses `output` validation and `decide()`.
+   - Otherwise, `run(ctx)` output is validated against `output`. Failures throw `NonRetriableError` (`code: "output_validation_failed"`, `details: issues`).
+   - `decide({ ...runCtx, output })` receives the validated output and returns a directive.
 
 ## `StepRunContext` and `StepDecideContext`
 
-`StepRunContext` extends [`StepHelpers<TState, TStepId>`](/docs/reference/directives/#stephelpers).
+Every `run()` call receives `StepRunContext`, which includes run metadata, frozen state, your `ctx`, `logger`, `signal`, `recordMetrics()`, and all [directive helpers](/docs/reference/directives/#stephelpers). `decide()` receives the same object plus `output`.
 
 ```ts
-export interface StepRunContext<
-  TState extends Record<string, unknown>,
-  TAppCtx,
-  TStepId extends string,
-> extends StepHelpers<TState, TStepId> {
-  readonly runId: string
-  readonly workflowId: string
-  readonly externalKey: string | null
-  readonly stepId: TStepId
-  readonly state: DeepReadonly<TState>
-  readonly ctx: TAppCtx
-  readonly logger: LoggerClass
-  readonly attempt: number
-  readonly infraAttempt: number
-  readonly visit: number
-  readonly signalData: unknown
-  readonly signalName: string | null
-  readonly timedOutSignal: string | null
-  readonly signal: AbortSignal
-  recordMetrics(metrics: StepMetrics): void
+// Example StepRunContext passed into run(args)
+const args = {
+  runId: "run_01JXYZ...",
+  workflowId: "order-fulfillment",
+  externalKey: "order:42",
+  stepId: "review",
+  state: { orderId: "42", total: 199 }, // deeply frozen; mutate via StatePatch
+  ctx: { db, mailer },                  // returned by PipeServer's ctx() factory
+  logger,                               // child logger bound to workflow, step, and run IDs
+  attempt: 1,                           // 1-based semantic retry() attempt in this visit
+  infraAttempt: 1,                      // 1-based uncaught-error retry under retryPolicy
+  visit: 1,                             // 1-based total visits to this step in the run
+  signalName: null,                     // waking signal name, or null
+  signalData: undefined,                // waking signal payload, or undefined
+  timedOutSignal: null,                 // timed-out signal name on onTimeout retry/goto, or null
+  signal: abortController.signal,       // AbortSignal for cancel, timeout, shutdown, or lease loss
+  recordMetrics(metrics) {},            // merges StepMetrics into the current attempt
+  next, done, goto, retry, waitFor, sleep,
 }
 
-export interface StepDecideContext<
-  TState extends Record<string, unknown>,
-  TAppCtx,
-  TOutput,
-  TStepId extends string,
-> extends StepRunContext<TState, TAppCtx, TStepId> {
-  readonly output: TOutput
-}
+// StepDecideContext adds the return value (or validated output) of run():
+// { ...args, output: { score: 0.12, flagged: false } }
 ```
 
 | Property / Method | Description |
 | --- | --- |
-| `runId`, `workflowId`, `externalKey`, `stepId` | Identifiers for the active run and current step. |
-| `state` | Immer-frozen, [`DeepReadonly`](/docs/reference/workflows/#utility-types) workflow state. |
+| `runId`, `workflowId`, `externalKey`, `stepId` | Identifiers for the active run and current step (`externalKey` is `string \| null`). |
+| `state` | Immer-frozen, deeply read-only workflow state. Direct mutation throws a `TypeError`. |
 | `ctx` | Per-step application context returned by [`PipeServer`'s `ctx()` factory](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo). |
 | `logger` | Scoped `@we-are-singular/logger` child bound with `workflowId` (module), `stepId` (context), and `{ runId, externalKey, attempt, visit }`. Never logs `state`. |
 | `attempt` | 1-based semantic retry attempt within the current visit. |
@@ -137,15 +153,12 @@ export interface StepDecideContext<
 Controls automatic infrastructure retries for uncaught retriable errors and `step_timeout` (never triggered for [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) or semantic [`retry()`](/docs/reference/directives/#stephelpers)).
 
 ```ts
-export interface StepRetryPolicy {
-  /** Total attempts including the initial run (1 disables automatic retries). */
-  readonly maximumAttempts: number
-  /** Initial backoff delay in milliseconds (default: 1_000). */
-  readonly initialIntervalMs?: number
-  /** Exponential multiplier between retries (default: 2). */
-  readonly backoffCoefficient?: number
-  /** Cap on backoff delay in milliseconds (default: 60_000). */
-  readonly maximumIntervalMs?: number
+// Example step retryPolicy config (1s -> 2s -> 4s, capped at 30s)
+const retryPolicy = {
+  maximumAttempts: 4,     // total attempts including initial run (1 disables retries)
+  initialIntervalMs: 1000, // default: 1_000
+  backoffCoefficient: 2,   // default: 2
+  maximumIntervalMs: 30_000, // default: 60_000
 }
 ```
 
@@ -158,7 +171,7 @@ Math.max(0, Math.min(maximumIntervalMs, Math.round(initialIntervalMs * backoffCo
 ### `DEFAULT_STEP_RETRY_POLICY`
 
 ```ts
-export const DEFAULT_STEP_RETRY_POLICY: Required<StepRetryPolicy> = {
+const DEFAULT_STEP_RETRY_POLICY = {
   maximumAttempts: 1,
   initialIntervalMs: 1_000,
   backoffCoefficient: 2,
