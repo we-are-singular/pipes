@@ -91,10 +91,9 @@ export interface TestPipeServer<TAppCtx = Record<string, never>> {
 
   waitFor(
     runId: string,
-    condition: (run: PipeRun) => boolean,
+    target: RunStatus | ((run: PipeRun) => boolean),
     options?: WaitOptions
   ): Promise<PipeRun>
-  waitForWait(runId: string, options?: WaitOptions): Promise<PipeRun>
   waitForEnd(runId: string, options?: WaitOptions): Promise<PipeRun>
 
   hooksOf<K extends PipeHookName>(name: K): readonly HookEvent<K>[]
@@ -124,12 +123,11 @@ export interface TestPipeServer<TAppCtx = Record<string, never>> {
 | `signal` | `(runId, name, data?, options?: SignalOptions) => Promise<SignalReceipt>` | Delegates to `client.signal(...)`. |
 | `cancel` | `(runId) => Promise<PipeRun>` | Delegates to `client.cancel(runId)`. |
 | `retry` | `(runId, options?: RetryOptions) => Promise<PipeRun>` | Delegates to `client.retry(runId, options)`. |
-| `waitFor` | `(runId, condition, options?: WaitOptions) => Promise<PipeRun>` | Polls `client.getRun(runId)` every `25` ms until `condition(run)` returns `true`. Default `timeoutMs: 10_000`. |
-| `waitForWait` | `(runId, options?: WaitOptions) => Promise<PipeRun>` | Shorthand for `waitFor(runId, run => run.status === "waiting", options)`. |
+| `waitFor` | `(runId, target, options?: WaitOptions) => Promise<PipeRun>` | Polls `client.getRun(runId)` every `25` ms until `target` matches — pass any `RunStatus` string (for example `"waiting"` or `"sleeping"`) or a predicate `(run: PipeRun) => boolean`. Default `timeoutMs: 10_000`. |
 | `waitForEnd` | `(runId, options?: WaitOptions) => Promise<PipeRun>` | Calls `client.waitForRun(runId, { timeoutMs: options?.timeoutMs ?? 10_000, pollIntervalMs: 25 })`, resolving once status is `"completed"`, `"failed"`, or `"canceled"`. |
 | `hooksOf` | `<K extends PipeHookName>(name: K) => readonly HookEvent<K>[]` | Returns every delivery of hook `name` recorded so far, oldest first, with narrowed `args` tuple typing. |
 | `waitForHook` | `<K extends PipeHookName>(name: K, options?: HookWaitOptions) => Promise<HookEvent<K>>` | Resolves immediately with the first recorded delivery of `name` with `index >= after`, or waits for the next matching delivery. Default `after: 0`, `timeoutMs: 5_000`. |
-| `stop` | `() => Promise<void>` | Stops the underlying `PipeServer` and rejects pending `waitForHook()` promises so tests fail fast instead of hanging. Always call in `afterEach` or `try ... finally`. |
+| `stop` | `() => Promise<void>` | Stops the underlying `PipeServer` and rejects pending `waitForHook()` promises so tests fail fast instead of hanging. Always call in `afterEach`, `afterAll`, or `try ... finally`. Waits up to ~1s for OpenWorkflow's background schedule loop even when idle; share one server in `beforeAll`/`afterAll` for faster suites (see [Faster suites with a shared server](/docs/testing/#faster-suites-with-a-shared-server)). |
 
 ## Helper types
 
@@ -164,11 +162,11 @@ Pass `after: test.events.length` before starting a second phase of a test so `wa
 
 | Helper | Trigger | Error type & details |
 | --- | --- | --- |
-| `waitFor` / `waitForWait` | Condition not met before `timeoutMs` | Throws [`PipeError`](/docs/reference/errors/#pipeerror) (`code: "run_wait_timeout"`, `details: { runId, timeoutMs, status, currentStep }`). |
+| `waitFor` | Target status or predicate not met before `timeoutMs` | Throws [`PipeError`](/docs/reference/errors/#pipeerror) (`code: "run_wait_timeout"`, `details: { runId, timeoutMs, status, currentStep }`). |
 | `waitForEnd` | Run not terminal before `timeoutMs` | Throws `PipeError` (`code: "run_wait_timeout"`, `details: { runId, timeoutMs, status }`). |
 | `waitForHook` | Hook not delivered before `timeoutMs` | Rejects with standard `Error`: `Hook "<name>" was not delivered within <timeoutMs>ms.` |
 | `waitForHook` (during `stop()`) | Server stops while waiter is pending | Rejects with standard `Error`: `Test server stopped before hook "<name>" was delivered.` |
 
 <Aside type="caution" title="Do not enable fake timers with TestPipeServer waiters">
-  `waitFor`, `waitForWait`, `waitForEnd`, `waitForHook`, and the worker polling loop rely on real `setTimeout` timers. Enabling `vi.useFakeTimers()` in tests that await these helpers deadlocks polling and worker wakeups. Use short real durations (for example, `sleep(50)` or `timeoutMs: 100`) instead.
+  `waitFor`, `waitForEnd`, `waitForHook`, and the worker polling loop rely on real `setTimeout` timers. Enabling `vi.useFakeTimers()` in tests that await these helpers deadlocks polling and worker wakeups. Use short real durations (for example, `sleep(50)` or `timeoutMs: 100`) instead.
 </Aside>

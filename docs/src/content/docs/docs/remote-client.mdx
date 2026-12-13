@@ -83,7 +83,11 @@ try {
 
 ## Bounded `waitForRun()` deadlines
 
-`client.waitForRun(runId, { timeoutMs?, pollIntervalMs? })` polls `getRun(runId)` until `run.status` is terminal (`completed`, `failed`, or `canceled`), defaulting to `timeoutMs: 300_000` (5 minutes) and `pollIntervalMs: 100` (see [`WaitForRunOptions`](/docs/reference/pipe-client/)).
+`client.waitForRun(runId, { timeoutMs?, pollIntervalMs?, until? })` polls `getRun(runId)` until `until(run)` returns `true`—or, when `until` is omitted, until `run.status` is terminal (`completed`, `failed`, or `canceled`). Defaults are `timeoutMs: 300_000` (5 minutes) and `pollIntervalMs: 100` (see [`WaitForRunOptions`](/docs/reference/pipe-client/)).
+
+```ts
+const parked = await client.waitForRun(run.id, { until: r => r.status === "waiting" })
+```
 
 - **Per-poll clamping:** Each HTTP `GET /runs/:runId` timeout clamps to `min(remainingMs, clientTimeoutMs)` so a hung socket never exceeds `timeoutMs`.
 - **Zero/negative timeout:** `timeoutMs <= 0` runs one bounded `getRun()` check before throwing [`run_wait_timeout`](/docs/reference/errors/).

@@ -41,7 +41,7 @@ export interface PipeClient {
 | `signal(runId, name, data?, options?)` | [`SignalReceipt`](#option-and-return-types) | Buffers durably, attempts immediate delivery for up to `200 ms`, and returns `status: "delivered"` (`delivered: true`) if the run woke immediately; otherwise leaves it `"pending"` (`delivered: false`). Throws `run_finished` (`410`) on terminal runs, except idempotent replays of an already-recorded key (which return the original outcome with `duplicate: true`; differing content throws `409 idempotency_conflict`). |
 | `cancel(runId)` | [`PipeRun`](/docs/reference/models/#piperun) | Durably transitions an active run to `"canceled"`, notifies active workers (locally and over PostgreSQL `LISTEN`/`NOTIFY` when enabled), and emits [`"workflow:cancel"`](/docs/reference/hooks/#split-node-cancel-behavior). Idempotent if already `"canceled"`; throws `run_finished` (`409`) if `"completed"` or `"failed"`. |
 | `retry(runId, options?)` | [`PipeRun`](/docs/reference/models/#piperun) | Creates a new run with `retriedFromRunId: runId`, cloning `source.state` (optionally patched) and `source.externalKey` from a `"failed"` or `"canceled"` run (throws `409 run_not_retryable` for active or `"completed"` runs). In-process, omitting `startAt` defaults to `source.currentStep` (`startAt: null` starts from `steps[0]`). |
-| `waitForRun(runId, options?)` | [`PipeRun`](/docs/reference/models/#piperun) | Polls until `status` is `"completed"`, `"failed"`, or `"canceled"`. Throws [`PipeError`](/docs/reference/errors/#pipeerror) (`run_wait_timeout`, `details: { runId, timeoutMs, status }`) when the deadline expires. |
+| `waitForRun(runId, options?)` | [`PipeRun`](/docs/reference/models/#piperun) | Polls until `options.until(run)` returns `true`, or until `status` is `"completed"`, `"failed"`, or `"canceled"` when `until` is omitted. Throws [`PipeError`](/docs/reference/errors/#pipeerror) (`run_wait_timeout`, `details: { runId, timeoutMs, status }`) when the deadline expires. |
 
 <Aside type="caution" title="Important trigger, signal, and retry caveats">
   - **Untyped `trigger()` state:** `TriggerOptions.state` is `Record<string, unknown>` (not narrowed per `workflowId` at compile time) and validated at runtime against `workflow.state`.
@@ -129,7 +129,15 @@ export interface WaitForRunOptions {
   readonly timeoutMs?: number
   /** How often to re-read the run in milliseconds (default: 100). */
   readonly pollIntervalMs?: number
+  /** Custom stop predicate; when omitted, waits for a terminal status ("completed", "failed", or "canceled"). */
+  readonly until?: (run: PipeRun) => boolean
 }
+```
+
+`until` works identically on both `PipeClient.waitForRun` and `createHttpPipeClient.waitForRun`:
+
+```ts
+const parked = await client.waitForRun(run.id, { until: r => r.status === "waiting" })
 ```
 
 ## `openPipeClient`

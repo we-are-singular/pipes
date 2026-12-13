@@ -99,7 +99,7 @@ const escalate = expenseFlow.step("escalate", {
 Why check `signalName` instead of `if (!signalData)`?
 
 - [`client.signal()`](/docs/reference/pipe-client/) defaults omitted `data` to `null`. Checking `if (!signalData)` loops forever on `null`, `false`, `0`, or `""` payloads.
-- [`StepRunContext`](/docs/reference/workflows-and-steps/) types `signalData` as `unknown` because one step can handle multiple signal names. Check `signalName` and parse `signalData` with your schema.
+- [`StepRunContext`](/docs/reference/workflows-and-steps/) types `signalData` as `unknown` because one step can handle multiple signal names. When a schema is declared under `workflow({ signals })` or `step({ signals })`, Pipes already validates the payload before waking the step—so handlers that check `signalName` can safely narrow `signalData` (for example, `signalData as ManagerDecision`) without mandatory double-parsing, or call `Schema.parse(signalData)` if you prefer runtime narrowing.
 
 Schema lookup order on resume:
 
@@ -186,42 +186,39 @@ See [Webhooks & wait timeouts](/docs/cookbook/webhooks-and-timeouts/) for a comp
 
 ### Reading signal data in the resumed step
 
-Without `goto`, the parked step re-runs with `attempt = 1`, `infraAttempt = 1`, `signalName`, and `signalData`. Both fields clear on the next transition—persist values later steps need into `state` via `next({ ... })` or `patch`.
+Without `goto`, the parked step re-runs with `attempt = 1`, `infraAttempt = 1`, `signalName`, and `signalData`, while `run.stepVisits[stepId]` remains `1`. A `waitFor()` + `signal()` cycle persists two [`StepAttemptRecord`](/docs/reference/models/) rows in `listSteps()`: the first row records `status: "waiting"` and `directive: "wait"` when parking, and the second records `status: "succeeded"` (or the resumed outcome) on resume. Both `signalName` and `signalData` clear on the next transition—persist values later steps need into `state` via `next({ ... })` or `patch`.
 
 ## Handling wait timeouts (`onTimeout`)
 
 | `onTimeout` policy | Outcome | State-machine behavior |
 | --- | --- | --- |
 | **`"fail"` (default)** | `wait_timeout` | Fails the run with [`wait_timeout`](/docs/reference/errors/) and marks the attempt failed. |
-| **`"retry"`** | `wait_timeout` | Resumes the **same** step with `attempt = 1`, unchanged `visit`, `signalName = null`, `signalData = undefined`. Counts against `maxTransitions`. |
-| **`{ goto: stepId }`** | `wait_timeout` | Jumps to `stepId`, incrementing `visit` and enforcing `maxVisits` and `maxTransitions`. |
+| **`"retry"`** | `wait_timeout` | Resumes the **same** step with `attempt = 1`, unchanged `visit`, `signalName = null`, `signalData = undefined`, and `timedOutSignal` set to the timed-out signal name. Counts against `maxTransitions`. |
+| **`{ goto: stepId }`** | `wait_timeout` | Jumps to `stepId` with `timedOutSignal` set to the timed-out signal name, incrementing `visit` and enforcing `maxVisits` and `maxTransitions`. |
 
-Because `onTimeout: "retry"` leaves `visit` unchanged and resets `attempt = 1`, track reminder counts in `state` via `waitFor(name, { patch })`:
+[`StepRunContext.timedOutSignal`](/docs/reference/workflows-and-steps/) (`string | null`) is `null` on initial entry, normal transitions, and after a real signal arrives, and is set to the timed-out signal name when `onTimeout: "retry"` or `onTimeout: { goto }` fires. That lets single-wait `onTimeout: "retry"` steps branch directly on timeout without synthetic state flags:
 
 ```ts
 const awaitApproval = flow.step("await_approval", {
-  run: async ({ state, ctx, signalName, signalData, waitFor, next, done }) => {
-    if (signalName === "manager_decision") {
+  run: ({ signalName, signalData, timedOutSignal, waitFor, next, done }) => {
+    if (signalName === "approval") {
       const decision = ManagerDecision.parse(signalData)
       return decision.approved ? next({ approved: true }) : done({ approved: false })
     }
 
-    if (state.remindersSent >= 2) {
-      return done({ approved: false, reviewerNote: "Timed out after 2 reminders" })
+    if (timedOutSignal === "approval") {
+      return done({ approved: false, reviewerNote: "Timed out waiting for approval" })
     }
 
-    if (state.remindersSent > 0) {
-      await ctx.sendReminder(state.ticketId, state.remindersSent)
-    }
-
-    return waitFor("manager_decision", {
+    return waitFor("approval", {
       timeoutMs: 24 * 60 * 60 * 1000,
       onTimeout: "retry",
-      patch: { remindersSent: state.remindersSent + 1 },
     })
   },
 })
 ```
+
+When sending multiple reminders across repeated `onTimeout: "retry"` cycles (where `visit` stays unchanged and `attempt` resets to `1`), combine `timedOutSignal` with a reminder counter patched onto `state` via `waitFor(name, { patch })`.
 
 ## Durable timers with `sleep()` and cancellation
 

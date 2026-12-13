@@ -18,7 +18,7 @@ import { Aside, Badge, Steps } from "@astrojs/starlight/components"
 ```text
   enrich (Promise.all fan-out) ──▶ awaitWebhook ──▶ cooldown (sleep) ──▶ finalize (done)
                                      │       ▲
-                      1st SLA timeout│       │onTimeout: "retry" (reminderSent marker)
+                      1st SLA timeout│       │onTimeout: "retry" (timedOutSignal)
                                      ▼       │
                                   sendReminder
                                      │
@@ -33,7 +33,7 @@ Self-contained single-file recipe running on SQLite `":memory:"` using Node 26's
 
 - **In-step parallel fan-out:** run concurrent fraud and inventory checks with `Promise.all` bound to `signal` (`AbortSignal`), rolling both into [`recordMetrics()`](/docs/reference/workflows-and-steps/).
 - **Inbound HMAC webhook handler:** verify `x-vendor-signature` against raw wire bytes, validate JSON at the HTTP edge for `400` rejection, resolve the run by `externalKey`, and pass `x-vendor-delivery-id` as `idempotencyKey` to [`client.signal()`](/docs/reference/pipe-client/).
-- **SLA reminders and escalation:** park on [`waitFor("vendor_webhook", { timeoutMs, onTimeout: "retry", patch: { reminderSent: true } })`](/docs/reference/directives/), send a reminder when the first window expires, and escalate via `onTimeout: { goto: "escalate" }` if the second window expires.
+- **SLA reminders and escalation:** park on [`waitFor("vendor_webhook", { timeoutMs, onTimeout: "retry" })`](/docs/reference/directives/), check `timedOutSignal === "vendor_webhook"` to send a reminder when the first window expires, and escalate via `onTimeout: { goto: "escalate" }` if the second window expires.
 - **Durable cooldown delay:** park at zero worker slots with [`sleep(durationMs)`](/docs/reference/directives/) before advancing automatically to `finalize`.
 - **Non-blocking live notifications:** subscribe to `step:transition`, `wait:timeout`, and `workflow:fail` via [`PipeHooks`](/docs/reference/hooks/) on [`PipeServer`](/docs/reference/pipe-server/) without stalling step commits.
 
@@ -69,7 +69,6 @@ const OrderState = z.object({
   fraudScore: z.number().optional(),
   vendorJobId: z.string().optional(),
   verificationRef: z.string().optional(),
-  reminderSent: z.boolean().default(false),
   status: z
     .enum(["received", "awaiting_webhook", "reminded", "verified", "cooling_down", "fulfilled", "escalated"])
     .default("received"),
@@ -116,27 +115,27 @@ const enrich = fulfillment.step("enrich", {
 })
 
 const awaitWebhook = fulfillment.step("awaitWebhook", {
-  run: async ({ state, signalName, signalData, ctx, signal, waitFor, next }) => {
+  run: async ({ state, signalName, signalData, timedOutSignal, ctx, signal, waitFor, next }) => {
     if (signalName === "vendor_webhook") {
       const event = VendorWebhook.parse(signalData)
       return next({ status: "verified", verificationRef: event.verificationRef })
     }
 
-    if (!state.reminderSent) {
-      // `onTimeout: "retry"` resumes this step with `signalName === null` and `attempt === 1`.
-      // Patching an explicit state marker tells the next execution that the first SLA window elapsed.
+    if (timedOutSignal === "vendor_webhook") {
+      await ctx.sendReminder(state.orderId, state.vendorJobId ?? "unknown", signal)
       return waitFor("vendor_webhook", {
-        timeoutMs: state.firstSlaMs,
-        onTimeout: "retry",
-        patch: { status: "awaiting_webhook", reminderSent: true },
+        timeoutMs: state.finalSlaMs,
+        onTimeout: { goto: "escalate" },
+        patch: { status: "reminded" },
       })
     }
 
-    await ctx.sendReminder(state.orderId, state.vendorJobId ?? "unknown", signal)
+    // First entry (`timedOutSignal === null`): park for the initial SLA window.
+    // `onTimeout: "retry"` re-enters this step with `timedOutSignal === "vendor_webhook"`.
     return waitFor("vendor_webhook", {
-      timeoutMs: state.finalSlaMs,
-      onTimeout: { goto: "escalate" },
-      patch: { status: "reminded" },
+      timeoutMs: state.firstSlaMs,
+      onTimeout: "retry",
+      patch: { status: "awaiting_webhook" },
     })
   },
 })
@@ -355,7 +354,7 @@ hooks captured -> 15 non-blocking events
 <Steps>
 1. **Raw-body HMAC, then edge validation.** `handleVendorWebhook` hashes `await request.text()` before parsing JSON and validates with `VendorWebhook.safeParse(body)` prior to [`client.signal()`](/docs/reference/pipe-client/), returning HTTP `400` to malformed callers instead of waking the worker and failing the run with [`signal_validation_failed`](/docs/reference/errors/).
 2. **Idempotent webhook delivery.** Forwarding `x-vendor-delivery-id` as `idempotencyKey` makes vendor retries safe: replays return a [`SignalReceipt`](/docs/reference/pipe-client/) with `{ duplicate: true }`, while reusing a delivery ID with a different body throws `409` [`idempotency_conflict`](/docs/reference/errors/).
-3. **Explicit state marker for `onTimeout: "retry"`.** When [`waitFor()`](/docs/reference/directives/) times out with `onTimeout: "retry"`, Pipes resumes the step with `signalName === null` and `attempt === 1`. Patching `{ reminderSent: true }` on the first `waitFor()` tells the resumed step to send the reminder and arm `onTimeout: { goto: "escalate" }` instead of looping.
+3. **Detecting wait timeouts with `timedOutSignal`.** When [`waitFor()`](/docs/reference/directives/) times out with `onTimeout: "retry"` (or `onTimeout: { goto }`), Pipes sets `timedOutSignal` on [`StepRunContext`](/docs/reference/workflows-and-steps/) to the timed-out signal name (`null` on initial entry, normal hops, and after a real signal arrives). Checking `timedOutSignal === "vendor_webhook"` triggers the reminder and arms `onTimeout: { goto: "escalate" }` without adding a synthetic state flag.
 4. **Zero-slot delays with [`sleep()`](/docs/reference/directives/).** `cooldown` releases the worker slot while `"sleeping"` and advances automatically to `finalize`. `finalize` returns [`done()`](/docs/reference/directives/) so completed orders never fall through to `escalate`.
 5. **In-step `Promise.all` fan-out.** Steps run sequentially, while any single step can fan out concurrent I/O via `Promise.all([...])`. Pass `signal` to every branch so cancellation or `step.timeoutMs` aborts all calls together.
 6. **Non-blocking [`PipeHooks`](/docs/reference/hooks/).** Pipes awaits promises returned by hook handlers before committing the next transition. Fire-and-forget async I/O (`void pushNotification(...).catch(...)`) keeps SSE/Slack latency off the workflow critical path.

@@ -88,7 +88,7 @@ Every `PipeError` and [`RunError`](/docs/reference/models/#piperun) produced by 
 | `run_finished` | `410` (signal) / `409` (cancel) | `PipeClient` | Signal sent to a terminal run (`410`), or cancel called on a `"completed"` or `"failed"` run (`409`). |
 | `run_not_retryable` | `409` | `PipeClient` | `retry()` called on an active or `"completed"` run. |
 | `signal_invalid` | `400` | `PipeClient` | Signal payload or patch is not JSON-serializable. |
-| `run_wait_timeout` | — | `PipeClient` / [`createHttpPipeClient`](/docs/reference/pipe-client/#createhttppipeclient) / [`pipes/testing`](/docs/reference/testing/#timeout-and-error-semantics) | `waitForRun()`, `waitFor()`, `waitForWait()`, or `waitForEnd()` exceeded `timeoutMs`. |
+| `run_wait_timeout` | — | `PipeClient` / [`createHttpPipeClient`](/docs/reference/pipe-client/#createhttppipeclient) / [`pipes/testing`](/docs/reference/testing/#timeout-and-error-semantics) | `waitForRun()`, `waitFor()`, or `waitForEnd()` exceeded `timeoutMs`. |
 | `api_timeout` | — | `createHttpPipeClient` | HTTP request exceeded [`HttpPipeClientOptions.timeoutMs`](/docs/reference/pipe-client/#createhttppipeclient) (`details: { timeoutMs }`). |
 | `api_unreachable` | — | `createHttpPipeClient` | Network or DNS failure prevented reaching `baseUrl`. |
 | `api_error` | *(upstream status)* | `createHttpPipeClient` | Non-envelope HTTP error response or unparseable JSON body from server or proxy. |

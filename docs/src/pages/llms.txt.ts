@@ -40,7 +40,9 @@ export async function GET({ site }: APIContext): Promise<Response> {
   }).join("\n\n")
 
   const optionalSection =
-    optionalEntries.length > 0 ? `\n\n## Optional\n\n${optionalEntries.map(formatEntry).join("\n")}` : ""
+    optionalEntries.length > 0
+      ? `\n\n## Optional (${optionalEntries.length} pages)\n\n${optionalEntries.map(formatEntry).join("\n")}`
+      : ""
 
   const content = `# ${siteMeta.name}
 

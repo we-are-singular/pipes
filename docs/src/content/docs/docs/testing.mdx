@@ -107,7 +107,43 @@ describe("support-triage workflow", () => {
   `testServer.trigger(workflowId, state, options?)` accepts `state` as the **second positional argument** and returns [`PipeRun`](/docs/reference/models/) directly. [`PipeClient.trigger(workflowId, { state, ... })`](/docs/reference/pipe-client/) wraps `state` in an options object and returns `{ run, created }`.
 </Aside>
 
-Key `TestPipeServer` helpers: `trigger`, `signal`, `cancel`, `retry`, `waitFor` / `waitForWait` / `waitForEnd` (10s default timeout), `events`, `hooksOf(name)`, `waitForHook(name, { after?, timeoutMs? })` (5s default timeout; rejects with a plain `Error`—not [`PipeError`](/docs/reference/errors/)—on timeout or `stop()`), and `stop()`. See [Testing harness reference](/docs/reference/testing/) for full signatures.
+Key `TestPipeServer` helpers: `trigger`, `signal`, `cancel`, `retry`, `waitFor` / `waitForEnd` (10s default timeout), `events`, `hooksOf(name)`, `waitForHook(name, { after?, timeoutMs? })` (5s default timeout; rejects with a plain `Error`—not [`PipeError`](/docs/reference/errors/)—on timeout or `stop()`), and `stop()`. See [Testing harness reference](/docs/reference/testing/) for full signatures.
+
+### Faster suites with a shared server
+
+`createTestServer().stop()` waits up to ~1 second for OpenWorkflow's background schedule loop even when the server is idle. For larger suites, share one server across a `describe` block with `beforeAll`/`afterAll` and reset mutable fake stubs behind `ctx()` in `beforeEach`:
+
+```ts
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
+import { createTestServer, type TestPipeServer } from "@we-are-singular/pipes/testing"
+
+describe("support-triage (shared server)", () => {
+  let reviewStub: (draft: string) => Promise<{ ok: boolean; reason: string }>
+  let testServer: TestPipeServer<AppCtx>
+
+  beforeAll(async () => {
+    testServer = await createTestServer({
+      workflows: [supportTriageWorkflow],
+      ctx: () => ({ review: draft => reviewStub(draft) }),
+    })
+  })
+
+  beforeEach(() => {
+    reviewStub = async () => ({ ok: true, reason: "" })
+  })
+
+  afterAll(async () => {
+    await testServer.stop()
+  })
+
+  it("completes with the active stub", async () => {
+    const run = await testServer.trigger("support-triage", { id: "t-1" })
+    expect((await testServer.waitForEnd(run.id)).status).toBe("completed")
+  })
+})
+```
+
+When reusing a server across tests, use unique `externalKey`/`idempotencyKey` values per test and pass `{ after: testServer.events.length }` to `waitForHook()`.
 
 <Aside type="caution" title="Do not use fake timers with createTestServer">
   `TestPipeServer` and Pipes' worker loop rely on real Node timers (`setTimeout` / `setInterval`). Never call `vi.useFakeTimers()` in tests using `createTestServer`. Pass short `timeoutMs` or `delayMs` values (`50`–`150ms`) in fixtures instead. For **early buffered signals** (`signal()` before `waitFor()` parks), keep `waitForEnd` timeouts at `1_500ms` or higher so the 1-second sweeper has margin to wake the wait.
@@ -115,7 +151,7 @@ Key `TestPipeServer` helpers: `trigger`, `signal`, `cancel`, `retry`, `waitFor` 
 
 ## Testing `waitFor`, signals, and hooks
 
-Use `waitForWait()` and `waitForHook()` to assert pause/resume sequences deterministically:
+Use `waitFor(run.id, "waiting")` and `waitForHook()` to assert pause/resume sequences deterministically:
 
 ```ts
 it("parks on specialist_help and resumes with validated advice", async () => {
@@ -124,7 +160,7 @@ it("parks on specialist_help and resumes with validated advice", async () => {
   })
 
   const run = await testServer.trigger("manual-approval", { ticketId: "t-7" })
-  const parked = await testServer.waitForWait(run.id)
+  const parked = await testServer.waitFor(run.id, "waiting")
 
   expect(parked.waiting?.signal).toBe("specialist_help")
 
@@ -145,7 +181,7 @@ To await a *second* occurrence of the same hook (such as a second `step:after` a
 ## Testing `ctx()` disposal and restarts
 
 - **Cooperative cancellation & `ctx()` disposal:** Pass a `ctx({ signal })` factory with `[Symbol.asyncDispose]()`, await `waitForHook("step:before")`, call `await testServer.cancel(run.id)`, and assert both `signal.aborted` and disposal ran.
-- **Restart persistence:** Pass a temporary file path to `createTestServer({ workflows, database: dbPath })`, await `waitForWait`, call `await first.stop()`, open a second `createTestServer` on `dbPath`, send the signal, and assert `waitForEnd` completes.
+- **Restart persistence:** Pass a temporary file path to `createTestServer({ workflows, database: dbPath })`, await `waitFor(run.id, "waiting")`, call `await first.stop()`, open a second `createTestServer` on `dbPath`, send the signal, and assert `waitForEnd` completes.
 
 See [Testing durable workflows](/docs/cookbook/testing-workflows/) for complete Vitest suites covering both patterns.
 

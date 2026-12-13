@@ -14,7 +14,7 @@ import { Badge, Steps } from "@astrojs/starlight/components"
   </div>
 </div>
 
-[`createTestServer()`](/docs/reference/testing/) wraps a real [`PipeServer`](/docs/reference/pipe-server/) on SQLite `":memory:"` with silent logging, automatic [`PipeHooks`](/docs/reference/hooks/) recording from `server:ready` onward, and deterministic polling helpers (`waitFor`, `waitForWait`, `waitForEnd`, `waitForHook`).
+[`createTestServer()`](/docs/reference/testing/) wraps a real [`PipeServer`](/docs/reference/pipe-server/) on SQLite `":memory:"` with silent logging, automatic [`PipeHooks`](/docs/reference/hooks/) recording from `server:ready` onward, and deterministic polling helpers (`waitFor`, `waitForEnd`, `waitForHook`).
 
 ## Goal
 
@@ -180,7 +180,7 @@ describe("article-review workflow", () => {
     harness = await createTestServer({ workflows: [articleWorkflow], ctx: fake.ctx })
 
     const run = await harness.trigger("article-review", { topic: "Durable signals" })
-    const firstPark = await harness.waitForWait(run.id)
+    const firstPark = await harness.waitFor(run.id, "waiting")
     expect(firstPark.currentStep).toBe("review")
     expect(firstPark.waiting?.signal).toBe("approval")
 
@@ -267,13 +267,13 @@ describe("article-review workflow", () => {
     const fast = createFakeWriter()
     harness = await createTestServer({ workflows: [articleWorkflow], ctx: fast.ctx })
     const initial = await harness.trigger("article-review", { topic: "Cancelable" })
-    await harness.waitForWait(initial.id)
+    await harness.waitFor(initial.id, "waiting")
     await harness.cancel(initial.id)
 
     const retried = await harness.retry(initial.id)
     expect(retried.id).not.toBe(initial.id)
     expect(retried.retriedFromRunId).toBe(initial.id)
-    await harness.waitForWait(retried.id)
+    await harness.waitFor(retried.id, "waiting")
     await harness.signal(retried.id, "approval", { reviewer: "ada", approved: true })
     expect((await harness.waitForEnd(retried.id)).status).toBe("completed")
     expect(fast.openSessions).toBe(0)
@@ -287,7 +287,7 @@ describe("article-review workflow", () => {
 
     harness = await createTestServer({ database, workflows: [articleWorkflow], ctx: fake.ctx })
     const run = await harness.trigger("article-review", { topic: "Restart durability" })
-    await harness.waitForWait(run.id)
+    await harness.waitFor(run.id, "waiting")
     await harness.stop()
 
     // Reopen the same SQLite file on a fresh server instance and resume the parked run
@@ -362,6 +362,92 @@ describe("spec contracts and in-memory PipeApi", () => {
         body: JSON.stringify({ state: { ok: false } }),
       })
       expect(triggered.status).toBe(201)
+    } finally {
+      await harness.stop()
+    }
+  })
+})
+```
+
+### Authenticated HTTP control plane & remote client
+
+Bind [`PipeApi`](/docs/reference/pipe-api/) on an ephemeral port (`port: 0`) with bearer auth and drive the full control-plane lifecycle through [`createHttpPipeClient`](/docs/reference/pipe-client/):
+
+```ts title="tests/http-control-plane.test.ts"
+import { describe, expect, it } from "vitest"
+import { z } from "zod"
+import { createHttpPipeClient, createPipes, PipeError } from "@we-are-singular/pipes"
+import { createTestServer } from "@we-are-singular/pipes/testing"
+
+const OrderState = z.object({
+  orderId: z.string(),
+  approved: z.boolean().default(false),
+})
+
+const ApprovalPayload = z.object({ approved: z.boolean() })
+
+const pipes = createPipes()
+const orderSpec = pipes.workflow({
+  id: "order-approval",
+  state: OrderState,
+  steps: ["approve", "complete"] as const,
+  signals: { approval: ApprovalPayload },
+})
+
+const orderWorkflow = orderSpec.build([
+  orderSpec.step("approve", {
+    run: ({ signalName, signalData, waitFor, next }) => {
+      if (signalName !== "approval") return waitFor("approval")
+      const { approved } = ApprovalPayload.parse(signalData)
+      return next({ approved })
+    },
+  }),
+  orderSpec.step("complete", {
+    run: ({ done }) => done(),
+  }),
+])
+
+describe("authenticated HTTP control plane", () => {
+  it("enforces bearer auth and drives signal, listSteps, and cancel over HTTP", async () => {
+    const token = "test-bearer-secret"
+    const harness = await createTestServer({
+      workflows: [orderWorkflow],
+      http: { port: 0, auth: { type: "bearer", token } },
+    })
+
+    try {
+      const baseUrl = harness.server.address!.url
+
+      // 1. Unauthenticated requests fail closed with a 401 PipeError
+      const unauthClient = createHttpPipeClient({ baseUrl })
+      const authError = await unauthClient.listWorkflows().catch(error => error)
+      expect(authError).toBeInstanceOf(PipeError)
+      expect(authError).toMatchObject({ code: "unauthorized", status: 401 })
+
+      // 2. Authenticated client triggers, waits for parked state, signals, and inspects steps
+      const client = createHttpPipeClient({ baseUrl, token })
+      const { run } = await client.trigger("order-approval", { state: { orderId: "ord-1" } })
+
+      const parked = await client.waitForRun(run.id, { until: r => r.status === "waiting" })
+      expect(parked.waiting?.signal).toBe("approval")
+
+      await client.signal(run.id, "approval", { approved: true })
+      const finished = await client.waitForRun(run.id)
+      expect(finished.status).toBe("completed")
+      expect(finished.state.approved).toBe(true)
+
+      const steps = await client.listSteps(run.id)
+      expect(steps.data.map(s => `${s.stepId}:${s.status}`)).toEqual([
+        "approve:waiting",
+        "approve:succeeded",
+        "complete:succeeded",
+      ])
+
+      // 3. Cancel a parked run over HTTP
+      const { run: toCancel } = await client.trigger("order-approval", { state: { orderId: "ord-2" } })
+      await client.waitForRun(toCancel.id, { until: r => r.status === "waiting" })
+      const canceled = await client.cancel(toCancel.id)
+      expect(canceled.status).toBe("canceled")
     } finally {
       await harness.stop()
     }

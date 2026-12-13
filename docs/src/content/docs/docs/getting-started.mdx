@@ -31,7 +31,7 @@ npm init -y
 npm pkg set type=module
 # zod is used in this guide; valibot or arktype also work
 npm install @we-are-singular/pipes zod
-npm install --save-dev typescript
+npm install --save-dev typescript @types/node
 ```
 
   </TabItem>
@@ -43,7 +43,7 @@ cd pipes-quickstart
 pnpm init
 # zod is used in this guide; valibot or arktype also work
 pnpm add @we-are-singular/pipes zod
-pnpm add --save-dev typescript
+pnpm add --save-dev typescript @types/node
 ```
 
 Add `"type": "module"` to `package.json`.
@@ -59,13 +59,20 @@ Create `tsconfig.json`:
 {
   "compilerOptions": {
     "target": "ES2024",
+    "lib": ["ES2024", "ESNext.Disposable"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "types": ["node"],
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+    "noEmit": true,
     "strict": true,
     "skipLibCheck": true
   }
 }
 ```
+
+Using `.ts` relative specifiers with `allowImportingTsExtensions` and `rewriteRelativeImportExtensions` lets `node src/run.ts` execute directly on Node.js 26 and still compile cleanly to `.js` imports when you remove `noEmit` for `tsc` builds. `ESNext.Disposable` and `@types/node` provide types for `[Symbol.asyncDispose]()` and Node globals.
 
 ## 2. Author the workflow contract and steps
 
@@ -145,7 +152,7 @@ Key mechanics:
 Create `src/run.ts` using [`PipeServer`](/docs/reference/pipe-server/) and [`PipeClient`](/docs/reference/pipe-client/):
 
 ```ts title="src/run.ts"
-import { pipes, supportTriageWorkflow } from "./triage.js"
+import { pipes, supportTriageWorkflow } from "./triage.ts"
 
 const server = new pipes.PipeServer({
   workflows: [supportTriageWorkflow],
@@ -292,7 +299,7 @@ Add an `http` block to [`PipeServer`](/docs/reference/pipe-server/) or call `ser
 
 ```ts title="src/serve.ts"
 import { createHttpPipeClient } from "@we-are-singular/pipes"
-import { pipes, supportTriageWorkflow } from "./triage.js"
+import { pipes, supportTriageWorkflow } from "./triage.ts"
 
 const server = new pipes.PipeServer({
   workflows: [supportTriageWorkflow],
@@ -324,7 +331,7 @@ try {
 [`createHttpPipeClient`](/docs/reference/pipe-client/) implements the same [`PipeClient`](/docs/reference/pipe-client/) interface over HTTP.
 
 <Aside type="tip" title="Testing with zero boilerplate">
-  Import [`createTestServer`](/docs/reference/testing/) from `@we-are-singular/pipes/testing` for an in-memory server with silent logging and `waitForWait`, `waitForEnd`, `waitForHook`, and `hooksOf` helpers. See [Testing workflows](/docs/testing/).
+  Import [`createTestServer`](/docs/reference/testing/) from `@we-are-singular/pipes/testing` for an in-memory server with silent logging and `waitFor`, `waitForEnd`, `waitForHook`, and `hooksOf` helpers. See [Testing workflows](/docs/testing/).
 </Aside>
 
 ## Where to go next

@@ -97,8 +97,20 @@ export interface PipeCtxInfo {
 export type PipeCtxFactory<TAppCtx> = (info: PipeCtxInfo) => TAppCtx | Promise<TAppCtx>
 ```
 
-- **Per-step disposal:** If the returned `appCtx` defines `[Symbol.asyncDispose]()`, Pipes awaits it in a `finally` block after every step attempt (whether `run`/`decide` succeeded or threw). Disposal errors log as warnings and never mask the step outcome.
+- **Per-step disposal (top-level only):** Pipes awaits `[Symbol.asyncDispose]()` **only on the top-level object** returned by `ctx()`, in a `finally` block after every step attempt (whether `run`/`decide` succeeded or threw). Nested clients inside that object are not auto-disposed unless forwarded. Disposal errors log as warnings and never mask the step outcome.
 - **Factory failure handling:** Errors thrown by `ctx()` are classified through [`step.retryPolicy`](/docs/reference/workflows-and-steps/#stepretrypolicy) and [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) rules identically to errors thrown inside `step.run`. Clean up any partial resources acquired before throwing.
+
+```ts
+ctx: () => {
+  const fulfillment = createFulfillmentClient()
+  return {
+    fulfillment,
+    async [Symbol.asyncDispose]() {
+      await fulfillment.close()
+    },
+  }
+}
+```
 
 ## `DatabaseConfig`
 

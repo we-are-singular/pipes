@@ -85,10 +85,10 @@ Contract options:
 
 ## 2. Keep step handlers in `src/workflows/steps.ts`
 
-Import `expenseClaim` and shared signal schemas from `./spec.js`, implement step handlers using `ctx`, and export `expenseClaim.build([...])`. For JSX agent trees, name this file `src/workflows/steps.tsx` while keeping `spec.ts` plain `.ts`.
+Import `expenseClaim` and shared signal schemas from `./spec.ts`, implement step handlers using `ctx`, and export `expenseClaim.build([...])`. For JSX agent trees, name this file `src/workflows/steps.tsx` while keeping `spec.ts` plain `.ts`.
 
 ```ts title="src/workflows/steps.ts"
-import { ManagerDecisionSchema, expenseClaim } from "./spec.js"
+import { ManagerDecisionSchema, expenseClaim } from "./spec.ts"
 
 const verify = expenseClaim.step("verify", {
   run: ({ state, ctx }) => ctx.policyCheck(state),
@@ -121,16 +121,39 @@ const payout = expenseClaim.step("payout", {
 export const expenseClaimWorkflow = expenseClaim.build([verify, approve, payout])
 ```
 
+### Parameterizing timeouts with a workflow factory
+
+When timeouts or thresholds differ across production and tests, keep `spec.ts` static and export a factory from `steps.ts` that closes over configuration instead of storing test-only knobs in workflow `state`:
+
+```ts title="src/workflows/steps.ts"
+import { orderSpec } from "./spec.ts"
+
+export function createOrderWorkflow(config: { readonly reviewTimeoutMs?: number } = {}) {
+  const reviewTimeoutMs = config.reviewTimeoutMs ?? 24 * 60 * 60 * 1000
+  const review = orderSpec.step("review", {
+    run: ({ signalName, waitFor, next }) => {
+      if (signalName !== "manager_decision") {
+        return waitFor("manager_decision", { timeoutMs: reviewTimeoutMs })
+      }
+      return next({ approved: true })
+    },
+  })
+  return orderSpec.build([verify, review, fulfill])
+}
+```
+
+Production boots `createOrderWorkflow()`, while Vitest tests pass `createOrderWorkflow({ reviewTimeoutMs: 80 })` while `spec.ts` stays pure.
+
 ## 3. Keep external SDKs behind `src/adapters/` and `src/server.ts`
 
 Wrap third-party SDKs (agent runtimes, AI clients, payment gateways, repositories) in `src/adapters/` and inject them in `src/server.ts` through the per-step [`ctx()` factory](/docs/runtime-and-topologies/):
 
 ```ts title="src/server.ts"
 import type { DatabaseConfig } from "@we-are-singular/pipes"
-import { createPolicyClient } from "./adapters/policy.js"
-import { createPayoutGateway } from "./adapters/payout.js"
-import { pipes } from "./workflows/spec.js"
-import { expenseClaimWorkflow } from "./workflows/steps.js"
+import { createPolicyClient } from "./adapters/policy.ts"
+import { createPayoutGateway } from "./adapters/payout.ts"
+import { pipes } from "./workflows/spec.ts"
+import { expenseClaimWorkflow } from "./workflows/steps.ts"
 
 export function createClaimServer(database: DatabaseConfig, handleSignals = false) {
   return new pipes.PipeServer({
@@ -161,7 +184,7 @@ In a multi-node PostgreSQL deployment, `src/api.ts` imports only `src/workflows/
 
 ```ts title="src/api.ts"
 import { PipeApi } from "@we-are-singular/pipes"
-import { expenseClaim } from "./workflows/spec.js"
+import { expenseClaim } from "./workflows/spec.ts"
 
 const api = await PipeApi.open({
   workflows: [expenseClaim],
@@ -173,7 +196,7 @@ await api.listen({ host: "0.0.0.0", port: Number(process.env.PORT ?? 3000) })
 ```
 
 ```ts title="src/worker.ts"
-import { createClaimServer } from "./server.js"
+import { createClaimServer } from "./server.ts"
 
 const server = createClaimServer({ postgresUrl: process.env.DATABASE_URL! }, true)
 await server.start()

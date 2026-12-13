@@ -426,6 +426,7 @@ export interface StepRunContext<
   readonly visit: number
   readonly signalData: unknown
   readonly signalName: string | null
+  readonly timedOutSignal: string | null
   readonly signal: AbortSignal
   recordMetrics(metrics: StepMetrics): void
 }
@@ -450,6 +451,7 @@ export interface StepDecideContext<
 | `infraAttempt` | 1-based infrastructure retry attempt for this execution. |
 | `visit` | 1-based total visits to this step across the run. |
 | `signalData` / `signalName` | Payload and name of the signal that woke this step from [`waitFor()`](/docs/reference/directives/#stephelpers), or `undefined` / `null`. Cleared on subsequent hops. |
+| `timedOutSignal` | Name of the signal whose [`waitFor()`](/docs/reference/directives/#stephelpers) timed out with `onTimeout: "retry"` or `onTimeout: { goto }`, or `null` on initial entry, normal hops, and after a real signal arrives. |
 | `signal` | Standard Web `AbortSignal` fired on cancel, step timeout, graceful shutdown, or lease loss (reason carries [`run_aborted`](/docs/reference/errors/#step-and-run-execution-errors)). |
 | `recordMetrics(metrics)` | Merges [`StepMetrics`](/docs/reference/models/#stepmetrics-runmetrics-and-stepspan) into the current attempt. Sums counters, appends `spans`, shallow-merges `meta`, and overrides elapsed duration when `durationMs` is provided. |
 | `output` *(on `StepDecideContext`)* | Return value of `run()` (validated through `step.output` when configured). |

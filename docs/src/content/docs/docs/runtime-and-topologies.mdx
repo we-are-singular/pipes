@@ -118,9 +118,21 @@ interface PipeCtxInfo {
 }
 ```
 
-- **Automatic cleanup:** If the returned object defines `[Symbol.asyncDispose]()`, Pipes awaits it in a `finally` block after completion, failure, or abort. Disposal errors log a warning without masking the step outcome.
+- **Automatic cleanup (top-level only):** Pipes checks and awaits `[Symbol.asyncDispose]()` **only on the top-level object** returned by `ctx()`, in a `finally` block after completion, failure, or abort. Nested clients inside that object are not auto-disposed unless forwarded. Disposal errors log a warning without masking the step outcome.
 - **Factory errors:** Exceptions thrown by `ctx()` follow the step's `retryPolicy` and [`NonRetriableError`](/docs/reference/errors/) rules. Clean up partial resources inside `ctx()` before throwing.
 - **Abort propagation:** `info.signal` (shared with `step.run`) aborts with [`PipeError`](/docs/reference/errors/) (`code: "run_aborted"`) on cancel, shutdown, or lease loss, or an `Error` on step timeout. **Never swallow abort errors** in `try/catch`.
+
+```ts
+ctx: () => {
+  const fulfillment = createFulfillmentClient()
+  return {
+    fulfillment,
+    async [Symbol.asyncDispose]() {
+      await fulfillment.close()
+    },
+  }
+}
+```
 
 ## Entity serialization with `concurrencyKey`
 
