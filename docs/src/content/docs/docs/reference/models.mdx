@@ -1,0 +1,196 @@
+---
+title: Run & telemetry models
+description: Reference for PipeRun, RunStatus, WaitInfo, RunError, StepAttemptRecord, TransitionRecord, StepMetrics, RunMetrics, StepSpan, Page, PageRequest, and ListRunsFilter.
+---
+
+These domain record and pagination types are shared across [`PipeClient`](/docs/reference/pipe-client/), the [HTTP `/v1` endpoints](/docs/reference/http-endpoints/), [lifecycle hooks](/docs/reference/hooks/), and [`@we-are-singular/pipes/testing`](/docs/reference/testing/). All symbols on this page are exported from `@we-are-singular/pipes`.
+
+## `PipeRun`
+
+Snapshot of a workflow run returned by [`getRun()`](/docs/reference/pipe-client/#method-semantics), [`trigger()`](/docs/reference/pipe-client/#method-semantics), [`cancel()`](/docs/reference/pipe-client/#method-semantics), [`retry()`](/docs/reference/pipe-client/#method-semantics), [`waitForRun()`](/docs/reference/pipe-client/#method-semantics), and [`GET /v1/runs/:runId`](/docs/reference/http-endpoints/#7-get-runsrunid).
+
+```ts
+export type RunStatus =
+  | "pending"
+  | "running"
+  | "waiting"
+  | "sleeping"
+  | "completed"
+  | "failed"
+  | "canceled"
+
+export interface WaitInfo {
+  readonly signal: string
+  readonly stepId: string
+  readonly waitKey: string
+  readonly meta?: Readonly<Record<string, unknown>>
+  readonly requestedAt: string
+  readonly expiresAt: string | null
+}
+
+export interface RunError {
+  readonly code: string
+  readonly message: string
+  readonly stepId: string | null
+  readonly retryable: boolean
+}
+
+export interface PipeRun<
+  TState extends Record<string, unknown> = Record<string, unknown>,
+  TStepId extends string = string,
+> {
+  readonly id: string
+  readonly workflowId: string
+  readonly workflowVersion: string
+  readonly externalKey: string | null
+  readonly retriedFromRunId: string | null
+  readonly status: RunStatus
+  readonly currentStep: TStepId | null
+  readonly state: DeepReadonly<TState>
+  readonly waiting: WaitInfo | null
+  readonly error: RunError | null
+  readonly metrics: RunMetrics
+  readonly totalTransitions: number
+  readonly stepVisits: Readonly<Record<string, number>>
+  readonly transitionSeq: number
+  readonly createdAt: string
+  readonly startedAt: string | null
+  readonly updatedAt: string
+  readonly finishedAt: string | null
+}
+```
+
+| Field | Description |
+| --- | --- |
+| `status` | Active states: `"pending"`, `"running"`, `"waiting"`, `"sleeping"`. Terminal states: `"completed"`, `"failed"`, `"canceled"`. |
+| `currentStep` | Step currently executing, parked, or where execution last stopped; `null` only if unset. |
+| `state` | [`DeepReadonly<TState>`](/docs/reference/workflows-and-steps/#utility-types) snapshot of the latest committed, schema-validated JSON state. |
+| `waiting` | Non-null `WaitInfo` while `status === "waiting"`, populated by [`waitFor()`](/docs/reference/directives/#stephelpers) or [`onExhausted: { waitFor }`](/docs/reference/directives/#exhaustedpolicy). |
+| `error` | Non-null `RunError` when `status === "failed"`. See [Errors & error codes](/docs/reference/errors/) for all `code` values. |
+| `retriedFromRunId` | Source run ID when created via [`client.retry()`](/docs/reference/pipe-client/#method-semantics), otherwise `null`. |
+| `totalTransitions` | Count of semantic transitions applied so far (bounded by `workflow.maxTransitions`). |
+| `stepVisits` | Map of `stepId -> visitCount` across the run (each bounded by `step.maxVisits`). |
+| `transitionSeq` | Monotonic sequence number matching the latest [`TransitionRecord.seq`](#transitionrecord). |
+| `createdAt`, `startedAt`, `updatedAt`, `finishedAt` | ISO-8601 UTC timestamps. |
+
+## `StepAttemptRecord`
+
+Per-attempt ledger row returned by [`listSteps()`](/docs/reference/pipe-client/#method-semantics) and [`GET /v1/runs/:runId/steps`](/docs/reference/http-endpoints/#8-get-runsrunidsteps), ordered chronologically by `createdAt` ascending, then `id` ascending.
+
+```ts
+export interface StepAttemptRecord<TStepId extends string = string> {
+  readonly id: string
+  readonly runId: string
+  readonly stepId: TStepId
+  readonly stepKey: string
+  readonly visit: number
+  readonly attempt: number
+  readonly infraAttempt: number
+  readonly waitEpoch: number
+  readonly status: "running" | "succeeded" | "waiting" | "sleeping" | "failed" | "canceled"
+  readonly directive: "next" | "done" | "goto" | "retry" | "wait" | "sleep" | null
+  readonly output: unknown
+  readonly metrics: StepMetrics | null
+  readonly errorCode: string | null
+  readonly errorMessage: string | null
+  readonly startedAt: string
+  readonly finishedAt: string | null
+}
+```
+
+## `TransitionRecord`
+
+Append-only audit entry returned by [`listHistory()`](/docs/reference/pipe-client/#method-semantics) and [`GET /v1/runs/:runId/history`](/docs/reference/http-endpoints/#9-get-runsrunidhistory), ordered by `seq` ascending. [`TransitionEvent`](/docs/reference/hooks/#event-types) carries the same fields minus `id`.
+
+```ts
+import type { Patch } from "immer"
+
+export interface TransitionRecord<TStepId extends string = string> {
+  readonly id: string
+  readonly runId: string
+  readonly seq: number
+  readonly stepKey: string | null
+  readonly fromStep: TStepId | null
+  readonly toStep: TStepId | null
+  readonly fromStatus: RunStatus | null
+  readonly toStatus: RunStatus
+  readonly outcome:
+    | "created"
+    | "next"
+    | "done"
+    | "goto"
+    | "retry"
+    | "infra_retry"
+    | "wait"
+    | "signal_received"
+    | "wait_timeout"
+    | "sleep"
+    | "exhausted"
+    | "fail"
+    | "cancel"
+  readonly visit: number
+  readonly attempt: number
+  readonly patches: readonly Patch[] | null
+  readonly note: string | null
+  readonly metrics: StepMetrics | null
+  readonly createdAt: string
+}
+```
+
+See the [Counter transition table](/docs/reference/directives/#counter-transition-table) for how each `outcome` advances `visit`, `attempt`, `totalTransitions`, and `transitionSeq`.
+
+## `StepMetrics`, `RunMetrics`, and `StepSpan`
+
+Telemetry is framework-agnostic (zero hardcoded LLM or token fields). Emit arbitrary additive counters (such as `inputTokens`, `outputTokens`, `costUsd`, or `rowsProcessed`) via [`StepRunContext.recordMetrics()`](/docs/reference/workflows-and-steps/#stepruncontext-and-stepdecidecontext). See [Metrics, hooks & logging](/docs/observability/) for collection patterns.
+
+```ts
+export interface StepSpan {
+  readonly name: string
+  readonly durationMs: number
+  readonly attrs?: Readonly<Record<string, unknown>>
+}
+
+export interface StepMetrics {
+  readonly durationMs?: number
+  readonly counters?: Readonly<Record<string, number>>
+  readonly spans?: readonly StepSpan[]
+  readonly meta?: Readonly<Record<string, unknown>>
+}
+
+export interface RunMetrics {
+  readonly durationMs: number
+  readonly stepCount: number
+  readonly counters: Readonly<Record<string, number>>
+}
+```
+
+- When a step omits `durationMs`, Pipes records elapsed wall-clock milliseconds automatically.
+- `RunMetrics` sums `durationMs`, increments `stepCount` per finalized attempt, and sums finite numeric values in `counters`.
+- All values in `StepMetrics` (including `spans[].attrs` and `meta`) must satisfy [JSON state rules](/docs/reference/workflows-and-steps/#json-state-rules).
+
+## `Page`, `PageRequest`, and `ListRunsFilter`
+
+Cursor-based pagination and filter types used by [`listRuns()`](/docs/reference/pipe-client/#method-semantics), `listSteps()`, `listHistory()`, and their corresponding [`GET /v1/runs*`](/docs/reference/http-endpoints/#6-get-runs) routes.
+
+```ts
+export interface Page<T> {
+  readonly data: readonly T[]
+  readonly pagination: { readonly next: string | null }
+}
+
+export interface PageRequest {
+  /** Page size between 1 and 200 (default: 50). */
+  readonly limit?: number
+  /** Opaque base64url cursor returned in `pagination.next`. */
+  readonly cursor?: string
+}
+
+export interface ListRunsFilter {
+  readonly workflowId?: string
+  readonly status?: RunStatus
+  readonly step?: string
+  readonly externalKey?: string
+}
+```
+
+Malformed cursors reject with [`PipeError`](/docs/reference/errors/#pipeerror) (`code: "invalid_cursor"`, `status: 400`). Out-of-range `limit` values or unknown `status` values reject with `PipeError` (`code: "invalid_request"`, `status: 400`).

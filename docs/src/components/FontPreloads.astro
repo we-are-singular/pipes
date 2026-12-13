@@ -1,0 +1,25 @@
+---
+import bricolageGrotesque from "@fontsource-variable/bricolage-grotesque/files/bricolage-grotesque-latin-wght-normal.woff2?url"
+import ibmPlexMono from "@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2?url"
+import sourceSans from "@fontsource-variable/source-sans-3/files/source-sans-3-latin-wght-normal.woff2?url"
+import { withBase } from "../config/site"
+
+interface Props {
+  includeBodyFont?: boolean
+}
+
+const { includeBodyFont = false } = Astro.props
+// MarketingLayout already emits a direct preload for Bricolage Grotesque on `/`.
+const includeDisplayFont = Astro.url.pathname !== withBase()
+const fontUrls = [
+  ...(includeDisplayFont ? [bricolageGrotesque] : []),
+  ...(includeBodyFont ? [sourceSans] : []),
+  ibmPlexMono,
+]
+---
+
+{
+  fontUrls.map(href => (
+    <link rel="preload" href={href} as="font" type="font/woff2" crossorigin="anonymous" />
+  ))
+}

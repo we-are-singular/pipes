@@ -1,0 +1,83 @@
+---
+import { withBase } from "../../config/site"
+
+const docAreas = [
+  {
+    title: "Learn",
+    href: withBase("docs/"),
+    dot: "bg-[var(--home-blue)]",
+    description: "Quick start, state, directives, signals, and retries.",
+  },
+  {
+    title: "Adapters",
+    href: withBase("docs/adapters/"),
+    dot: "bg-[var(--home-gold)]",
+    description: "Node, Fastify, Express, Hono, SQLite, and Postgres.",
+  },
+  {
+    title: "Cookbook",
+    href: withBase("docs/cookbook/"),
+    dot: "bg-[var(--home-crimson)]",
+    description: "Recipes for AML, Vercel AI, webhooks, Postgres, and Vitest.",
+  },
+  {
+    title: "Reference",
+    href: withBase("docs/reference/"),
+    dot: "bg-[var(--home-emerald)]",
+    description: "Core API, PipeServer, PipeClient, /v1 routes, and testing.",
+  },
+] as const
+---
+
+<section class="mx-auto max-w-6xl px-4 pb-14 sm:px-6 sm:pb-16" aria-labelledby="docs-strip-heading">
+  <h2
+    id="docs-strip-heading"
+    class="home-display text-[1.35rem] font-extrabold tracking-[-0.02em] text-[var(--home-ink)] sm:text-[1.5rem]"
+  >
+    Documentation
+  </h2>
+
+  <div class="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+    {
+      docAreas.map(area => (
+        <a href={area.href} class="ink-link-card group flex min-w-0 flex-col justify-between p-4 no-underline">
+          <div>
+            <div class="flex items-center justify-between gap-2">
+              <span class="flex items-center gap-2">
+                <span
+                  class:list={["size-2.5 rounded-[2px] border border-[var(--home-border-ink)]", area.dot]}
+                  aria-hidden="true"
+                />
+                <span class="home-display text-[1.05rem] font-extrabold text-[var(--home-ink)]">{area.title}</span>
+              </span>
+              <span
+                class="home-mono text-[13px] font-bold text-[var(--home-muted)] transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-[var(--home-ink)]"
+                aria-hidden="true"
+              >
+                →
+              </span>
+            </div>
+            <p class="mt-2 text-[0.88rem] leading-[1.45] text-[var(--home-ink-soft)]">{area.description}</p>
+          </div>
+        </a>
+      ))
+    }
+  </div>
+
+  <!-- Quiet agent index links -->
+  <div class="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 px-0.5">
+    <a
+      href={withBase("llms.txt")}
+      class="home-mono text-[12px] font-semibold text-[var(--home-link)] no-underline hover:text-[var(--home-link-hover)] hover:underline hover:underline-offset-4"
+    >
+      llms.txt
+    </a>
+    <span class="text-[var(--home-rule-strong)]" aria-hidden="true">·</span>
+    <a
+      href={withBase("docs/llms.txt")}
+      class="home-mono text-[12px] font-semibold text-[var(--home-link)] no-underline hover:text-[var(--home-link-hover)] hover:underline hover:underline-offset-4"
+    >
+      /docs/llms.txt
+    </a>
+  </div>
+</section>

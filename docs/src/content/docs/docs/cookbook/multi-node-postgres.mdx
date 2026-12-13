@@ -1,0 +1,334 @@
+---
+title: Multi-node PostgreSQL workers & split API
+description: Walk through deploying stateless PipeApi web nodes separately from N PipeServer worker replicas over PostgreSQL with cross-node concurrencyKey locks, instant cancellation, crash takeover, and connection sizing.
+sidebar:
+  label: Multi-node PostgreSQL workers
+---
+
+import { Aside, Badge, Steps } from "@astrojs/starlight/components"
+import TopologyDiagram from "../../../../components/docs/TopologyDiagram.astro"
+
+<div class="cookbook-intro">
+  <p>Split your HTTP control plane from your execution fleet: scale stateless <code>PipeApi</code> instances independently of N <code>PipeServer</code> worker replicas over one PostgreSQL database.</p>
+  <div class="cookbook-intro__badges">
+    <Badge text="PostgreSQL required" variant="note" />
+  </div>
+</div>
+
+<TopologyDiagram />
+
+Walkthrough of [`examples/postgres-workers`](https://github.com/we-are-singular/pipes/tree/main/examples/postgres-workers) (includes the multi-process `src/smoke.ts` harness).
+
+## Goal
+
+- Isolate the site-publishing contract (`Publish`, `signals: { released: Release }`, [`concurrencyKey`](/docs/reference/workflows-and-steps/)) with [`createPipes()`](/docs/reference/workflows-and-steps/) in `src/workflows/spec.ts`.
+- Run `src/api.ts` via [`PipeApi.open()`](/docs/reference/pipe-api/) importing only `spec.ts` so API containers never load worker loops or step SDKs.
+- Run N independent `src/worker.ts` replicas ([`PipeServer`](/docs/reference/pipe-server/) with `handleSignals: true`), claiming steps exclusively and enforcing per-site `concurrencyKey` mutual exclusion across nodes.
+- Propagate [`client.cancel(runId)`](/docs/reference/pipe-client/) from API pods to active workers in milliseconds and recover automatically after `SIGKILL` once `worker.leaseDurationMs` expires.
+
+## Prerequisites
+
+- Node.js 26+ (`"type": "module"`) with the root package built (`npm install && npm run build`).
+- `@we-are-singular/pipes`, `postgres` (`^3.4.0 || ^4.0.0`), `zod` (`^4.0.0`).
+- PostgreSQL 15+ in `DATABASE_URL` (`ops/docker-compose.yml` starts one locally).
+
+## Walkthrough source
+
+### 1. Pure workflow contract (`src/workflows/spec.ts`)
+
+```ts title="src/workflows/spec.ts"
+import { createPipes } from "@we-are-singular/pipes"
+import { z } from "zod"
+
+export interface PublishContext {
+  readonly node: string
+  readonly build: (
+    input: { readonly site: string; readonly commit: string; readonly durationMs: number },
+    signal: AbortSignal
+  ) => Promise<void>
+}
+
+export const Release = z.object({ by: z.string() })
+
+const Publish = z.object({
+  site: z.string(),
+  commit: z.string(),
+  buildMs: z.number().int().nonnegative().default(500),
+  holdMs: z.number().int().nonnegative().default(0),
+  needsReview: z.boolean().default(false),
+  status: z.enum(["queued", "built", "awaiting_review", "released", "published"]).default("queued"),
+  builtBy: z.string().optional(),
+  publishedBy: z.string().optional(),
+  builds: z.number().int().nonnegative().default(0),
+})
+
+export type Publish = z.infer<typeof Publish>
+
+const pipes = createPipes<PublishContext>()
+
+export const publish = pipes.workflow({
+  id: "site-publish",
+  state: Publish,
+  steps: ["build", "check", "release"] as const,
+  signals: { released: Release },
+  // Cross-node lock per site: releases automatically while parked on `waitFor` or `sleep`.
+  concurrencyKey: state => state.site,
+  maxTransitions: 12,
+})
+```
+
+### 2. Worker step definitions (`src/workflows/steps.ts`)
+
+```ts title="src/workflows/steps.ts"
+import { publish } from "./spec.js"
+
+const build = publish.step("build", {
+  run: async ({ state, ctx, signal, next, recordMetrics }) => {
+    const startedAt = performance.now()
+    // Let abort rejections propagate so Pipes records cancellation or graceful shutdown yield cleanly.
+    await ctx.build({ site: state.site, commit: state.commit, durationMs: state.buildMs }, signal)
+    recordMetrics({
+      counters: { builds: 1 },
+      spans: [{ name: "build", durationMs: Math.round(performance.now() - startedAt) }],
+    })
+    return next(draft => {
+      draft.status = "built"
+      draft.builtBy = ctx.node
+      draft.builds += 1
+    })
+  },
+})
+
+const check = publish.step("check", {
+  run: ({ state, signalName, waitFor, next, sleep }) => {
+    if (state.needsReview && signalName !== "released") {
+      return waitFor("released", { patch: { status: "awaiting_review" } })
+    }
+    return state.holdMs > 0 ? sleep(state.holdMs, { patch: { status: "released" } }) : next({ status: "released" })
+  },
+})
+
+const release = publish.step("release", {
+  run: ({ ctx, next }) => next({ status: "published", publishedBy: ctx.node }),
+})
+
+/** Registered by workers only. `src/api.ts` never imports this file. */
+export const publishWorkflow = publish.build([build, check, release])
+```
+
+### 3. Stateless HTTP control plane (`src/api.ts`)
+
+```ts title="src/api.ts"
+import { PipeApi, type DatabaseConfig } from "@we-are-singular/pipes"
+import { publish } from "./workflows/spec.js"
+
+const url = process.env.DATABASE_URL
+if (!url) {
+  console.error("Set DATABASE_URL to a PostgreSQL connection string.")
+  process.exit(2)
+}
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"])
+
+const host = process.env.HOST ?? "127.0.0.1"
+const configuredToken = process.env.PIPES_TOKEN?.trim()
+if (!configuredToken && !LOOPBACK_HOSTS.has(host.toLowerCase())) {
+  console.error(`Set PIPES_TOKEN before listening on non-loopback host "${host}".`)
+  process.exit(2)
+}
+const token = configuredToken || "dev-token"
+const quiet = process.env.PIPE_QUIET === "1"
+const database: DatabaseConfig = {
+  postgresUrl: url,
+  schema: process.env.PIPES_SCHEMA,
+  namespace: process.env.PIPES_NAMESPACE,
+}
+
+// Imports `publish` (WorkflowSpec) only: zero worker loops or step SDKs load in this process.
+const api = await PipeApi.open({
+  workflows: [publish],
+  database,
+  auth: { type: "bearer", token },
+  ...(quiet ? { logger: { level: "silent" as const } } : {}),
+})
+await api.listen({ host, port: Number(process.env.PORT ?? 3000) })
+
+const address = api.address
+if (address) {
+  if (quiet) console.log(JSON.stringify({ event: "listening", url: address.url }))
+  else console.info(`Pipes control plane: ${address.url}  (Authorization: Bearer ${token})`)
+}
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.once(signal, () => {
+    api.close().then(
+      () => process.exit(0),
+      error => {
+        console.error(error)
+        process.exit(1)
+      }
+    )
+  })
+}
+```
+
+### 4. Stateless worker replica (`src/worker.ts`)
+
+```ts title="src/worker.ts"
+import { PipeServer, type DatabaseConfig } from "@we-are-singular/pipes"
+import { type PublishContext } from "./workflows/spec.js"
+import { publishWorkflow } from "./workflows/steps.js"
+
+const url = process.env.DATABASE_URL
+if (!url) {
+  console.error("Set DATABASE_URL to a PostgreSQL connection string.")
+  process.exit(2)
+}
+
+const node = process.env.PIPE_NODE ?? `node-${process.pid}`
+const quiet = process.env.PIPE_QUIET === "1"
+const database: DatabaseConfig = {
+  postgresUrl: url,
+  schema: process.env.PIPES_SCHEMA,
+  namespace: process.env.PIPES_NAMESPACE,
+}
+
+function emit(event: string, fields: object): void {
+  if (quiet) console.log(JSON.stringify({ event, node, ...fields }))
+}
+
+const server = new PipeServer<PublishContext>({
+  workflows: [publishWorkflow],
+  database,
+  ctx: () => ({
+    node,
+    build: ({ site, durationMs }, signal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          emit("build aborted", { site })
+          reject(signal.reason)
+          return
+        }
+        const onAbort = (): void => {
+          clearTimeout(timer)
+          emit("build aborted", { site })
+          reject(signal.reason)
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort)
+          if (signal.aborted) {
+            emit("build aborted", { site })
+            reject(signal.reason)
+            return
+          }
+          resolve()
+        }, durationMs)
+        signal.addEventListener("abort", onAbort, { once: true })
+      }),
+  }),
+  worker: {
+    concurrency: Number(process.env.PIPE_CONCURRENCY ?? 2),
+    leaseDurationMs: Number(process.env.PIPE_LEASE_MS ?? 60_000),
+  },
+  ...(quiet ? { logger: { level: "silent" as const } } : {}),
+  hooks: {
+    "step:before": event => emit("step:before", event),
+    "workflow:complete": event => emit("workflow:complete", event),
+  },
+  // Drains active steps on SIGINT/SIGTERM and re-raises the signal for the process supervisor.
+  handleSignals: true,
+})
+
+await server.start()
+emit("ready", {})
+```
+
+## Run and expected output
+
+Build the root package, start PostgreSQL, then launch one API process and two workers:
+
+```sh
+npm install && npm run build
+docker compose -f ops/docker-compose.yml up -d --wait
+cd examples/postgres-workers
+export DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/postgres
+npm install && npm run build
+
+# Terminal 1: stateless HTTP control plane
+npm run api
+
+# Terminal 2: worker replica A
+PIPE_NODE=a npm run worker
+
+# Terminal 3: worker replica B
+PIPE_NODE=b npm run worker
+```
+
+Trigger a review-gated deployment and release it through the [HTTP endpoints](/docs/reference/http-endpoints/):
+
+```sh
+curl -s -X POST http://127.0.0.1:3000/v1/workflows/site-publish/runs \
+  -H 'authorization: Bearer dev-token' -H 'content-type: application/json' \
+  -d '{"state":{"site":"acme.test","commit":"a1b2c3","needsReview":true}}'
+
+curl -s 'http://127.0.0.1:3000/v1/runs?limit=1' -H 'authorization: Bearer dev-token'
+
+curl -s -X POST http://127.0.0.1:3000/v1/runs/<runId>/signal \
+  -H 'authorization: Bearer dev-token' -H 'content-type: application/json' \
+  -d '{"signal":"released","data":{"by":"release-bot"}}'
+```
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | Required | PostgreSQL connection string |
+| `HOST`, `PORT` | `127.0.0.1`, `3000` | HTTP bind host and port for `src/api.ts` |
+| `PIPES_TOKEN` | `dev-token` (loopback only) | Bearer token required by `src/api.ts` |
+| `PIPE_NODE` | `node-<pid>` | Worker node identifier stored in `builtBy` / `publishedBy` |
+| `PIPES_SCHEMA`, `PIPES_NAMESPACE` | `pipes`, `default` | PostgreSQL schema and namespace isolation |
+| `PIPE_CONCURRENCY`, `PIPE_LEASE_MS` | `2`, `60000` | Concurrent step slots and lease duration per worker |
+| `PIPE_QUIET` | Off | Set to `1` to emit structured JSON lines instead of human logs |
+
+Run the multi-process smoke suite (creates and drops an isolated schema automatically):
+
+```sh
+DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/postgres npm run smoke
+```
+
+```text
+ok  the API is serving on its own, with no worker behind it
+ok  twelve runs were each built exactly once, by two nodes sharing one queue
+ok  runs of one site took turns across the nodes while other sites went ahead
+ok  a signal from the API process reached a run parked on a worker
+ok  a run slept through its hold, then was published
+ok  a cancel from the API stopped a build on node a in < 50ms
+ok  node b was killed mid-build; node a finished the run
+ok  the API and the surviving worker stopped cleanly on SIGTERM
+```
+
+## Key takeaways
+
+<Steps>
+1. **Stateless API imports `spec.ts` only.** [`PipeApi.open()`](/docs/reference/pipe-api/) validates triggers and serves `/v1/*` with no worker loop; [`GET /v1/ready`](/docs/reference/http-endpoints/) returns `{ "status": "ready", "worker": null }`.
+2. **Exclusive claiming and cross-node locks.** Multiple [`PipeServer`](/docs/reference/pipe-server/) replicas share one schema so each step runs on one worker at a time. `concurrencyKey: state => state.site` serializes builds per site across nodes while other sites run in parallel, releasing the lock while parked on [`waitFor()`](/docs/reference/directives/) or [`sleep()`](/docs/reference/directives/).
+3. **Clean `AbortSignal` handling.** `ctx.build` checks `signal.aborted` immediately, registers `onAbort` with `{ once: true }`, removes it on resolve, and lets abort rejections propagate untouched so Pipes distinguishes cancel from graceful shutdown yield.
+4. **Instant cancel and crash takeover.** [`POST /v1/runs/:id/cancel`](/docs/reference/http-endpoints/) marks the run canceled in PostgreSQL and notifies workers immediately (falling back to `worker.cancelCheckMs` polling). After `SIGKILL`, a surviving replica takes over once `worker.leaseDurationMs` expires; on `SIGTERM`, `handleSignals: true` drains or yields active steps before re-raising `SIGTERM`.
+</Steps>
+
+Behind PgBouncer or another transaction pooler, set `database.listenUrl` on [`DatabaseConfig`](/docs/reference/pipe-server/) to a direct session-mode PostgreSQL URL for instant cancels, or set `database.listen: false` to rely on `worker.cancelCheckMs` polling. See [Database operations](/docs/reference/database-operations/) and [Storage backends](/docs/adapters/storage/).
+
+## Failure and security notes
+
+- **At-least-once execution after `SIGKILL`.** If a worker dies mid-step before committing, a surviving replica re-runs that step once `worker.leaseDurationMs` expires. Key external side effects in `build` and `release` by `runId` or `commit`.
+- **Non-loopback token guard.** `src/api.ts` exits with code `2` when `HOST` is non-loopback and `PIPES_TOKEN` is unset. Inject a high-entropy `PIPES_TOKEN` from a secrets manager and terminate TLS in front of the API.
+- **Startup migrations and `runMigrations: false`.** Concurrent replicas boot safely with the default `runMigrations: true`. Pipes ships no standalone migration CLI: for a pre-deploy step, open and close [`openPipeClient()`](/docs/reference/pipe-client/) once before rolling pods. `database.runMigrations: false` skips only the underlying workflow engine's migrations; Pipes' own store still checks its migration table on startup (see [Database operations](/docs/reference/database-operations/)).
+- **Lease sizing.** Default `worker.leaseDurationMs` is `60_000` ms (renewed automatically while alive). Shorter leases speed up takeover (`PIPE_LEASE_MS=2000` in smoke), while overly short leases risk spurious handoffs during GC pauses.
+
+<Aside type="caution" title="Connection sizing and consistent uniqueExternalKey">
+  Each `PipeApi.open()` and `PipeServer` opens a store pool (`database.maxConnections`, default `10`), an execution-engine pool, and a cancel-notification connection (`PipeServer` holds one dedicated listener connection while `listen: true`). Size `maxConnections` across API + worker replicas to stay below PostgreSQL's `max_connections` — see [Database operations](/docs/reference/database-operations/). Pass [`uniqueExternalKey: true`](/docs/reference/pipe-server/) consistently on every `PipeApi.open()` and `PipeServer` sharing the database.
+</Aside>
+
+## Related docs
+
+- [Runtime & deployment topologies](/docs/runtime-and-topologies/) · [Storage backends](/docs/adapters/storage/) · [HTTP control plane](/docs/http-api/) · [Remote client & parity](/docs/remote-client/) · [Signals & human-in-the-loop](/docs/signals/)
+- Reference: [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/) · [PipeApi](/docs/reference/pipe-api/) · [HTTP endpoints](/docs/reference/http-endpoints/) · [Database operations](/docs/reference/database-operations/)
+- Example source: [`examples/postgres-workers`](https://github.com/we-are-singular/pipes/tree/main/examples/postgres-workers)

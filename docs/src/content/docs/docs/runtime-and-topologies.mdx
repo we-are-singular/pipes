@@ -1,0 +1,170 @@
+---
+title: Runtime & deployment topologies
+description: Operate PipeServer reliably across single-process embedded apps and multi-node PostgreSQL clusters with entity locks, cross-node cancellation, probes, and graceful shutdown.
+---
+
+import { Aside, CardGrid, LinkCard, Steps } from "@astrojs/starlight/components"
+import IllustrationFigure from "../../../components/docs/IllustrationFigure.astro"
+import TopologyDiagram from "../../../components/docs/TopologyDiagram.astro"
+
+[`PipeServer`](/docs/reference/pipe-server/) is the durable execution host. On SQLite it opens one embedded connection; on **PostgreSQL** each `PipeServer` opens **up to 3 separate pools/connections** (execution engine pool, store pool defaulting to `database.maxConnections: 10`, and a dedicated `LISTEN` connection for cross-node cancellation when `listen: true`). Size `database.maxConnections` and PostgreSQL/PgBouncer limits accordingly.
+
+<IllustrationFigure
+  src="/illustrations/multi-node.jpg"
+  alt="Split API gateway feeding multiple warp-pipe worker nodes coordinated through a shared PostgreSQL store."
+  eyebrow="Multi-Node Topology"
+  caption="Scale stateless PipeApi processes and PipeServer workers independently over one PostgreSQL database."
+/>
+
+## `PipeServer` lifecycle
+
+Construct a server with `new pipes.PipeServer(...)` (from [`createPipes<TAppCtx>()`](/docs/reference/workflows-and-steps/), which requires `ctx` when `TAppCtx` is non-empty) or `new PipeServer<TAppCtx>(...)`. Omitting `database` defaults to SQLite `":memory:"`.
+
+```ts
+import { pipes, orderWorkflow } from "./workflows/index.js"
+
+const server = new pipes.PipeServer({
+  workflows: [orderWorkflow],
+  database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
+  uniqueExternalKey: true,
+  handleSignals: true,
+  ctx: async ({ runId, stepId, signal, logger }) => {
+    const session = await openUpstreamSession({ runId, stepId, signal, logger })
+    return {
+      session,
+      async [Symbol.asyncDispose]() {
+        await session.close()
+      },
+    }
+  },
+  worker: {
+    concurrency: 8,
+    leaseDurationMs: 60_000,
+    cancelCheckMs: 15_000,
+    stepTimeoutMs: 300_000,
+    shutdownMs: 20_000,
+  },
+})
+
+await server.start()
+```
+
+### Atomic `start()` and health probes
+
+`server.start()` boots subsystems in strict order and rolls back in reverse order if any step fails:
+
+<Steps>
+
+1. Opens database pool(s) and runs schema migrations (when `runMigrations` is `true`, the default; see [Database operations](/docs/reference/database-operations/)).
+2. Connects PostgreSQL `LISTEN`/`NOTIFY` for cross-node cancellation (falls back to `cancelCheckMs` polling with a warning if unavailable).
+3. Initializes `server.client` and starts the worker loop (`concurrency`, `leaseDurationMs`).
+4. Binds the HTTP control plane (`server.address`) if `http` is configured.
+5. Installs optional `SIGINT`/`SIGTERM` handlers (`handleSignals: true`) and emits [`server:ready`](/docs/reference/hooks/).
+
+</Steps>
+
+Calling `start()` on a running server is a no-op. Runtime inspection and probe hooks:
+
+- **`server.isRunning`** reports active status; **`server.address`** returns `{ host, port, url }` when `http` is configured on `PipeServer`.
+- **`server.api(options)`** builds a fail-closed [`PipeApi`](/docs/reference/pipe-api/) bound to the running server (throws [`server_not_started`](/docs/reference/errors/) before `start()` or after `stop()`).
+- **[`GET /v1/health`](/docs/reference/http-endpoints/)** returns `200 { "status": "ok" }` (auth-exempt liveness probe).
+- **[`GET /v1/ready`](/docs/reference/http-endpoints/)** pings the database and returns `200 { "status": "ready", "worker": { "running": true, "activeRuns": N } }` or `503` when unavailable (auth-exempt readiness probe).
+
+### Graceful `stop()`, Kubernetes grace periods, and `handleSignals`
+
+`server.stop()` drains in-flight work without losing progress or spending retry attempts:
+
+1. Closes every `PipeApi` bound to this server (both `http` and `server.api(...)`).
+2. Emits [`server:stopping`](/docs/reference/hooks/) and fires every active step's `AbortSignal`.
+3. Aborted steps yield cleanly: Pipes parks the run for 1 second so another worker (or this node after restart) resumes without consuming `attempt` or `infraAttempt`.
+4. Waits up to `worker.shutdownMs` (default `30_000ms`), closes database pools, flushes the logger (5-second cap), and emits [`server:stopped`](/docs/reference/hooks/).
+
+Concurrent `stop()` calls share one promise; interleaved `start()`/`stop()` calls serialize strictly.
+
+<Aside type="caution" title="Size shutdownMs below orchestrator grace period & watch handleSignals">
+  - **Kubernetes / ECS headroom:** `worker.shutdownMs` defaults to `30_000ms`—matching Kubernetes' default `terminationGracePeriodSeconds: 30` with zero room for DB pool close and the 5-second logger flush before `SIGKILL`. Lower `worker.shutdownMs` (e.g., `20_000ms`) or raise `terminationGracePeriodSeconds` (e.g., `45`).
+  - **`handleSignals: true` exits the process:** Pipes catches `SIGINT`/`SIGTERM`, awaits `server.stop()`, restores defaults, and **re-raises the signal**. Keep `handleSignals: false` (default) when embedded in a web server that owns shutdown, and call `await server.stop()` inside your app's shutdown hook.
+</Aside>
+
+### Worker tuning
+
+- **`worker.concurrency` (default `4`):** Max active runs per worker. Parked (`waiting`/`sleeping`) runs consume 0 slots.
+- **`worker.leaseDurationMs` (default `60_000`):** Time before a `SIGKILL`ed worker's run and entity lock expire for takeover.
+- **`worker.stepTimeoutMs` (default `300_000`; `0` disables):** Default per-attempt timeout, overridden by `step.timeoutMs`.
+- **`worker.cancelCheckMs` (default `15_000`):** Fallback DB poll interval for cross-node cancellation.
+
+See [PipeServer reference](/docs/reference/pipe-server/) for every `PipeServerOptions` field and default.
+
+### Rolling deploys and `workflow.version`
+
+`PipeServer` registers one active definition per `workflow.id`. When a run parked on [`waitFor()`](/docs/reference/directives/) or [`sleep()`](/docs/reference/directives/) wakes on a newly deployed worker, it uses the newly registered definition:
+
+- Keep new state fields optional or backed by `.default(...)` so persisted state validates on resume.
+- Preserve existing step IDs and signal names until parked runs finish or cancel.
+- Track rollouts with `workflow.version`; for breaking changes alongside long-lived waits, deploy a new workflow ID (e.g., `"order-fulfillment-v2"`) until old runs drain.
+
+## Per-step `ctx()` factory and `[Symbol.asyncDispose]`
+
+`PipeServer` calls [`ctx(info)`](/docs/reference/pipe-server/) **once per executed step attempt**—after [`step:before`](/docs/reference/hooks/), never held open across `waitFor()`/`sleep()` parks or memoized replays:
+
+```ts
+interface PipeCtxInfo {
+  readonly runId: string
+  readonly workflowId: string
+  readonly stepId: string
+  readonly externalKey: string | null
+  readonly signal: AbortSignal
+  readonly logger: PipeLogger
+}
+```
+
+- **Automatic cleanup:** If the returned object defines `[Symbol.asyncDispose]()`, Pipes awaits it in a `finally` block after completion, failure, or abort. Disposal errors log a warning without masking the step outcome.
+- **Factory errors:** Exceptions thrown by `ctx()` follow the step's `retryPolicy` and [`NonRetriableError`](/docs/reference/errors/) rules. Clean up partial resources inside `ctx()` before throwing.
+- **Abort propagation:** `info.signal` (shared with `step.run`) aborts with [`PipeError`](/docs/reference/errors/) (`code: "run_aborted"`) on cancel, shutdown, or lease loss, or an `Error` on step timeout. **Never swallow abort errors** in `try/catch`.
+
+## Entity serialization with `concurrencyKey`
+
+Declare `concurrencyKey` on [`WorkflowSpec`](/docs/reference/workflows-and-steps/) when two runs must not mutate the same customer, repository, or account concurrently:
+
+```ts
+export const accountSync = pipes.workflow({
+  id: "account-sync",
+  state: SyncState,
+  steps: ["fetch", "wait_review", "apply"] as const,
+  concurrencyKey: state => `account:${state.accountId}`,
+})
+```
+
+- **Evaluated once:** Computed from initial state at [`client.trigger()`](/docs/reference/pipe-client/)/`retry()`. Later mutations do not change the key; returning `null` skips locking.
+- **Namespace-wide scope:** Shared across all workflows in the database—always prefix by entity type (e.g., `` `account:${state.accountId}` ``).
+- **Non-blocking admission:** Contended runs yield back to the queue immediately without holding a worker slot or consuming `maxAttempts`, `maxVisits`, or `maxTransitions`.
+- **Released while parked:** Locks release immediately on `waitFor()`, `sleep()`, backoff, or completion. On `SIGKILL`, locks expire after `worker.leaseDurationMs`; lost lock renewals fire `AbortSignal` and discard stale writes.
+
+## Unique keys, PgBouncer & cross-node cancellation
+
+- **`uniqueExternalKey: true`:** Rejects duplicate active or completed runs for `(workflowId, externalKey)` (`409` [`duplicate_external_key`](/docs/reference/errors/)), while exempting `client.retry()` runs (`retriedFromRunId !== null`). Opening another process with `false` never drops an existing unique constraint.
+- **Cross-node cancellation:** [`client.cancel(runId)`](/docs/reference/pipe-client/) commits `status = "canceled"` durably first, then wakes remote PostgreSQL workers within milliseconds via `LISTEN`/`NOTIFY` (`worker.cancelCheckMs` fallback).
+- **PgBouncer transaction pooling:** Transaction pools cannot hold `LISTEN` sessions—supply a direct `listenUrl` alongside your pooled `postgresUrl`, or set `listen: false`. See [Storage backends](/docs/adapters/storage/) and [`DatabaseConfig`](/docs/reference/pipe-server/).
+
+## Choosing a deployment topology
+
+<TopologyDiagram />
+
+| Topology | Process shape | Storage | Best for |
+| --- | --- | --- | --- |
+| **1. Embedded single-process** | Host HTTP app (Fastify/Express/Hono/Node) + `PipeServer` in one process | SQLite WAL or PostgreSQL | Internal tools, sidecars, monoliths, local-first apps |
+| **2. Standalone worker + HTTP** | One `PipeServer` with `http: { port, auth }` | SQLite WAL or PostgreSQL | Dedicated workflow service with minimal glue |
+| **3. Multi-node split** | Stateless `PipeApi.open({ workflows: [spec] })` nodes + N `PipeServer` replicas | PostgreSQL | High availability, independent API/worker scaling, isolating worker SDKs from API pods |
+
+<CardGrid>
+  <LinkCard
+    title="Storage backends (SQLite & PostgreSQL)"
+    href="/docs/adapters/storage/"
+    description="DatabaseConfig options, PgBouncer setup, uniqueExternalKey, migrations, and pool ownership."
+  />
+  <LinkCard
+    title="Multi-node PostgreSQL cookbook"
+    href="/docs/cookbook/multi-node-postgres/"
+    description="Complete split api.ts + worker.ts example with entity locks and crash takeover."
+  />
+</CardGrid>

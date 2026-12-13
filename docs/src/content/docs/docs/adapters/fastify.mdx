@@ -1,0 +1,158 @@
+---
+title: Fastify v5 adapter
+description: Mount PipeApi inside a Fastify v5 application with pipesFastifyPlugin.
+---
+
+import { Aside } from "@astrojs/starlight/components"
+
+`@we-are-singular/pipes/http/fastify` mounts [`PipeApi`](/docs/reference/pipe-api/) inside Fastify v5 while preserving [`PipeAuth`](/docs/reference/pipe-api/), body guards, and [`{ error }` JSON envelopes](/docs/reference/http-endpoints/).
+
+Install the optional `fastify@^5.0.0` peer dependency:
+
+```bash
+npm install @we-are-singular/pipes fastify
+```
+
+## Export and options
+
+```ts
+import { pipesFastifyPlugin, type PipesFastifyPluginOptions } from "@we-are-singular/pipes/http/fastify"
+```
+
+`pipesFastifyPlugin(api: FetchHandler, options?: PipesFastifyPluginOptions): FastifyPluginAsync<PipesFastifyPluginOptions>`
+
+| Option | Type | Default | Contract |
+| --- | --- | --- | --- |
+| `prefix` | `string` | `""` (root) | Mount path before `api.basePath` (default [`/v1`](/docs/reference/http-endpoints/)). Accepted on `pipesFastifyPlugin(api, { prefix })` or `app.register(..., { prefix })` (`app.register()` wins if both set). |
+| `bodyLimit` | `number` | `1_048_576` (1 MiB) | Max raw bytes buffered inside the plugin scope before `413 payload_too_large` (`app.register()` wins if both set). Keep `>= PipeApi`'s `maxBodyBytes`. |
+
+## Mounting patterns
+
+Supports all Fastify prefix styles without double-prefixing:
+
+```ts
+import Fastify from "fastify"
+import { pipesFastifyPlugin } from "@we-are-singular/pipes/http/fastify"
+
+const app = Fastify()
+
+// 1. Register prefix -> /pipes/v1/...
+await app.register(pipesFastifyPlugin(api), { prefix: "/pipes" })
+
+// 2. Factory option prefix -> /control/v1/...
+await app.register(pipesFastifyPlugin(api, { prefix: "/control" }))
+
+// 3. Nested parent prefix -> /api/pipes/v1/...
+await app.register(
+  async parent => {
+    await parent.register(pipesFastifyPlugin(api), { prefix: "/pipes" })
+  },
+  { prefix: "/api" }
+)
+
+// 4. Root mount -> /v1/...
+await app.register(pipesFastifyPlugin(api))
+```
+
+## Co-hosting domain routes and Pipes
+
+Follow the [shared embedded lifecycle](/docs/adapters/#shared-embedded-lifecycle-pattern): await [`server.start()`](/docs/reference/pipe-server/) before `server.api(...)`, trigger workflows via [`server.client`](/docs/reference/pipe-client/), and close Fastify before `server.stop()`:
+
+```ts
+import Fastify from "fastify"
+import { PipeServer } from "@we-are-singular/pipes"
+import { pipesFastifyPlugin } from "@we-are-singular/pipes/http/fastify"
+import { claimWorkflow } from "./workflows/claims.js"
+
+const server = new PipeServer({
+  workflows: [claimWorkflow],
+  database: { sqlite: "./claims.db" }, // create parent folders first if using a subfolder like .pipes/
+})
+await server.start()
+
+const app = Fastify()
+
+// Domain routes stay outside the Pipes plugin scope and keep Fastify's default JSON parser and hooks.
+app.post("/claims", async (request, reply) => {
+  const body = request.body as { id: string; amount: number }
+  const { run, created } = await server.client.trigger("claims", {
+    state: body,
+    externalKey: body.id,
+    idempotencyKey: `claim:${body.id}`,
+  })
+  return reply.code(created ? 201 : 200).send({ runId: run.id, status: run.status })
+})
+
+// Control plane mounted in its own encapsulated scope at /pipes/v1/...
+await app.register(
+  pipesFastifyPlugin(server.api({ auth: { type: "bearer", token: process.env.PIPES_TOKEN! } })),
+  { prefix: "/pipes" }
+)
+
+await app.listen({ host: "127.0.0.1", port: 3000 })
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.once(signal, () => {
+    app
+      .close()
+      .then(() => server.stop())
+      .then(
+        () => process.exit(0),
+        error => {
+          console.error(error)
+          process.exit(1)
+        }
+      )
+  })
+}
+```
+
+See the [Fastify + SQLite recipe](/docs/cookbook/fastify-sqlite/) for a full app with Zod validation and per-step `[Symbol.asyncDispose]` cleanup.
+
+## Request pipeline, body parsing, and `reply.hijack()`
+
+`pipesFastifyPlugin` encapsulates its raw body parser and response stream so sibling domain routes keep Fastify's defaults:
+
+```text
+Incoming HTTP request
+  ├── Domain route (/claims)
+  │     Fastify JSON parser ─► route handler ─► onSend / onResponse hooks ─► client
+  │
+  └── Pipes plugin scope (/pipes/*)
+        onRequest hooks ─► scoped "*" raw Buffer parser (bodyLimit)
+                              ├─ parser error ─► scoped errorHandler (Pipes JSON envelope)
+                              └─ handler ─► reply.hijack() ─► api.fetch() ─► reply.raw ─► client
+                                                              (skips onSend & onResponse hooks)
+```
+
+<Aside type="caution" title="reply.hijack() skips onSend and onResponse hooks on /pipes/*">
+  Because `pipesFastifyPlugin` calls `reply.hijack()` and streams directly to `reply.raw`, Fastify skips `onSend` and `onResponse` hooks—including `@fastify/cors`, `@fastify/helmet`, `@fastify/compress`, and response loggers—on `/pipes/*`. Apply CORS or security headers in `onRequest` (or at a reverse proxy) and use `PipeApi`'s [`logger`](/docs/reference/pipe-server/) for control-plane logs.
+</Aside>
+
+- **Scoped raw parser:** Replaces content-type parsers inside the plugin scope with a raw `Buffer` parser capped at `bodyLimit`, forwarding exact wire bytes to `api.fetch()`.
+- **Parser error translation:** Maps `FST_ERR_CTP_BODY_TOO_LARGE` (`413 payload_too_large`), `FST_ERR_CTP_INVALID_MEDIA_TYPE` (`415 unsupported_media_type`), and `FST_ERR_CTP_INVALID_CONTENT_LENGTH` / `FST_ERR_CTP_EMPTY_JSON_BODY` / `FST_ERR_CTP_INVALID_JSON_BODY` (`400 invalid_request`) into [Pipes error envelopes](/docs/reference/errors/). Other errors propagate to Fastify unchanged.
+- **Methods:** Registers `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `OPTIONS` on bare prefix and `/*` (Fastify derives `HEAD` from `GET`).
+- **`trustProxy` ignored for `request.url`:** Fastify's `trustProxy` does not rewrite `request.raw` or socket TLS state. Read trusted `X-Forwarded-*` headers explicitly inside [`auth.verify(request)`](/docs/reference/pipe-api/) when behind a proxy.
+
+<Aside type="tip" title="Match bodyLimit to maxBodyBytes">
+  Keep `bodyLimit >= maxBodyBytes` (both default to `1_048_576` bytes). A smaller `bodyLimit` triggers Fastify's `413 payload_too_large` before `PipeApi` runs.
+</Aside>
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `@fastify/cors`, `@fastify/helmet`, or response loggers skip `/pipes/*` | `reply.hijack()` bypasses `onSend` and `onResponse` hooks. | Handle headers in `onRequest` or reverse proxy; use `PipeApi`'s `logger`. |
+| [`PipeError`](/docs/reference/errors/) `server_not_started` | `server.api()` called before `await server.start()`. | Await `server.start()` before registering the plugin. |
+| `413 payload_too_large` below `maxBodyBytes` | Plugin `bodyLimit` stayed at 1 MiB. | Pass matching `bodyLimit` to `pipesFastifyPlugin` or `app.register`. |
+| Domain routes lose JSON parsing | Domain routes registered inside Pipes scope or wrapped with `fastify-plugin`. | Register `pipesFastifyPlugin` directly via `app.register(...)` in its own scope. |
+| `request.url` is `http://` with `trustProxy: true` | `trustProxy` does not mutate `request.raw` or socket encryption. | Read trusted `X-Forwarded-Proto` / `X-Forwarded-Host` in `auth.verify(request)`. |
+| `404` on `/pipes/workflows` or plugin version error | Missing default [`/v1`](/docs/reference/http-endpoints/) `basePath`, or Fastify v4 installed. | Request `/pipes/v1/workflows` (or set `basePath: "/"`) and use `fastify@^5.0.0`. |
+
+## References
+
+- [Fastify + SQLite recipe](/docs/cookbook/fastify-sqlite/)
+- [Adapters overview](/docs/adapters/)
+- [HTTP control plane](/docs/http-api/)
+- [PipeApi reference](/docs/reference/pipe-api/)
+- [HTTP endpoints](/docs/reference/http-endpoints/)

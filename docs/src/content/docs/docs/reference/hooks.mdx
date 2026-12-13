@@ -1,0 +1,111 @@
+---
+title: Lifecycle hooks
+description: Reference for PipeHooks, PipeHookName, PipeHookRegistry, RunEvent, StepEvent, TransitionEvent, all 14 hooks, firing order, split-node cancel behavior, and error isolation.
+---
+
+import { Aside } from "@astrojs/starlight/components"
+
+Pipes uses `hookable` to expose 14 typed lifecycle hooks on [`PipeServer.hooks`](/docs/reference/pipe-server/#lifecycle-methods-and-properties) (or via [`PipeServerOptions.hooks`](/docs/reference/pipe-server/#pipeserveroptions)). All symbols on this page are exported from `@we-are-singular/pipes`. See [Metrics, hooks & logging](/docs/observability/) for OpenTelemetry and metrics integration patterns.
+
+## Event types
+
+```ts
+export type RunEvent = Omit<
+  PipeRun,
+  "id" | "workflowVersion" | "createdAt" | "startedAt" | "updatedAt" | "finishedAt"
+> & {
+  readonly runId: string
+}
+
+export interface StepEvent {
+  readonly runId: string
+  readonly stepId: string
+  readonly stepKey: string
+  readonly visit: number
+  readonly attempt: number
+  readonly infraAttempt: number
+}
+
+export type TransitionEvent = Omit<TransitionRecord, "id">
+```
+
+- `RunEvent` mirrors [`PipeRun`](/docs/reference/models/#piperun) with `runId` in place of `id` and without timestamp or `workflowVersion` fields.
+- `TransitionEvent` mirrors [`TransitionRecord`](/docs/reference/models/#transitionrecord) minus its database `id`.
+
+## `PipeHooks`
+
+```ts
+import type { Hookable, HookKeys } from "hookable"
+
+type HookHandler<TArgs extends readonly unknown[] = []> =
+  | ((...args: TArgs) => void)
+  | ((...args: TArgs) => Promise<void>)
+
+export interface PipeHooks {
+  "server:ready": HookHandler
+  "server:stopping": HookHandler
+  "server:stopped": HookHandler
+  "workflow:start": HookHandler<[event: RunEvent]>
+  "workflow:complete": HookHandler<[event: RunEvent]>
+  "workflow:fail": HookHandler<[event: RunEvent]>
+  "workflow:cancel": HookHandler<[event: RunEvent]>
+  "step:before": HookHandler<[event: StepEvent]>
+  "step:after": HookHandler<[event: StepEvent & { readonly outcome: unknown }]> // narrowed to committed step outcome
+  "step:error": HookHandler<[event: StepEvent & { readonly error: RunError }]>
+  "step:transition": HookHandler<[event: TransitionEvent]>
+  "wait:parked": HookHandler<[event: { readonly runId: string; readonly waiting: WaitInfo }]>
+  "wait:resolved": HookHandler<[event: { readonly runId: string; readonly signal: string; readonly data: unknown }]>
+  "wait:timeout": HookHandler<[event: { readonly runId: string; readonly signal: string; readonly stepId: string }]>
+}
+
+export type PipeHookName = HookKeys<PipeHooks>
+export type PipeHookRegistry = Hookable<PipeHooks>
+```
+
+<Aside type="tip" title='Typing "step:after" handlers cleanly'>
+  The `outcome` property type on `"step:after"` is not exported as a standalone type from `@we-are-singular/pipes`. Let TypeScript infer the event parameter inline (`server.hooks.hook("step:after", event => { ... })`) or annotate extracted handlers with `const onStepAfter: PipeHooks["step:after"] = event => { ... }`.
+</Aside>
+
+## All 14 lifecycle hooks
+
+| Hook name | Handler payload | Timing |
+| --- | --- | --- |
+| `"server:ready"` | *(none)* `() => void \| Promise<void>` | After [`PipeServer.start()`](/docs/reference/pipe-server/#lifecycle-methods-and-properties) opens the database, worker, cancel subscription, and optional HTTP listener. Register via `options.hooks` to receive it. |
+| `"server:stopping"` | *(none)* `() => void \| Promise<void>` | At the start of `PipeServer.stop()`, after closing attached HTTP servers and before draining active runs. |
+| `"server:stopped"` | *(none)* `() => void \| Promise<void>` | At the end of `PipeServer.stop()`, after draining runs, closing connections, and flushing logs. |
+| `"workflow:start"` | `event: RunEvent` | When the first step of a run (`transitionSeq === 0`) begins execution, right before `"step:before"`. |
+| `"workflow:complete"` | `event: RunEvent` | After a transition commits terminal status `"completed"`. |
+| `"workflow:fail"` | `event: RunEvent` | After a transition commits terminal status `"failed"`, or after an unrecovered execution failure marks the run failed. |
+| `"workflow:cancel"` | `event: RunEvent` | After [`client.cancel()`](/docs/reference/pipe-client/#method-semantics) durably cancels a run, and on any worker node that aborts an actively running step due to a remote cancel. |
+| `"step:before"` | `event: StepEvent` | Right after the step attempt row is recorded and before [`ctx()`](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo) and `step.run()` execute. |
+| `"step:after"` | `event: StepEvent & { readonly outcome }` | After a directive step outcome commits. |
+| `"step:error"` | `event: StepEvent & { readonly error: RunError }` | After a retriable infrastructure error (`infra_retry`) or fatal step failure commits. |
+| `"step:transition"` | `event: TransitionEvent` | After any committed run transition (including signal resume, timeout, sleep, exhaustion, or completion). |
+| `"wait:parked"` | `event: { readonly runId: string; readonly waiting:` [`WaitInfo`](/docs/reference/models/#piperun)` }` | After an explicit [`waitFor()`](/docs/reference/directives/#stephelpers) directive commits and parks the run in `"waiting"`. Does **not** fire for [`onExhausted: { waitFor }`](/docs/reference/directives/#exhaustedpolicy). |
+| `"wait:resolved"` | `event: { readonly runId: string; readonly signal: string; readonly data: unknown }` | After a buffered or live signal wakes a parked wait and commits its transition. |
+| `"wait:timeout"` | `event: { readonly runId: string; readonly signal: string; readonly stepId: string }` | After a parked wait expires and commits its [`onTimeout`](/docs/reference/directives/#waittimeoutpolicy) transition. |
+
+### Commit ordering per step
+
+Step and transition hooks fire **only after** the matching database commit succeeds — never when a canceled or fenced execution loses its write race. After a step commits, hooks fire in this order:
+
+1. `"step:transition"`
+2. `"wait:parked"` *(only for an explicit `waitFor()` directive)*
+3. `"step:after"` *(on a directive)* **or** `"step:error"` *(on `infra_retry` or fatal failure)*
+4. `"workflow:complete"` *(if `"completed"`)* **or** `"workflow:fail"` *(if `"failed"`)*
+
+## Delivery guarantees and error isolation
+
+- **At-least-once delivery:** Hooks run on the node that performs the work. A process crash around commit or replay boundaries can deliver a hook more than once, so side-effecting handlers must be idempotent.
+- **Sequential execution & error isolation:** Handlers registered for a hook execute sequentially in registration order and are awaited. If a handler throws or rejects, Pipes catches the error, logs a warning (`logger.warn`), runs all remaining handlers, and never fails the workflow run.
+
+## Split-node cancel behavior
+
+In a split API + worker deployment ([`PipeApi.open()`](/docs/reference/pipe-api/#pipeapi) or [`openPipeClient()`](/docs/reference/pipe-client/#openpipeclient) separate from [`PipeServer`](/docs/reference/pipe-server/)):
+
+- Calling `client.cancel(runId)` emits `"workflow:cancel"` on the **canceling API/client node** (if `hooks` were configured there — `"workflow:cancel"` is the only hook `openPipeClient()` and `PipeApi.open()` can ever emit).
+- On a remote `PipeServer` worker node, `"workflow:cancel"` emits **only when that worker has an actively executing step** for `runId` that is aborted by the cancel signal.
+- If a run is `"pending"`, `"waiting"`, or `"sleeping"` when canceled from a separate API node, `"workflow:cancel"` fires on the API node and does **not** fire on idle worker nodes.
+- In a single-process `PipeServer` calling `server.client.cancel(runId)`, `"workflow:cancel"` emits once on `server.hooks`.
+
+For testing hook deliveries deterministically, see [`hooksOf()` and `waitForHook()`](/docs/reference/testing/#testpipeserver) in `@we-are-singular/pipes/testing`.

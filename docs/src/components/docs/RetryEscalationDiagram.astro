@@ -1,0 +1,402 @@
+<figure class="retry-flow not-content" aria-labelledby="retry-flow-title">
+  <figcaption>
+    <span class="retry-flow__pip" aria-hidden="true" />
+    <strong id="retry-flow-title">Infrastructure retries vs. semantic loops</strong>
+  </figcaption>
+
+  <div class="rf-entry">
+    <span class="rf-pill rf-pill--neutral">Step</span>
+    <strong><code>step.run()</code> / <code>step.decide()</code></strong>
+  </div>
+
+  <div class="rf-fork" aria-hidden="true">
+    <svg viewBox="0 0 600 32" fill="none" preserveAspectRatio="none" class="rf-svg--desktop">
+      <path d="M300 0 V14 H150 V28" stroke="currentColor" stroke-width="1.5" />
+      <path d="M300 14 H450 V28" stroke="currentColor" stroke-width="1.5" />
+      <path d="M145 23 L150 29 L155 23" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M445 23 L450 29 L455 23" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+    <svg viewBox="0 0 24 22" fill="none" class="rf-svg--mobile">
+      <path d="M12 0 V18 M7 13 L12 19 L17 13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+    <div class="rf-fork__labels">
+      <span>throws / timeout</span>
+      <span><code>retry()</code> / <code>goto()</code></span>
+    </div>
+  </div>
+
+  <div class="rf-lanes">
+    <section class="rf-lane rf-lane--infra" aria-labelledby="rf-infra-title">
+      <header class="rf-lane__head">
+        <span class="rf-pill rf-pill--red">Infrastructure</span>
+        <h4 id="rf-infra-title"><code>step.retryPolicy</code></h4>
+      </header>
+
+      <div class="rf-items">
+        <div class="rf-item">
+          <b><code>NonRetriableError</code> / schema</b>
+          <small>Fails run immediately.</small>
+        </div>
+
+        <div class="rf-item">
+          <b>Transient / <code>timeoutMs</code></b>
+          <small>Backs off up to <code>maximumAttempts</code> (default <code>1</code>).</small>
+        </div>
+
+        <div class="rf-item rf-item--red">
+          <b>Exhausted</b>
+          <small>Fails directly; never triggers <code>onExhausted</code>.</small>
+        </div>
+      </div>
+    </section>
+
+    <section class="rf-lane rf-lane--semantic" aria-labelledby="rf-semantic-title">
+      <header class="rf-lane__head">
+        <span class="rf-pill rf-pill--blue">Semantic</span>
+        <h4 id="rf-semantic-title"><code>retry()</code> &amp; <code>goto()</code></h4>
+      </header>
+
+      <div class="rf-items">
+        <div class="rf-item">
+          <b><code>retry(&#123; delayMs? &#125;)</code></b>
+          <small>Re-runs step up to <code>maxAttempts</code> (default <code>3</code>).</small>
+        </div>
+
+        <div class="rf-item">
+          <b><code>goto(target)</code></b>
+          <small>Jumps to target up to <code>maxVisits</code> (default <code>5</code>).</small>
+        </div>
+
+        <div class="rf-down" aria-hidden="true">
+          <svg viewBox="0 0 18 14" fill="none">
+            <path d="M9 0 V11 M5 8 L9 12 L13 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>budget exceeded</span>
+        </div>
+
+        <div class="rf-item rf-item--blue">
+          <b><code>onExhausted</code></b>
+          <small><code>"fail"</code> · <code>&#123; waitFor &#125;</code> · <code>&#123; goto &#125;</code></small>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="rf-cap">
+    <span class="rf-pill rf-pill--gold">Global cap</span>
+    <p>
+      <strong><code>maxTransitions</code></strong> (default <code>25</code>, max <code>300</code>) always hard-fails without{" "}
+      <code>onExhausted</code>.
+    </p>
+  </div>
+</figure>
+
+<style>
+  .retry-flow {
+    --diag-pad: clamp(1.1rem, 2.6vw, 1.55rem);
+    background-color: var(--pipes-surface);
+    background-image:
+      linear-gradient(to right, var(--pipes-grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--pipes-grid-line) 1px, transparent 1px);
+    background-size: 24px 24px;
+    border: 2px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-lg);
+    box-shadow: var(--pipes-shadow-sm);
+    margin: 2rem 0 2.5rem;
+    overflow: hidden;
+    padding: var(--diag-pad);
+  }
+
+  figcaption {
+    align-items: center;
+    background: var(--pipes-surface-subtle);
+    border-bottom: 2px solid var(--pipes-ink);
+    display: flex;
+    gap: 0.55rem;
+    margin: calc(var(--diag-pad) * -1) calc(var(--diag-pad) * -1) var(--diag-pad);
+    padding: 0.8rem var(--diag-pad);
+  }
+
+  .retry-flow__pip {
+    background: var(--pipes-rail-red);
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: 2px;
+    flex: none;
+    height: 0.62rem;
+    width: 0.62rem;
+  }
+
+  figcaption strong {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: clamp(1.05rem, 2.2vw, 1.28rem);
+    font-weight: 800;
+    letter-spacing: -0.022em;
+    line-height: 1.2;
+  }
+
+  .retry-flow code {
+    background: var(--pipes-code-bg);
+    border: 1px solid var(--pipes-code-border);
+    border-radius: 0.28rem;
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-mono);
+    font-size: 0.71rem;
+    padding: 0.04rem 0.25rem;
+  }
+
+  .rf-entry {
+    align-items: center;
+    background: var(--pipes-surface);
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-md);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    justify-content: center;
+    padding: 0.62rem 0.9rem;
+  }
+
+  .rf-entry strong {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: 0.92rem;
+    font-weight: 800;
+  }
+
+  .rf-pill {
+    border: 1px solid transparent;
+    border-radius: 0.3rem;
+    font-family: var(--pipes-font-mono);
+    font-size: 0.62rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 0.14rem 0.45rem;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .rf-pill--neutral {
+    background: var(--pipes-surface-subtle);
+    border-color: var(--pipes-border-mid);
+    color: var(--pipes-text);
+  }
+
+  .rf-pill--red {
+    background: var(--pipes-red-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-red) 45%, var(--pipes-border));
+    color: var(--pipes-red);
+  }
+
+  .rf-pill--blue {
+    background: var(--pipes-blue-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-blue) 45%, var(--pipes-border));
+    color: var(--pipes-blue);
+  }
+
+  .rf-pill--gold {
+    background: var(--pipes-gold-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-gold) 65%, var(--pipes-border));
+    color: var(--pipes-gold);
+  }
+
+  .rf-fork {
+    color: var(--pipes-text-muted);
+    display: grid;
+    gap: 0.12rem;
+    padding: 0.1rem 0 0.25rem;
+  }
+
+  .rf-svg--desktop {
+    display: block;
+    height: 28px;
+    width: 100%;
+  }
+
+  .rf-svg--mobile {
+    display: none;
+    height: 20px;
+    justify-self: center;
+    width: 24px;
+  }
+
+  .rf-fork__labels {
+    display: grid;
+    font-family: var(--pipes-font-mono);
+    font-size: 0.67rem;
+    font-weight: 500;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    text-align: center;
+  }
+
+  .rf-lanes {
+    display: grid;
+    gap: 0.9rem;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .rf-lane {
+    background: var(--pipes-surface);
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-md);
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    overflow: hidden;
+    padding: 0.95rem 0.9rem 0.9rem;
+    position: relative;
+  }
+
+  .rf-lane::before {
+    content: "";
+    height: 3px;
+    inset: 0 0 auto 0;
+    position: absolute;
+  }
+
+  .rf-lane--infra {
+    background: color-mix(in srgb, var(--pipes-red-soft) 22%, var(--pipes-surface));
+  }
+
+  .rf-lane--infra::before {
+    background: var(--pipes-rail-red);
+  }
+
+  .rf-lane--semantic {
+    background: color-mix(in srgb, var(--pipes-blue-soft) 22%, var(--pipes-surface));
+  }
+
+  .rf-lane--semantic::before {
+    background: var(--pipes-rail-blue);
+  }
+
+  .rf-lane__head {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+
+  .rf-lane__head h4 {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: 0.95rem;
+    font-weight: 800;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+    margin: 0;
+  }
+
+  .rf-items {
+    display: grid;
+    flex: 1;
+    gap: 0.48rem;
+  }
+
+  .rf-item {
+    background: var(--pipes-surface);
+    border: 1px solid var(--pipes-border);
+    border-radius: 0.48rem;
+    display: grid;
+    gap: 0.16rem;
+    padding: 0.56rem 0.7rem;
+  }
+
+  .rf-item--red {
+    background: color-mix(in srgb, var(--pipes-red-soft) 42%, var(--pipes-surface));
+    border: 1.5px solid color-mix(in srgb, var(--pipes-rail-red) 50%, var(--pipes-border));
+    margin-top: auto;
+  }
+
+  .rf-item--blue {
+    background: color-mix(in srgb, var(--pipes-blue-soft) 42%, var(--pipes-surface));
+    border: 1.5px solid color-mix(in srgb, var(--pipes-rail-blue) 50%, var(--pipes-border));
+  }
+
+  .rf-item b {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: 0.83rem;
+    font-weight: 700;
+    line-height: 1.25;
+  }
+
+  .rf-item small {
+    color: var(--pipes-text-muted);
+    font-size: 0.75rem;
+    line-height: 1.42;
+  }
+
+  .rf-down {
+    align-items: center;
+    color: var(--pipes-text-muted);
+    display: flex;
+    font-family: var(--pipes-font-mono);
+    font-size: 0.64rem;
+    font-weight: 500;
+    gap: 0.28rem;
+    justify-content: center;
+  }
+
+  .rf-down svg {
+    height: 14px;
+    width: 16px;
+  }
+
+  .rf-cap {
+    align-items: center;
+    background: color-mix(in srgb, var(--pipes-gold-soft) 38%, var(--pipes-surface));
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-sm);
+    display: flex;
+    gap: 0.65rem;
+    margin-top: 0.9rem;
+    overflow: hidden;
+    padding: 0.72rem 0.9rem 0.64rem;
+    position: relative;
+  }
+
+  .rf-cap::before {
+    background: var(--pipes-rail-gold);
+    content: "";
+    height: 3px;
+    inset: 0 0 auto 0;
+    position: absolute;
+  }
+
+  .rf-cap p {
+    color: var(--pipes-text-muted);
+    font-size: 0.79rem;
+    line-height: 1.45;
+    margin: 0;
+  }
+
+  .rf-cap strong {
+    color: var(--pipes-text);
+  }
+
+  @media (max-width: 52rem) {
+    .rf-lanes {
+      grid-template-columns: 1fr;
+    }
+
+    .rf-svg--desktop {
+      display: none;
+    }
+
+    .rf-svg--mobile {
+      display: block;
+    }
+
+    .rf-fork__labels {
+      gap: 0.2rem;
+      grid-template-columns: 1fr;
+    }
+
+    .rf-cap {
+      align-items: flex-start;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+  }
+</style>

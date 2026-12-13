@@ -1,0 +1,552 @@
+@import "tailwindcss" source(none);
+@import "./theme.css";
+@import "./fonts.css";
+
+@source "../components/marketing";
+@source "../layouts";
+@source "../pages";
+@source "../*.ts";
+
+/* Expressive geometric display face unique to the Pipes homepage (self-hosted Latin subset). */
+@font-face {
+  font-family: "Bricolage Grotesque Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 800;
+  src: url(@fontsource-variable/bricolage-grotesque/files/bricolage-grotesque-latin-wght-normal.woff2)
+    format("woff2-variations");
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC,
+    U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  color-scheme: light;
+
+  --home-canvas: #fafbf9;
+  --home-grid: #e6ece8;
+  --home-surface: #ffffff;
+  --home-surface-hover: #ffffff;
+  --home-surface-muted: #f2f5f3;
+  --home-pane-bar: #fafbf9;
+  --home-panel-alt: #fafbf9;
+  --home-header-bg: rgb(250 251 249 / 95%);
+  --home-header-border: #111816;
+  --home-logo-paper: #f5f4f0;
+
+  --home-ink: #111816;
+  --home-border-ink: #111816;
+  --home-border-ink-hover: #111816;
+  --home-shadow-color: #111816;
+  --home-shadow-xs: 2px 2px 0 var(--home-shadow-color);
+  --home-shadow-sm: 3px 3px 0 var(--home-shadow-color);
+  --home-shadow-md: 4px 4px 0 var(--home-shadow-color);
+  --home-shadow-active: 1px 1px 0 var(--home-shadow-color);
+
+  --home-ink-soft: #3a4641;
+  --home-muted: #55635d;
+  --home-rule: #d5dfd9;
+  --home-rule-strong: #c3d0c8;
+  --home-link: #0b6b96;
+  --home-link-hover: #111816;
+
+  --home-console: #111816;
+  --home-console-bar: #1a2420;
+  --home-console-footer: #16201c;
+  --home-console-rule: #2a3832;
+  --home-console-text: #e7efea;
+  --home-console-muted: #b8c7bf;
+  --home-console-guarantee: #c6d6ce;
+  --home-slot-active-bg: #141d1a;
+  --home-slot-active-border: #364740;
+  --home-slot-active-text: #a5b5ad;
+  --home-slot-zero-bg: #16381e;
+  --home-slot-zero-border: #2f8a43;
+  --home-slot-zero-text: #7ee894;
+
+  --home-band-bg: #111816;
+  --home-band-text: #ffffff;
+
+  /* Four functional logo colors */
+  --home-blue: #189bd4;
+  --home-blue-ink: #0b6b96;
+  --home-blue-tint: #e6f6fd;
+
+  --home-gold: #f4b800;
+  --home-gold-ink: #7d5600;
+  --home-gold-tint: #fff6d4;
+
+  --home-crimson: #d9372d;
+  --home-crimson-ink: #ad2118;
+  --home-crimson-tint: #fde9e7;
+
+  --home-emerald: #227c37;
+  --home-emerald-hover: #195f29;
+  --home-emerald-bright: #5cd674;
+  --home-emerald-tint: #e5f5e8;
+
+  /* Controls & selection */
+  --home-cta-bg: #227c37;
+  --home-cta-hover: #195f29;
+  --home-cta-text: #ffffff;
+  --home-btn-secondary-hover: #f2f5f3;
+  --home-copy-hover-bg: #e5f5e8;
+  --home-copy-done-bg: #227c37;
+  --home-copy-done-border: #111816;
+  --home-copy-done-text: #ffffff;
+  --home-skip-bg: #111816;
+  --home-skip-text: #ffffff;
+  --home-selection-bg: #f4b800;
+  --home-selection-text: #111816;
+
+  --home-font-display: "Bricolage Grotesque Variable", "Space Grotesk Variable", system-ui, sans-serif;
+  --home-font-body: "Source Sans 3 Variable", "Source Sans 3", system-ui, sans-serif;
+  --home-font-mono: "IBM Plex Mono", "SFMono-Regular", Menlo, monospace;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Neutral charcoal & graphite canvas matching /docs/ (zero green tint) */
+  --home-canvas: #101216;
+  --home-grid: rgba(255, 255, 255, 0.035);
+  --home-surface: #181b21;
+  --home-surface-hover: #1e222a;
+  --home-surface-muted: #14171d;
+  --home-pane-bar: #1d2129;
+  --home-panel-alt: #14171d;
+  --home-header-bg: rgba(16, 18, 22, 0.94);
+  --home-header-border: #2e3440;
+  --home-logo-paper: #f5f4f0;
+
+  --home-ink: #f1f3f6;
+  --home-border-ink: #5a6373;
+  --home-border-ink-hover: #7b869a;
+  --home-shadow-color: #313744;
+
+  --home-ink-soft: #b2b8c3;
+  --home-muted: #868e9c;
+  --home-rule: #2c313c;
+  --home-rule-strong: #3d4452;
+  --home-link: #58c4f6;
+  --home-link-hover: #f1f3f6;
+
+  /* Neutral-charcoal workbench console */
+  --home-console: #14171d;
+  --home-console-bar: #1d2129;
+  --home-console-footer: #181b21;
+  --home-console-rule: #303642;
+  --home-console-text: #e6eaf0;
+  --home-console-muted: #b2b8c3;
+  --home-console-guarantee: #b2b8c3;
+  --home-slot-active-bg: #181b21;
+  --home-slot-active-border: #3d4452;
+  --home-slot-active-text: #b2b8c3;
+  --home-slot-zero-bg: #16291d;
+  --home-slot-zero-border: #2f8a43;
+  --home-slot-zero-text: #68d388;
+
+  --home-band-bg: #1d2129;
+  --home-band-text: #f1f3f6;
+
+  /* Dark-mode 4-color accents matching starlight.css */
+  --home-blue: #58c4f6;
+  --home-blue-ink: #58c4f6;
+  --home-blue-tint: #132836;
+
+  --home-gold: #f0c030;
+  --home-gold-ink: #f0c030;
+  --home-gold-tint: #2c2410;
+
+  --home-crimson: #ec756c;
+  --home-crimson-ink: #ec756c;
+  --home-crimson-tint: #311919;
+
+  --home-emerald: #44b368;
+  --home-emerald-hover: #5ac47c;
+  --home-emerald-bright: #5ac47c;
+  --home-emerald-tint: #16291d;
+
+  /* Grounded dark graphite CTA matching /docs/ */
+  --home-cta-bg: #252932;
+  --home-cta-hover: #2e333e;
+  --home-cta-text: #f1f3f6;
+  --home-btn-secondary-hover: #1e222a;
+  --home-copy-hover-bg: #252932;
+  --home-copy-done-bg: #16291d;
+  --home-copy-done-border: #44b368;
+  --home-copy-done-text: #68d388;
+  --home-skip-bg: #252932;
+  --home-skip-text: #f1f3f6;
+  --home-selection-bg: #3b4250;
+  --home-selection-text: #f1f3f6;
+}
+
+html {
+  background-color: var(--home-canvas);
+  scroll-behavior: smooth;
+}
+
+body.pipes-home {
+  background-color: var(--home-canvas);
+  background-image:
+    linear-gradient(to right, var(--home-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--home-grid) 1px, transparent 1px);
+  background-size: 32px 32px;
+  background-position: top center;
+  color: var(--home-ink);
+  font-family: var(--home-font-body);
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.pipes-home ::selection {
+  background: var(--home-selection-bg);
+  color: var(--home-selection-text);
+}
+
+.pipes-home :is(a, button):focus-visible {
+  outline: 2px solid var(--home-blue);
+  outline-offset: 3px;
+}
+
+.home-display {
+  font-family: var(--home-font-display);
+}
+
+.home-mono {
+  font-family: var(--home-font-mono);
+}
+
+/* ---------- Swiss Schematic + Arcade Ink-Block primitives ---------- */
+
+.four-color-rail {
+  height: 0.42rem;
+  border-bottom: 2px solid var(--home-border-ink);
+  background: linear-gradient(
+    90deg,
+    var(--home-blue) 0 25%,
+    var(--home-gold) 25% 50%,
+    var(--home-crimson) 50% 75%,
+    var(--home-emerald) 75% 100%
+  );
+}
+
+.ink-frame {
+  border: 2px solid var(--home-border-ink);
+  background: var(--home-surface);
+  box-shadow: var(--home-shadow-sm);
+}
+
+.ink-frame-lg {
+  border: 2px solid var(--home-border-ink);
+  background: var(--home-surface);
+  box-shadow: var(--home-shadow-md);
+}
+
+.ink-stamp {
+  border: 2px solid var(--home-border-ink);
+  background: var(--home-logo-paper);
+  box-shadow: var(--home-shadow-sm);
+}
+
+.ink-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  border: 2px solid var(--home-border-ink);
+  border-radius: 0.5rem;
+  box-shadow: var(--home-shadow-sm);
+  font-family: var(--home-font-display);
+  font-size: 0.9375rem;
+  font-weight: 700;
+  line-height: 1;
+  padding: 0.72rem 1.15rem;
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    transform 120ms ease,
+    box-shadow 120ms ease,
+    border-color 120ms ease,
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.ink-btn:hover {
+  transform: translate(-1px, -1px);
+  border-color: var(--home-border-ink-hover);
+  box-shadow: var(--home-shadow-md);
+}
+
+.ink-btn:active {
+  transform: translate(2px, 2px);
+  box-shadow: var(--home-shadow-active);
+}
+
+.ink-btn-primary {
+  background: var(--home-cta-bg);
+  color: var(--home-cta-text);
+}
+
+.ink-btn-primary:hover {
+  background: var(--home-cta-hover);
+}
+
+:root[data-theme="dark"] .ink-btn-primary:hover .ink-btn-arrow {
+  color: var(--home-emerald);
+}
+
+.ink-btn-secondary {
+  background: var(--home-surface);
+  color: var(--home-ink);
+}
+
+.ink-btn-secondary:hover {
+  background: var(--home-btn-secondary-hover);
+}
+
+.ink-link-card {
+  border: 2px solid var(--home-border-ink);
+  border-radius: 0.65rem;
+  background: var(--home-surface);
+  box-shadow: var(--home-shadow-sm);
+  transition:
+    transform 130ms ease,
+    box-shadow 130ms ease,
+    border-color 130ms ease,
+    background-color 130ms ease;
+}
+
+.ink-link-card:hover {
+  transform: translate(-1px, -1px);
+  border-color: var(--home-border-ink-hover);
+  box-shadow: var(--home-shadow-md);
+  background: var(--home-surface-hover);
+}
+
+.ink-link-card:active {
+  transform: translate(2px, 2px);
+  box-shadow: var(--home-shadow-active);
+}
+
+/* ---------- Header Theme Toggle ---------- */
+
+.theme-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  cursor: pointer;
+  border: 2px solid var(--home-border-ink);
+  border-radius: 0.45rem;
+  background: var(--home-surface);
+  color: var(--home-ink);
+  box-shadow: var(--home-shadow-xs);
+  transition:
+    transform 120ms ease,
+    box-shadow 120ms ease,
+    border-color 120ms ease,
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.theme-toggle-btn:hover {
+  transform: translate(-1px, -1px);
+  border-color: var(--home-border-ink-hover);
+  background: var(--home-surface-hover);
+  box-shadow: var(--home-shadow-sm);
+}
+
+.theme-toggle-btn:active {
+  transform: translate(1px, 1px);
+  box-shadow: var(--home-shadow-active);
+}
+
+.theme-toggle-sun {
+  display: none;
+}
+
+.theme-toggle-moon {
+  display: block;
+}
+
+:root[data-theme="dark"] .theme-toggle-sun {
+  display: block;
+}
+
+:root[data-theme="dark"] .theme-toggle-moon {
+  display: none;
+}
+
+/* ---------- 6-Directive Live Workbench ---------- */
+
+.workbench-tab {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.15rem;
+  cursor: pointer;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: var(--home-surface-muted);
+  color: var(--home-ink-soft);
+  padding: 0.65rem 0.85rem;
+  text-align: left;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    border-color 120ms ease;
+}
+
+.workbench-tab:hover {
+  background: var(--home-surface-hover);
+  color: var(--home-ink);
+}
+
+.workbench-tab:focus-visible {
+  outline: 2px solid var(--home-blue);
+  outline-offset: -2px;
+  z-index: 2;
+}
+
+.workbench-tab[aria-selected="true"] {
+  background: var(--home-surface);
+  color: var(--home-ink);
+}
+
+.workbench-tab[aria-selected="true"][data-tone="blue"] {
+  border-bottom-color: var(--home-blue);
+  background: linear-gradient(to bottom, var(--home-surface) 78%, var(--home-blue-tint) 100%);
+}
+
+.workbench-tab[aria-selected="true"][data-tone="crimson"] {
+  border-bottom-color: var(--home-crimson);
+  background: linear-gradient(to bottom, var(--home-surface) 78%, var(--home-crimson-tint) 100%);
+}
+
+.workbench-tab[aria-selected="true"][data-tone="gold"] {
+  border-bottom-color: var(--home-gold);
+  background: linear-gradient(to bottom, var(--home-surface) 78%, var(--home-gold-tint) 100%);
+}
+
+.workbench-tab[aria-selected="true"][data-tone="emerald"] {
+  border-bottom-color: var(--home-emerald);
+  background: linear-gradient(to bottom, var(--home-surface) 78%, var(--home-emerald-tint) 100%);
+}
+
+.tone-dot[data-tone="blue"] {
+  background: var(--home-blue);
+}
+
+.tone-dot[data-tone="crimson"] {
+  background: var(--home-crimson);
+}
+
+.tone-dot[data-tone="gold"] {
+  background: var(--home-gold);
+}
+
+.tone-dot[data-tone="emerald"] {
+  background: var(--home-emerald);
+}
+
+.console-status-pill[data-tone="blue"] {
+  background: #132836;
+  border-color: #2c789c;
+  color: #82d7fc;
+}
+
+.console-status-pill[data-tone="crimson"] {
+  background: #381818;
+  border-color: #a83932;
+  color: #ff9c95;
+}
+
+.console-status-pill[data-tone="gold"] {
+  background: #33290e;
+  border-color: #b88a00;
+  color: #ffd866;
+}
+
+.console-status-pill[data-tone="emerald"] {
+  background: #16291d;
+  border-color: #2f8a43;
+  color: #68d388;
+}
+
+.console-slot-pill[data-slots="0"] {
+  background: var(--home-slot-zero-bg);
+  border-color: var(--home-slot-zero-border);
+  color: var(--home-slot-zero-text);
+}
+
+.console-slot-pill[data-slots="1"] {
+  background: var(--home-slot-active-bg);
+  border-color: var(--home-slot-active-border);
+  color: var(--home-slot-active-text);
+}
+
+/* Shiki preformatted frames + dual-theme light/dark toggle */
+.workbench-pre {
+  margin: 0;
+  overflow-x: auto;
+  font-family: var(--home-font-mono);
+  font-size: 12.75px;
+  line-height: 1.65;
+  tab-size: 2;
+}
+
+.workbench-pre code {
+  display: block;
+  min-width: max-content;
+}
+
+.workbench-code-dark {
+  display: none;
+}
+
+:root[data-theme="dark"] .workbench-code-light {
+  display: none;
+}
+
+:root[data-theme="dark"] .workbench-code-dark {
+  display: block;
+}
+
+/* Copy command feedback */
+.copy-cmd-btn[data-copied="true"] {
+  background: var(--home-copy-done-bg);
+  border-color: var(--home-copy-done-border);
+  color: var(--home-copy-done-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .ink-btn,
+  .ink-link-card,
+  .theme-toggle-btn,
+  .workbench-tab {
+    transition: none;
+  }
+
+  .ink-btn:hover,
+  .ink-btn:active,
+  .ink-link-card:hover,
+  .ink-link-card:active {
+    transform: none;
+    box-shadow: var(--home-shadow-sm);
+  }
+
+  .theme-toggle-btn:hover,
+  .theme-toggle-btn:active {
+    transform: none;
+    box-shadow: var(--home-shadow-xs);
+  }
+}

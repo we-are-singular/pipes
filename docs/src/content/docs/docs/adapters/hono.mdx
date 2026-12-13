@@ -1,0 +1,187 @@
+---
+title: Hono & Web Standard Fetch
+description: Compose PipeApi inside Hono apps with pipesHonoApp and mountPipeApi, or serve api.fetch() directly.
+---
+
+import { Aside } from "@astrojs/starlight/components"
+
+`@we-are-singular/pipes/http/hono` composes [`PipeApi`](/docs/reference/pipe-api/) inside a Hono app. `PipeApi` also exposes Web Standard `api.fetch()` and `api.request()` directly for any Fetch host.
+
+## Dependency note (`pnpm` and duplicate `hono`)
+
+`hono` (`^4.7.0`) is bundled with `@we-are-singular/pipes`. Under strict package managers like `pnpm`, declare `hono` directly if your own code executes `import { Hono } from "hono"`:
+
+```bash
+pnpm add hono@^4.7.0
+```
+
+<Aside type="caution" title="Avoid duplicate hono copies in node_modules">
+  Two resolved copies of `hono` in your lockfile cause incompatible `Hono` TypeScript errors on `mountPipeApi(app, api)` or `app.route(...)`. Deduplicate to one version (`pnpm dedupe` / `npm dedupe` or a package override).
+</Aside>
+
+## Exports
+
+```ts
+import {
+  pipesHonoApp,
+  mountPipeApi,
+  type MountPipeApiOptions,
+} from "@we-are-singular/pipes/http/hono"
+```
+
+| Export | Signature | Purpose |
+| --- | --- | --- |
+| `pipesHonoApp(api)` | `(api: FetchHandler) => Hono` | Wraps `PipeApi` as a Hono sub-app for `app.route(prefix, pipesHonoApp(api))`. |
+| `mountPipeApi(app, api, options?)` | `<E, S, BasePath>(app: Hono<E, S, BasePath>, api: FetchHandler, options?: MountPipeApiOptions) => Hono<E, S, BasePath>` | Mounts `pipesHonoApp(api)` at `options.prefix` (default `"/"`) and returns `app`. |
+| `MountPipeApiOptions` | `{ readonly prefix?: string }` | Mount prefix inside the host Hono app (normalized to leading `"/"`, no trailing slash). |
+
+## Mounting in an existing Hono app
+
+Serve the composed app on Node.js 26 with `toNodeHandler(app)` from [Node.js HTTP](/docs/adapters/node/). Await [`server.start()`](/docs/reference/pipe-server/) before `server.api(...)`, and close HTTP before `server.stop()`:
+
+```ts
+import { createServer } from "node:http"
+import { Hono } from "hono"
+import { PipeServer } from "@we-are-singular/pipes"
+import { mountPipeApi } from "@we-are-singular/pipes/http/hono"
+import { toNodeHandler } from "@we-are-singular/pipes/http/node"
+import { triageWorkflow } from "./workflows/steps.js"
+
+const server = new PipeServer({
+  workflows: [triageWorkflow],
+  database: { sqlite: "./pipes.db" }, // create parent folders first if using a subfolder like .pipes/
+})
+await server.start()
+
+const api = server.api({
+  auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
+})
+
+const app = new Hono()
+
+// Domain routes stay untouched.
+app.get("/healthz", c => c.json({ ok: true }))
+
+// Mount Pipes at /pipes -> serves /pipes/v1/...
+mountPipeApi(app, api, { prefix: "/pipes" })
+
+const httpServer = createServer(toNodeHandler(app))
+httpServer.listen(3000, "127.0.0.1")
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.once(signal, () => {
+    httpServer.close(() => {
+      server.stop().then(
+        () => process.exit(0),
+        error => {
+          console.error(error)
+          process.exit(1)
+        }
+      )
+    })
+    httpServer.closeIdleConnections()
+  })
+}
+```
+
+Or compose directly with `app.route()`:
+
+```ts
+import { Hono } from "hono"
+import { pipesHonoApp } from "@we-are-singular/pipes/http/hono"
+
+const app = new Hono()
+app.route("/pipes", pipesHonoApp(api))
+```
+
+## Static, nested, and parameterized prefixes
+
+The adapter resolves and strips the matched prefix from `request.url` and streams the body (`duplex: "half"`) without buffering, keeping [`PipeAuth` and payload guards](/docs/reference/pipe-api/) identical to `api.listen()`:
+
+```ts
+import { Hono } from "hono"
+import { pipesHonoApp } from "@we-are-singular/pipes/http/hono"
+
+// 1. Root mount -> serves /v1/...
+const rootApp = new Hono()
+rootApp.route("/", pipesHonoApp(api))
+
+// 2. Nested basePath -> automatically strips /api/pipes before calling api.fetch()
+const nestedApp = new Hono()
+nestedApp.basePath("/api").route("/pipes", pipesHonoApp(api))
+
+// 3. Parameterized prefix -> strips concrete matched segments (including percent-encoded values)
+const tenantApp = new Hono()
+tenantApp.route("/projects/:projectId/pipes", pipesHonoApp(api))
+```
+
+<Aside type="caution" title="Strip untrusted client headers before forwarding tenant context">
+  Because the adapter strips mounted prefixes like `/projects/:projectId/pipes` before `api.fetch()`, [`auth.verify(request)`](/docs/reference/pipe-api/) cannot read `:projectId` from `request.url`. If Hono middleware forwards a verified header (e.g., `x-verified-project-id`), **delete or overwrite any client-supplied value first** to prevent tenant spoofing.
+</Aside>
+
+## Raw Web Standard `api.fetch()` and `api.request()`
+
+`PipeApi` implements `FetchHandler` directly:
+
+### `api.fetch(request: Request): Promise<Response>`
+
+Call `api.fetch(request)` in custom Fetch hosts or wrappers (passing pure [`WorkflowSpec`](/docs/reference/workflows-and-steps/) modules):
+
+```ts
+import { PipeApi } from "@we-are-singular/pipes"
+import { triageSpec } from "./workflows/spec.js"
+
+const api = await PipeApi.open({
+  workflows: [triageSpec],
+  database: { postgresUrl: process.env.DATABASE_URL! },
+  auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
+})
+
+const response = await api.fetch(
+  new Request("http://internal.local/v1/workflows/support-triage/runs", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${process.env.PIPES_TOKEN!}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ state: { ticketId: "T-101", body: "Cannot sign in" } }),
+  })
+)
+```
+
+Unexpected runtime errors are caught at the outer boundary, logged through [`PipeLogger`](/docs/reference/pipe-server/), and returned as `500` `{ error: { code: "internal_error", message: "The request could not be handled." } }` (see [Errors reference](/docs/reference/errors/)).
+
+### `api.request(input, init?)`
+
+For in-process calls and tests without a TCP socket, `api.request()` resolves relative [`/v1` paths](/docs/reference/http-endpoints/) against `http://pipes.local` and runs full auth, body-limit, and routing checks:
+
+```ts
+const health = await api.request("/v1/health")
+const runs = await api.request("/v1/runs?limit=10", {
+  headers: { Authorization: `Bearer ${process.env.PIPES_TOKEN!}` },
+})
+```
+
+<Aside type="note" title="Node.js 26 runtime requirement">
+  `PipeApi.fetch()` uses Web Standard types, but storage drivers require Node.js 26+ (`node:sqlite`, `node:crypto`, `postgres.js`). From edge or browser runtimes, call `PipeApi` over HTTPS with [`createHttpPipeClient`](/docs/reference/pipe-client/) ([Remote client & parity](/docs/remote-client/)).
+</Aside>
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Cannot find package 'hono'` under `pnpm` | App imports `hono` without declaring it directly. | Run `pnpm add hono@^4.7.0`. |
+| TypeScript error on `mountPipeApi` or `app.route` | Duplicate `hono` installs or major mismatch. | Deduplicate to one `hono@^4.7.0` (`pnpm dedupe` / `npm dedupe`). |
+| [`PipeError`](/docs/reference/errors/) `server_not_started` | `server.api()` called before `await server.start()`. | Await `server.start()` first. |
+| `404 not_found` on `/pipes/workflows` | Missing default [`/v1`](/docs/reference/http-endpoints/) `basePath`. | Call `/pipes/v1/workflows` or set `basePath: "/"`. |
+| Upstream Hono middleware breaks `POST` bodies | Middleware consumed `c.req.json()` / `c.req.text()` before `pipesHonoApp`. | Scope body-reading middleware to domain routes or use `c.req.raw.clone()`. |
+| `auth.verify(request)` cannot read `:projectId` | Adapter strips mounted prefix before `api.fetch()`. | Validate tenant in Hono middleware, strip untrusted headers, and set a verified internal header. |
+
+## References
+
+- [Adapters overview](/docs/adapters/)
+- [Node.js HTTP adapter](/docs/adapters/node/)
+- [HTTP control plane](/docs/http-api/)
+- [PipeApi reference](/docs/reference/pipe-api/)
+- [HTTP endpoints](/docs/reference/http-endpoints/)
+- [Remote client & parity](/docs/remote-client/)

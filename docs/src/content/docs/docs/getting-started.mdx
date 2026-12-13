@@ -1,0 +1,345 @@
+---
+title: Quick Start
+description: Author, execute, pause, signal, and inspect your first durable Pipes workflow on in-memory SQLite with zero external infrastructure.
+---
+
+import { Aside, Card, CardGrid, Steps, TabItem, Tabs } from "@astrojs/starlight/components"
+
+Build a durable two-step `support-triage` workflow on SQLite `":memory:"` with no database server, Docker container, or LLM credentials. The same workflow runs unchanged on a WAL SQLite file or multi-node PostgreSQL workers.
+
+## Prerequisites
+
+- **Node.js 26** (`>=26 <27`), with built-in `node:sqlite`
+- **ESM project** (`"type": "module"` in `package.json`)
+- **TypeScript** and a [Standard Schema v1](https://standardschema.dev/) library (`zod`, `valibot`, or `arktype`; this guide uses `zod`)
+
+<Aside type="caution" title="ESM-only package">
+  `@we-are-singular/pipes` ships ESM only (`"type": "module"`). CommonJS `require()` is not supported.
+</Aside>
+
+## 1. Set up a project
+
+Initialize a Node.js 26+ ESM project:
+
+<Tabs>
+  <TabItem label="npm">
+
+```sh title="Terminal"
+mkdir pipes-quickstart
+cd pipes-quickstart
+npm init -y
+npm pkg set type=module
+# zod is used in this guide; valibot or arktype also work
+npm install @we-are-singular/pipes zod
+npm install --save-dev typescript
+```
+
+  </TabItem>
+  <TabItem label="pnpm">
+
+```sh title="Terminal"
+mkdir pipes-quickstart
+cd pipes-quickstart
+pnpm init
+# zod is used in this guide; valibot or arktype also work
+pnpm add @we-are-singular/pipes zod
+pnpm add --save-dev typescript
+```
+
+Add `"type": "module"` to `package.json`.
+
+  </TabItem>
+</Tabs>
+
+Node.js 26 runs strip-only TypeScript directly (`node src/run.ts`). Install `vite-node` only if you need JSX or custom `tsconfig` path transforms.
+
+Create `tsconfig.json`:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "skipLibCheck": true
+  }
+}
+```
+
+## 2. Author the workflow contract and steps
+
+Call [`createPipes<AppCtx>()`](/docs/reference/workflows-and-steps/) to bind your application context type once. Every `.workflow()`, `.step()`, and `new pipes.PipeServer(...)` call then infers `state`, `ctx`, and step names without repeating generics. (For standalone authoring without a bound factory, use [`defineWorkflow` and `defineStep`](/docs/reference/workflows-and-steps/).)
+
+Create `src/triage.ts`:
+
+```ts title="src/triage.ts"
+import { NonRetriableError, createPipes } from "@we-are-singular/pipes"
+import { z } from "zod"
+
+const TicketState = z.object({
+  id: z.string(),
+  draft: z.string().optional(),
+  notes: z.array(z.string()).default([]),
+  approved: z.boolean().default(false),
+})
+
+interface AppCtx {
+  readonly review: (draft: string) => Promise<{ ok: boolean; reason: string }>
+}
+
+const pipes = createPipes<AppCtx>()
+
+// Pure contract: state schema, ordered step IDs, and transition budget.
+export const supportTriage = pipes.workflow({
+  id: "support-triage",
+  state: TicketState,
+  steps: ["draft", "review"] as const,
+  maxTransitions: 20,
+})
+
+const draft = supportTriage.step("draft", {
+  maxVisits: 3,
+  run: ({ state, next, recordMetrics }) => {
+    if (!state.id.trim()) {
+      throw new NonRetriableError("Ticket id is required", { code: "invalid_input" })
+    }
+    const text =
+      state.notes.length > 0
+        ? `Revised article for ${state.id} (${state.notes.join("; ")})`
+        : `Draft for ${state.id}`
+
+    recordMetrics({ counters: { draftsGenerated: 1 } })
+    return next({ draft: text })
+  },
+})
+
+const review = supportTriage.step("review", {
+  run: ({ state, ctx }) => ctx.review(state.draft ?? ""),
+  decide: ({ output, next, goto }) => {
+    if (!output.ok) {
+      return goto("draft", {
+        note: output.reason,
+        patch: state => {
+          state.notes.push(output.reason)
+        },
+      })
+    }
+    return next({ approved: true })
+  },
+})
+
+export const supportTriageWorkflow = supportTriage.build([draft, review])
+export { pipes }
+```
+
+Key mechanics:
+
+- `run` executes side effects (`ctx.review`) and returns a typed value; `decide` inspects `output` and returns a [directive](/docs/reference/directives/).
+- [`goto("draft", ...)`](/docs/reference/directives/) jumps back to `draft` with an Immer [`StatePatch`](/docs/reference/directives/). Cross-step loops are bounded by `maxVisits` (default `5`, set to `3` above) and `maxTransitions`; same-step [`retry()`](/docs/reference/directives/) loops are bounded by `maxAttempts` (default `3`).
+- [`next(patch)`](/docs/reference/directives/) advances to the next step and completes the run on the final step (`review`). [`done(patch)`](/docs/reference/directives/) completes immediately from any step.
+- `supportTriage.build([draft, review])` verifies at compile time and runtime that every declared step ID is provided once.
+
+## 3. Run the workflow and inspect its audit trail
+
+Create `src/run.ts` using [`PipeServer`](/docs/reference/pipe-server/) and [`PipeClient`](/docs/reference/pipe-client/):
+
+```ts title="src/run.ts"
+import { pipes, supportTriageWorkflow } from "./triage.js"
+
+const server = new pipes.PipeServer({
+  workflows: [supportTriageWorkflow],
+  database: { sqlite: ":memory:" },
+  // Called once per step attempt; disposed via [Symbol.asyncDispose] if present.
+  ctx: () => ({
+    review: async draft => ({
+      ok: draft.length >= 25,
+      reason: "Draft must include full troubleshooting steps",
+    }),
+  }),
+})
+
+await server.start()
+
+try {
+  const { run } = await server.client.trigger("support-triage", {
+    // Domain lookup key for listRuns({ externalKey }) (non-unique by default).
+    // Use idempotencyKey instead to deduplicate retried trigger() calls.
+    externalKey: "ticket-42",
+    state: { id: "t-42" },
+  })
+
+  // waitForRun() resolves for all terminal statuses ("completed", "failed", "canceled");
+  // it only throws on wait timeout or invalid API calls.
+  const finished = await server.client.waitForRun(run.id)
+  if (finished.status !== "completed") {
+    console.error("Run did not complete:", finished.status, finished.error)
+  } else {
+    console.log("Final state:", finished.state)
+    console.log("Metrics:", finished.metrics)
+  }
+
+  const steps = await server.client.listSteps(run.id)
+  const history = await server.client.listHistory(run.id)
+  console.log(
+    "Steps executed:",
+    steps.data.map(s => `${s.stepId}#v${s.visit} (${s.directive})`)
+  )
+  console.log(
+    "Transitions:",
+    history.data.map(t => `${t.seq}: ${t.fromStep ?? "start"} -> ${t.toStep ?? "end"} [${t.outcome}]`)
+  )
+} finally {
+  await server.stop()
+}
+```
+
+Run it:
+
+```sh title="Terminal"
+node src/run.ts
+```
+
+Execution trace:
+
+```text
+trigger({ id: "t-42" })
+  -> draft (visit 1): "Draft for t-42" -> next()
+  -> review (visit 1): too short -> goto("draft", patch: notes.push(...))
+  -> draft (visit 2): "Revised article for t-42 (...)" -> next()
+  -> review (visit 2): approved -> next({ approved: true }) -> completed
+```
+
+<Steps>
+
+1. `server.start()` opens SQLite, runs schema migrations, and starts the worker loop.
+2. `client.trigger()` validates `state` at runtime against `TicketState` (`trigger` accepts `Record<string, unknown>`; invalid input throws [`state_validation_failed`](/docs/reference/errors/)).
+3. If `draft` throws [`NonRetriableError`](/docs/reference/errors/), `waitForRun()` resolves with `finished.status === "failed"` and `finished.error` populated (`{ code: "invalid_input", message, stepId: "draft", retryable: false }`).
+4. `listHistory()` returns the append-only [`TransitionRecord`](/docs/reference/models/) ledger with JSON patches for every state change.
+
+</Steps>
+
+## 4. Pause for human input with `waitFor` and `signal`
+
+Steps can park durably for hours or days at zero worker slots. Create `src/wait-example.ts`:
+
+```ts title="src/wait-example.ts"
+import { createPipes } from "@we-are-singular/pipes"
+import { z } from "zod"
+
+const State = z.object({
+  ticketId: z.string(),
+  resolution: z.string().optional(),
+})
+
+const SpecialistHelpSchema = z.object({ advice: z.string().min(1) })
+
+const pipes = createPipes()
+
+const approvalFlow = pipes.workflow({
+  id: "manual-approval",
+  state: State,
+  steps: ["await_approval"] as const,
+  signals: {
+    specialist_help: SpecialistHelpSchema,
+  },
+})
+
+const awaitApproval = approvalFlow.step("await_approval", {
+  run: ({ signalName, signalData, waitFor, done }) => {
+    // Check signalName (not !signalData) so null/empty payloads never re-park in a loop.
+    if (signalName !== "specialist_help") {
+      return waitFor("specialist_help", {
+        meta: { prompt: "Provide a resolution note" },
+        // Defaults to onTimeout: "fail" if no signal arrives within 60s.
+        timeoutMs: 60_000,
+      })
+    }
+    // signalData is typed `unknown` on StepRunContext; parse with the shared schema for type safety.
+    const { advice } = SpecialistHelpSchema.parse(signalData)
+    return done({ resolution: advice })
+  },
+})
+
+const server = new pipes.PipeServer({
+  workflows: [approvalFlow.build([awaitApproval])],
+  database: { sqlite: ":memory:" },
+})
+
+await server.start()
+try {
+  const { run } = await server.client.trigger("manual-approval", {
+    state: { ticketId: "t-99" },
+  })
+
+  // Signals are durably buffered so calling signal() before the worker parks is race-free.
+  await server.client.signal(run.id, "specialist_help", {
+    advice: "Reset the OAuth token and retry",
+  })
+
+  const finished = await server.client.waitForRun(run.id)
+  console.log(finished.status, finished.state)
+} finally {
+  await server.stop()
+}
+```
+
+When `specialist_help` arrives, Pipes validates the payload against `SpecialistHelpSchema` and re-runs `await_approval` from line 1 with `signalName` and `signalData` set on [`StepRunContext`](/docs/reference/workflows-and-steps/). Check `signalName` and parse `signalData` with the shared schema to narrow its `unknown` type safely.
+
+## 5. Expose the HTTP control plane
+
+Add an `http` block to [`PipeServer`](/docs/reference/pipe-server/) or call `server.api(...)` on a running server. [`PipeApi`](/docs/reference/pipe-api/) is fail-closed: configure `auth` (or pass `allowUnauthenticated: true` for local development).
+
+```ts title="src/serve.ts"
+import { createHttpPipeClient } from "@we-are-singular/pipes"
+import { pipes, supportTriageWorkflow } from "./triage.js"
+
+const server = new pipes.PipeServer({
+  workflows: [supportTriageWorkflow],
+  database: { sqlite: "./pipes.db" },
+  ctx: () => ({ review: async draft => ({ ok: draft.length >= 10, reason: "Too short" }) }),
+  http: {
+    host: "127.0.0.1",
+    port: 3000,
+    auth: { type: "bearer", token: process.env.PIPES_TOKEN ?? "dev-secret" },
+  },
+})
+
+await server.start()
+
+try {
+  const remote = createHttpPipeClient({
+    baseUrl: server.address!.url, // http://127.0.0.1:3000/v1
+    token: process.env.PIPES_TOKEN ?? "dev-secret",
+  })
+
+  const { run } = await remote.trigger("support-triage", { state: { id: "t-100" } })
+  const finished = await remote.waitForRun(run.id)
+  console.log(finished.status, finished.state)
+} finally {
+  await server.stop()
+}
+```
+
+[`createHttpPipeClient`](/docs/reference/pipe-client/) implements the same [`PipeClient`](/docs/reference/pipe-client/) interface over HTTP.
+
+<Aside type="tip" title="Testing with zero boilerplate">
+  Import [`createTestServer`](/docs/reference/testing/) from `@we-are-singular/pipes/testing` for an in-memory server with silent logging and `waitForWait`, `waitForEnd`, `waitForHook`, and `hooksOf` helpers. See [Testing workflows](/docs/testing/).
+</Aside>
+
+## Where to go next
+
+<CardGrid>
+  <Card title="Structure your codebase" icon="open-book">
+    Isolate pure contracts from worker SDKs in [Recommended project layout](/docs/project-layout/).
+  </Card>
+  <Card title="Understand the architecture" icon="random">
+    See how contracts, durable execution, and the HTTP plane fit together in [Core concepts](/docs/concepts/).
+  </Card>
+  <Card title="Master signals & pauses" icon="email">
+    Use declarative schemas, race-free buffering, and `onTimeout` policies in [Signals & human-in-the-loop](/docs/signals/).
+  </Card>
+  <Card title="Copy a complete recipe" icon="puzzle">
+    Explore runnable examples with AML, Vercel AI, webhooks, Fastify, and PostgreSQL in the [Cookbook](/docs/cookbook/).
+  </Card>
+</CardGrid>

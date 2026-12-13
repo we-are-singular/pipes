@@ -1,0 +1,101 @@
+---
+import packageJson from "../../../package.json"
+import SiteFooter from "../components/marketing/SiteFooter.astro"
+import SiteHeader from "../components/marketing/SiteHeader.astro"
+import { withBase } from "../config/site"
+import MarketingLayout from "../layouts/MarketingLayout.astro"
+
+const version = packageJson.version
+
+const quickLinks = [
+  { label: "Docs", href: withBase("docs/"), dot: "bg-[var(--home-blue)]", hint: "Guides & concepts" },
+  { label: "Adapters", href: withBase("docs/adapters/"), dot: "bg-[var(--home-gold)]", hint: "HTTP & storage" },
+  { label: "Cookbook", href: withBase("docs/cookbook/"), dot: "bg-[var(--home-crimson)]", hint: "Recipes" },
+  { label: "Reference", href: withBase("docs/reference/"), dot: "bg-[var(--home-emerald)]", hint: "API & /v1" },
+] as const
+---
+
+<MarketingLayout
+  title="404 — Page not found | Pipes"
+  description="The requested Pipes page could not be found."
+  noIndex
+>
+  <SiteHeader {version} />
+  <main
+    id="main-content"
+    class="mx-auto flex w-full max-w-6xl flex-1 items-center justify-center px-4 py-14 sm:px-6 sm:py-20"
+  >
+    <section class="ink-frame-lg w-full max-w-2xl overflow-hidden rounded-xl" aria-labelledby="not-found-heading">
+      <div class="four-color-rail" aria-hidden="true"></div>
+
+      <div class="p-6 sm:p-8">
+        <div
+          class="inline-flex items-center gap-2 rounded border border-[var(--home-border-ink)] bg-[var(--home-surface-muted)] px-2.5 py-1"
+        >
+          <span
+            class="size-2 shrink-0 rounded-[2px] border border-[var(--home-border-ink)] bg-[var(--home-crimson)]"
+            aria-hidden="true"
+          ></span>
+          <span class="home-mono text-[11px] font-bold uppercase tracking-[0.09em] text-[var(--home-ink)]">
+            404 · Not found
+          </span>
+        </div>
+
+        <h1
+          id="not-found-heading"
+          class="home-display mt-4 text-[2rem] font-extrabold leading-[1.05] tracking-[-0.03em] text-[var(--home-ink)] sm:text-[2.6rem]"
+        >
+          Page not found.
+        </h1>
+
+        <p class="mt-3 max-w-xl text-[1rem] leading-[1.55] text-[var(--home-ink-soft)]">
+          This route does not exist in the Pipes site or documentation. Return to the homepage or jump directly to a
+          docs section below.
+        </p>
+
+        <div class="mt-6 flex flex-wrap items-center gap-3">
+          <a href={withBase()} class="ink-btn ink-btn-primary">
+            <span aria-hidden="true">←</span>
+            Home
+          </a>
+        </div>
+
+        <div class="mt-7 border-t border-[var(--home-rule)] pt-5">
+          <p class="home-mono text-[11px] font-bold uppercase tracking-[0.09em] text-[var(--home-muted)]">
+            Documentation
+          </p>
+          <div class="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+            {
+              quickLinks.map(link => (
+                <a
+                  href={link.href}
+                  class="ink-link-card group flex min-w-0 flex-col justify-between p-3 no-underline"
+                >
+                  <span class="flex items-center justify-between gap-1.5">
+                    <span class="flex items-center gap-1.5">
+                      <span
+                        class:list={["size-2 shrink-0 rounded-[2px] border border-[var(--home-border-ink)]", link.dot]}
+                        aria-hidden="true"
+                      />
+                      <span class="home-display text-[0.95rem] font-extrabold text-[var(--home-ink)]">
+                        {link.label}
+                      </span>
+                    </span>
+                    <span
+                      class="home-mono text-[12px] font-bold text-[var(--home-muted)] transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-[var(--home-ink)]"
+                      aria-hidden="true"
+                    >
+                      →
+                    </span>
+                  </span>
+                  <span class="home-mono mt-1.5 text-[10.5px] text-[var(--home-muted)]">{link.hint}</span>
+                </a>
+              ))
+            }
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <SiteFooter />
+</MarketingLayout>

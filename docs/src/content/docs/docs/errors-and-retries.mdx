@@ -1,0 +1,218 @@
+---
+title: Errors, retries & cancellation
+description: Separate semantic retries from infrastructure backoff, classify NonRetriableError, handle AbortSignal events cleanly, and cancel or retry failed runs.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+import RetryEscalationDiagram from "../../../components/docs/RetryEscalationDiagram.astro"
+
+Pipes separates business retries (work ran cleanly but missed criteria) from infrastructure retries (network timeouts, 503s, rate limits) into **two independent retry axes**.
+
+<RetryEscalationDiagram />
+
+## Two independent retry axes
+
+| Dimension | Semantic retry ([`retry()`](/docs/reference/directives/)) | Infrastructure retry ([`step.retryPolicy`](/docs/reference/workflows-and-steps/)) |
+| --- | --- | --- |
+| **Triggered by** | Returning `retry({ patch?, note?, delayMs? })` | Uncaught error in `run()`, `decide()`, or `ctx()`, or `step_timeout` |
+| **Counter** | `attempt` (`1..maxAttempts`); resets `infraAttempt = 1` | `infraAttempt` (`1..retryPolicy.maximumAttempts`) |
+| **Default limit** | `3` (`DEFAULT_MAX_ATTEMPTS`) | `1` (`DEFAULT_STEP_RETRY_POLICY.maximumAttempts`, opt-in) |
+| **Delay** | Optional `delayMs` | Exponential backoff (`initialIntervalMs * backoffCoefficient ** (infraAttempt - 1)`, capped at `maximumIntervalMs`) |
+| **State patched?** | Yes | No (state remains at pre-step snapshot) |
+| **Counts against `maxTransitions`?** | Yes | No |
+| **When exhausted** | Applies [`onExhausted`](/docs/reference/directives/) (`"fail"`, `{ waitFor }`, `{ goto }`) | **Always fails** immediately (`status: "failed"`, `retryable: false`); never triggers `onExhausted` |
+
+### Semantic retries & exhaustion policies
+
+Use `retry()` when your step can record diagnostic feedback in state and try again:
+
+```ts
+const draft = supportTriage.step("draft", {
+  maxAttempts: 3,
+  onExhausted: { waitFor: "specialist_help", meta: { queue: "tier-2" } },
+  run: async ({ state, attempt, ctx, next, retry }) => {
+    const candidate = await ctx.generateDraft(state)
+    const missing = checkRequiredSections(candidate)
+    if (missing.length > 0) {
+      return retry({
+        note: `Attempt ${attempt} missing sections: ${missing.join(", ")}`,
+        patch: draftState => {
+          draftState.notes.push(`Include: ${missing.join(", ")}`)
+        },
+        delayMs: 500,
+      })
+    }
+    return next({ draft: candidate })
+  },
+})
+```
+
+- **`onExhausted: { waitFor, meta? }`:** Parks in `waiting` (14-day default timeout, `onTimeout: "fail"`), merges `{ ...meta, exhausted: true, reason }` into `run.waiting.meta`, and resets `attempt = 1` when resumed.
+- **`onExhausted: { goto: stepId }`:** Redirects once with re-escalation disabled so fallback cycles always terminate.
+- **`maxVisits` (default `5`):** Caps total entries into a step across [`goto()`](/docs/reference/directives/) loops; exceeding it applies the target step's `onExhausted`.
+- **`maxTransitions` (default `25`, max `300`):** Hard workflow-wide ceiling; exceeding it always fails with [`cycle_limit_exceeded`](/docs/reference/errors/).
+- **`onExhausted` applies only to semantic `maxAttempts` and `maxVisits`**—never to `step.retryPolicy`.
+
+### Infrastructure retries (`step.retryPolicy`)
+
+Opt in per step for idempotent calls to flaky external services:
+
+```ts
+const fetchAccount = workflow.step("fetch_account", {
+  timeoutMs: 10_000,
+  retryPolicy: {
+    maximumAttempts: 4,
+    initialIntervalMs: 1_000, // default: 1_000ms
+    backoffCoefficient: 2, // default: 2
+    maximumIntervalMs: 30_000, // default: 60_000ms
+  },
+  run: async ({ state, ctx, signal, next }) => {
+    const account = await ctx.crm.getAccount(state.accountId, { signal })
+    return next({ accountTier: account.tier })
+  },
+})
+```
+
+Errors thrown inside [`ctx()`](/docs/runtime-and-topologies/) follow the same `step.retryPolicy`, `NonRetriableError`, and abort classification as `step.run()`.
+
+<Aside type="note" title="Why maximumAttempts defaults to 1">
+  LLM calls, payments, and external mutations are expensive or non-idempotent. Defaulting `retryPolicy.maximumAttempts` to `1` prevents silent double-billing; opt in explicitly on idempotent steps.
+</Aside>
+
+## `PipeError` vs `NonRetriableError`
+
+Pipes uses two error classes (documented in full in [Errors & error codes](/docs/reference/errors/)):
+
+- **[`PipeError(message, { code, status?, details?, cause? })`](/docs/reference/errors/):** Standard error for definition, client, and HTTP API errors. Every error thrown by [`PipeClient`](/docs/reference/pipe-client/) and [`createHttpPipeClient`](/docs/reference/pipe-client/) is a `PipeError`.
+- **[`NonRetriableError(message, { code?, details?, cause? })`](/docs/reference/errors/):** Subclass of `PipeError` (default `code: "non_retriable"`), branded so [`isNonRetriableError(error)`](/docs/reference/errors/) works across bundle boundaries.
+
+Throw `NonRetriableError` for permanent failures (400 validation errors, declined cards, missing records). Even when `retryPolicy.maximumAttempts > 1`, Pipes fails the run immediately on attempt 1:
+
+```ts
+import { NonRetriableError, isNonRetriableError } from "@we-are-singular/pipes"
+
+const charge = workflow.step("charge", {
+  retryPolicy: { maximumAttempts: 4 },
+  run: async ({ state, ctx, next }) => {
+    try {
+      const res = await ctx.payments.charge(state.orderId)
+      if (res.status === 402) {
+        throw new NonRetriableError("Card declined", {
+          code: "card_declined",
+          details: { orderId: state.orderId },
+        })
+      }
+      return next({ chargeId: res.id })
+    } catch (error) {
+      if (isNonRetriableError(error)) throw error
+      throw error
+    }
+  },
+})
+```
+
+### Step failure classification
+
+| Error code | Retryable via `retryPolicy`? | Cause |
+| --- | --- | --- |
+| `uncaught_error` | Yes | Unhandled `Error` in `run`, `decide`, or `ctx` |
+| `step_timeout` | Yes | `step.timeoutMs` or `worker.stepTimeoutMs` exceeded |
+| `non_retriable` (or custom) | No | `throw new NonRetriableError(...)` |
+| `state_not_serializable` | No | Non-JSON value in state, patch, `waiting.meta`, or `metrics` |
+| `state_validation_failed` | No | Initial state, step patch, or signal patch failed `workflow.state` |
+| `output_validation_failed` | No | `step.run()` output failed `step.output` |
+| `signal_validation_failed` | No | Signal payload failed declarative `signals[name]` schema on resume |
+| `invalid_directive` | No | Invalid directive argument, unknown `goto` target, or non-directive return |
+| `attempts_exhausted` | No | Semantic `retry()` exceeded `maxAttempts` with `onExhausted: "fail"` |
+| `cycle_limit_exceeded` | No | `maxVisits` or `maxTransitions` exceeded |
+| `wait_timeout` | No | `waitFor` expired with `onTimeout: "fail"` |
+
+For all client, HTTP, and runtime `PipeError.code` values and status mappings, see [Errors & error codes](/docs/reference/errors/).
+
+## Cooperative cancellation and `AbortSignal`
+
+Every `step.run()`, `step.decide()`, and `ctx()` call receives a Web `AbortSignal` (`signal`). Forward it to `fetch()`, database drivers, and agent sessions. Four runtime events fire `signal`:
+
+| Event | Trigger | Behavior |
+| --- | --- | --- |
+| **Run canceled** | [`client.cancel(runId)`](/docs/reference/pipe-client/) (local, PostgreSQL `LISTEN`/`NOTIFY`, or `cancelCheckMs`) | Marks attempt canceled and halts; run stays `canceled`. |
+| **Step timeout** | `step.timeoutMs` or [`worker.stepTimeoutMs`](/docs/reference/pipe-server/) (default `300_000ms`; `0` disables) | Classifies as `step_timeout` and applies `step.retryPolicy` (takes precedence even if aborted code throws `NonRetriableError`). |
+| **Graceful shutdown** | `server.stop()` drain | Parks the run for 1 second and resumes on the next worker claim without spending `attempt` or `infraAttempt`. |
+| **Lease lost** | Run lease or entity lock renewal failed | Halts immediately without overwriting newer state. |
+
+`signal.reason` is a `PipeError` (`code: "run_aborted"`, `details: { reason }`) for cancel, shutdown, and lease loss, and an `Error` instance for step timeout.
+
+<Aside type="caution" title="Never swallow AbortError inside step.run()">
+  When catching around `fetch(..., { signal })` or an SDK call, always re-throw if `signal.aborted` is `true`. Returning a normal directive after swallowing an abort prevents Pipes from classifying the timeout, cancel, or graceful shutdown yield.
+</Aside>
+
+```ts
+const callWebhook = workflow.step("call_webhook", {
+  timeoutMs: 15_000,
+  retryPolicy: { maximumAttempts: 3 },
+  run: async ({ state, signal, next }) => {
+    const response = await fetch(state.webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: state.id }),
+      signal,
+    })
+    if (!response.ok && response.status >= 400 && response.status < 500) {
+      throw new NonRetriableError(`Webhook rejected payload (${response.status})`, {
+        code: "webhook_rejected",
+      })
+    }
+    if (!response.ok) throw new Error(`Webhook transient failure (${response.status})`)
+    return next({ delivered: true })
+  },
+})
+```
+
+## Canceling runs with `client.cancel()`
+
+[`client.cancel(runId)`](/docs/reference/pipe-client/) is durable-first and cluster-safe:
+
+1. Commits `status = "canceled"` and a `cancel` transition so mid-step workers cannot overwrite state later.
+2. Aborts any local worker immediately and broadcasts cancellation to remote PostgreSQL workers via `LISTEN`/`NOTIFY` (`cancelCheckMs` fallback).
+3. Emits [`workflow:cancel`](/docs/reference/hooks/) and stops pending waits or timers.
+
+Canceling an already-`canceled` run is an idempotent no-op returning the [`PipeRun`](/docs/reference/models/). Canceling a `completed` or `failed` run throws `PipeError` (`409` [`run_finished`](/docs/reference/errors/)).
+
+## Retrying failed or canceled runs with `client.retry()`
+
+Terminal runs are immutable audit records. Recover a `failed` or `canceled` run with [`client.retry(runId, options?)`](/docs/reference/pipe-client/):
+
+```ts
+const retried = await client.retry(failedRun.id, {
+  // Omitted (`undefined`): resumes from `failedRun.currentStep`.
+  // `null`: restarts from step 0. Or pass any declared step ID:
+  startAt: "payout",
+  // Optional partial state patch validated against workflow.state.
+  patch: { accountNumber: "corrected-iban-123" },
+  note: "Corrected beneficiary account after bank rejection",
+})
+
+console.log(retried.id) // New run ID
+console.log(retried.retriedFromRunId) // failedRun.id
+console.log(retried.externalKey) // Inherited from failedRun.externalKey
+```
+
+Key rules for [`RetryOptions`](/docs/reference/pipe-client/):
+
+- **Only `failed` or `canceled` runs are retryable.** Active or `completed` runs throw `PipeError` (`409` [`run_not_retryable`](/docs/reference/errors/)).
+- **Not idempotent:** `RetryOptions` has no `idempotencyKey`; calling `retry()` twice creates two new runs.
+- **`startAt`:** Omit (`undefined`) to resume at `failedRun.currentStep`; pass `null` to restart at `steps[0]`.
+- **Fresh budgets & lineage:** Copies final state (plus optional `patch`), resets visit/transition counts and metrics to zero, sets `retriedFromRunId`, and inherits `externalKey` (exempt from `uniqueExternalKey: true` conflicts).
+
+<CardGrid>
+  <LinkCard
+    title="Errors & error codes reference"
+    href="/docs/reference/errors/"
+    description="Complete catalog of PipeError, NonRetriableError, and HTTP/client error codes."
+  />
+  <LinkCard
+    title="Testing workflows"
+    href="/docs/testing/"
+    description="Verify retry loops, NonRetriableError, timeouts, and cancellation in Vitest."
+  />
+</CardGrid>

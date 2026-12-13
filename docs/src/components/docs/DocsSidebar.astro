@@ -1,0 +1,192 @@
+---
+import MobileMenuFooter from "@astrojs/starlight/components/MobileMenuFooter.astro"
+import SidebarPersister from "@astrojs/starlight/components/SidebarPersister.astro"
+import SidebarSublist from "@astrojs/starlight/components/SidebarSublist.astro"
+import type { StarlightRouteData } from "@astrojs/starlight/route-data"
+
+const { sidebar } = Astro.locals.starlightRoute
+
+type SidebarEntry = StarlightRouteData["sidebar"][number]
+type SidebarGroup = Extract<SidebarEntry, { type: "group" }>
+
+function assertTopLevelGroups(entries: SidebarEntry[]): asserts entries is SidebarGroup[] {
+  if (entries.some(entry => entry.type !== "group")) {
+    throw new Error("Pipes documentation areas must be top-level Starlight sidebar groups.")
+  }
+}
+
+function containsCurrentPage(entries: SidebarEntry[]): boolean {
+  return entries.some(entry =>
+    entry.type === "link" ? entry.isCurrent : containsCurrentPage(entry.entries),
+  )
+}
+
+function firstLink(entries: SidebarEntry[]): string | undefined {
+  for (const entry of entries) {
+    if (entry.type === "link") return entry.href
+    const nestedLink = firstLink(entry.entries)
+    if (nestedLink) return nestedLink
+  }
+}
+
+assertTopLevelGroups(sidebar)
+
+const areaTones = {
+  Learn: "blue",
+  Adapters: "gold",
+  Cookbook: "red",
+  Reference: "emerald",
+} as const
+
+const activeArea = sidebar.find(area => containsCurrentPage(area.entries)) ?? sidebar[0]
+---
+
+<SidebarPersister>
+  <nav class="docs-area-switcher" aria-label="Documentation areas">
+    <ul>
+      {
+        sidebar.map(area => {
+          const href = firstLink(area.entries)
+          const isActive = area === activeArea
+          const tone = areaTones[area.label as keyof typeof areaTones] ?? "blue"
+
+          return (
+            <li>
+              <a href={href} aria-current={isActive ? "location" : undefined} data-area-tone={tone}>
+                <span class="docs-area-switcher__pip" data-tone={tone} aria-hidden="true" />
+                <span class="docs-area-switcher__label">{area.label}</span>
+                <span class="docs-area-switcher__arrow" aria-hidden="true">→</span>
+              </a>
+            </li>
+          )
+        })
+      }
+    </ul>
+  </nav>
+
+  {activeArea && <SidebarSublist sublist={activeArea.entries} />}
+</SidebarPersister>
+
+<div class="md:sl-hidden">
+  <MobileMenuFooter />
+</div>
+
+<style>
+  @layer pipes {
+    .docs-area-switcher {
+      background: var(--pipes-bg);
+      border: 1.5px solid var(--pipes-border);
+      border-radius: var(--pipes-radius-md);
+      margin-bottom: 1.45rem;
+      padding: 0.3rem;
+    }
+
+    .docs-area-switcher ul {
+      display: grid;
+      gap: 0.25rem;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+
+    .docs-area-switcher a {
+      align-items: center;
+      border: 2px solid transparent;
+      border-radius: 0.45rem;
+      color: var(--pipes-text-muted);
+      display: flex;
+      font-family: var(--pipes-font-display);
+      font-size: 0.9rem;
+      font-weight: 700;
+      gap: 0.6rem;
+      letter-spacing: -0.01em;
+      min-height: 2.45rem;
+      padding: 0.48rem 0.65rem;
+      text-decoration: none;
+      transition:
+        background-color 120ms ease,
+        border-color 120ms ease,
+        box-shadow 120ms ease,
+        color 120ms ease,
+        transform 120ms ease;
+    }
+
+    .docs-area-switcher a:hover {
+      background: var(--pipes-surface-hover);
+      color: var(--pipes-text);
+    }
+
+    .docs-area-switcher a[aria-current="location"] {
+      background: var(--pipes-surface);
+      border-color: var(--pipes-ink);
+      box-shadow: var(--pipes-shadow-xs);
+      color: var(--pipes-text);
+    }
+
+    .docs-area-switcher__pip {
+      border: 1.5px solid var(--pipes-ink);
+      border-radius: 2px;
+      flex: none;
+      height: 0.625rem;
+      width: 0.625rem;
+    }
+
+    .docs-area-switcher__pip[data-tone="blue"] {
+      background: var(--pipes-rail-blue);
+    }
+
+    .docs-area-switcher__pip[data-tone="gold"] {
+      background: var(--pipes-rail-gold);
+    }
+
+    .docs-area-switcher__pip[data-tone="red"] {
+      background: var(--pipes-rail-red);
+    }
+
+    .docs-area-switcher__pip[data-tone="emerald"] {
+      background: var(--pipes-rail-emerald);
+    }
+
+    .docs-area-switcher__label {
+      flex: 1 1 auto;
+    }
+
+    .docs-area-switcher__arrow {
+      color: var(--pipes-text-faint);
+      font-family: var(--pipes-font-mono);
+      font-size: 0.78rem;
+      font-weight: 700;
+      opacity: 0;
+      transition:
+        opacity 120ms ease,
+        transform 120ms ease,
+        color 120ms ease;
+    }
+
+    .docs-area-switcher a:hover .docs-area-switcher__arrow {
+      opacity: 0.7;
+      transform: translateX(2px);
+    }
+
+    .docs-area-switcher a[aria-current="location"] .docs-area-switcher__arrow {
+      color: var(--pipes-text);
+      opacity: 1;
+    }
+
+    .docs-area-switcher a:focus-visible {
+      outline: 2px solid var(--pipes-rail-blue);
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .docs-area-switcher a,
+      .docs-area-switcher__arrow {
+        transition: none;
+      }
+
+      .docs-area-switcher a:hover .docs-area-switcher__arrow {
+        transform: none;
+      }
+    }
+  }
+</style>

@@ -1,0 +1,315 @@
+<figure class="topology-diagram not-content" aria-labelledby="topology-diagram-title">
+  <figcaption>
+    <span class="topology-diagram__pip" aria-hidden="true" />
+    <strong id="topology-diagram-title">Deployment topologies</strong>
+  </figcaption>
+
+  <div class="topo-grid">
+    <section class="topo-card topo-card--emerald">
+      <header class="topo-card__head">
+        <span class="topo-pill topo-pill--emerald">01 · Embedded</span>
+        <h4>Embedded</h4>
+      </header>
+
+      <div class="topo-stack">
+        <div class="topo-node">
+          <strong>App + <code>PipeApi</code> + <code>PipeServer</code></strong>
+          <small>One Node process via <code>server.client</code>.</small>
+        </div>
+
+        <div class="topo-arrow" aria-hidden="true">
+          <svg viewBox="0 0 20 22" fill="none">
+            <path d="M10 2 V20 M6 6 L10 2 L14 6 M6 16 L10 20 L14 16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+
+        <div class="topo-node topo-node--db">
+          <strong>SQLite or PostgreSQL</strong>
+          <small>Zero extra services; ideal for dev &amp; tests.</small>
+        </div>
+      </div>
+    </section>
+
+    <section class="topo-card topo-card--gold">
+      <header class="topo-card__head">
+        <span class="topo-pill topo-pill--gold">02 · Standalone</span>
+        <h4>Standalone</h4>
+      </header>
+
+      <div class="topo-stack">
+        <div class="topo-node">
+          <strong><code>PipeServer</code> + built-in <code>/v1</code></strong>
+          <small>Remote callers use <code>createHttpPipeClient</code>.</small>
+        </div>
+
+        <div class="topo-arrow" aria-hidden="true">
+          <svg viewBox="0 0 20 22" fill="none">
+            <path d="M10 2 V20 M6 6 L10 2 L14 6 M6 16 L10 20 L14 16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+
+        <div class="topo-node topo-node--db">
+          <strong>SQLite or PostgreSQL</strong>
+          <small>Isolates workers from your main web app.</small>
+        </div>
+      </div>
+    </section>
+
+    <section class="topo-card topo-card--blue">
+      <header class="topo-card__head">
+        <span class="topo-pill topo-pill--blue">03 · Multi-node</span>
+        <h4>Multi-node Postgres</h4>
+      </header>
+
+      <div class="topo-stack">
+        <div class="topo-node">
+          <div class="topo-split-chips">
+            <span class="topo-chip topo-chip--gold"><code>PipeApi</code> × N</span>
+            <span class="topo-chip topo-chip--blue"><code>PipeServer</code> × N</span>
+          </div>
+          <small>Stateless APIs and exclusive worker claims.</small>
+        </div>
+
+        <div class="topo-arrow" aria-hidden="true">
+          <svg viewBox="0 0 20 22" fill="none">
+            <path d="M10 2 V20 M6 6 L10 2 L14 6 M6 16 L10 20 L14 16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+
+        <div class="topo-node topo-node--db">
+          <strong>PostgreSQL</strong>
+          <small>Shared state, locks, and crash takeover.</small>
+        </div>
+      </div>
+    </section>
+  </div>
+</figure>
+
+<style>
+  .topology-diagram {
+    --diag-pad: clamp(1.1rem, 2.6vw, 1.55rem);
+    background-color: var(--pipes-surface);
+    background-image:
+      linear-gradient(to right, var(--pipes-grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--pipes-grid-line) 1px, transparent 1px);
+    background-size: 24px 24px;
+    border: 2px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-lg);
+    box-shadow: var(--pipes-shadow-sm);
+    margin: 2rem 0 2.5rem;
+    overflow: hidden;
+    padding: var(--diag-pad);
+  }
+
+  figcaption {
+    align-items: center;
+    background: var(--pipes-surface-subtle);
+    border-bottom: 2px solid var(--pipes-ink);
+    display: flex;
+    gap: 0.55rem;
+    margin: calc(var(--diag-pad) * -1) calc(var(--diag-pad) * -1) var(--diag-pad);
+    padding: 0.8rem var(--diag-pad);
+  }
+
+  .topology-diagram__pip {
+    background: var(--pipes-rail-emerald);
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: 2px;
+    flex: none;
+    height: 0.62rem;
+    width: 0.62rem;
+  }
+
+  figcaption strong {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: clamp(1.05rem, 2.2vw, 1.28rem);
+    font-weight: 800;
+    letter-spacing: -0.022em;
+    line-height: 1.2;
+  }
+
+  .topology-diagram code {
+    background: var(--pipes-code-bg);
+    border: 1px solid var(--pipes-code-border);
+    border-radius: 0.28rem;
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-mono);
+    font-size: 0.7rem;
+    padding: 0.04rem 0.24rem;
+  }
+
+  .topo-grid {
+    display: grid;
+    gap: 0.85rem;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .topo-card {
+    background: var(--pipes-surface);
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-md);
+    display: flex;
+    flex-direction: column;
+    gap: 0.7rem;
+    overflow: hidden;
+    padding: 0.95rem 0.85rem 0.85rem;
+    position: relative;
+  }
+
+  .topo-card::before {
+    content: "";
+    height: 3px;
+    inset: 0 0 auto 0;
+    position: absolute;
+  }
+
+  .topo-card--emerald::before {
+    background: var(--pipes-rail-emerald);
+  }
+
+  .topo-card--gold::before {
+    background: var(--pipes-rail-gold);
+  }
+
+  .topo-card--blue::before {
+    background: var(--pipes-rail-blue);
+  }
+
+  .topo-card__head {
+    display: grid;
+    gap: 0.3rem;
+    justify-items: start;
+  }
+
+  .topo-card__head h4 {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: 0.98rem;
+    font-weight: 800;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+    margin: 0;
+  }
+
+  .topo-pill {
+    border: 1px solid transparent;
+    border-radius: 0.3rem;
+    font-family: var(--pipes-font-mono);
+    font-size: 0.62rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 0.14rem 0.45rem;
+    text-transform: uppercase;
+  }
+
+  .topo-pill--emerald {
+    background: var(--pipes-accent-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-emerald) 45%, var(--pipes-border));
+    color: var(--pipes-accent-ink);
+  }
+
+  .topo-pill--gold {
+    background: var(--pipes-gold-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-gold) 65%, var(--pipes-border));
+    color: var(--pipes-gold);
+  }
+
+  .topo-pill--blue {
+    background: var(--pipes-blue-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-blue) 45%, var(--pipes-border));
+    color: var(--pipes-blue);
+  }
+
+  .topo-stack {
+    display: grid;
+    flex: 1;
+    gap: 0.25rem;
+    grid-template-rows: 1fr auto 1fr;
+  }
+
+  .topo-node {
+    align-content: start;
+    background: var(--pipes-surface-subtle);
+    border: 1px solid var(--pipes-border);
+    border-radius: 0.5rem;
+    display: grid;
+    gap: 0.28rem;
+    padding: 0.68rem 0.74rem;
+  }
+
+  .topo-node--db {
+    border: 1.5px dashed var(--pipes-border-mid);
+  }
+
+  .topo-node strong {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: 0.84rem;
+    font-weight: 700;
+    line-height: 1.3;
+  }
+
+  .topo-node small {
+    color: var(--pipes-text-muted);
+    font-size: 0.75rem;
+    line-height: 1.44;
+  }
+
+  .topo-split-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .topo-chip {
+    border: 1px solid transparent;
+    border-radius: 0.32rem;
+    font-family: var(--pipes-font-mono);
+    font-size: 0.66rem;
+    font-weight: 700;
+    padding: 0.14rem 0.4rem;
+  }
+
+  .topo-chip code {
+    background: transparent;
+    border: 0;
+    color: inherit;
+    font-size: inherit;
+    padding: 0;
+  }
+
+  .topo-chip--gold {
+    background: var(--pipes-gold-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-gold) 65%, var(--pipes-border));
+    color: var(--pipes-gold);
+  }
+
+  .topo-chip--blue {
+    background: var(--pipes-blue-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-blue) 45%, var(--pipes-border));
+    color: var(--pipes-blue);
+  }
+
+  .topo-arrow {
+    color: var(--pipes-text-muted);
+    display: flex;
+    justify-content: center;
+    padding: 0.06rem 0;
+  }
+
+  .topo-arrow svg {
+    height: 20px;
+    width: 18px;
+  }
+
+  @media (max-width: 56rem) {
+    .topo-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .topo-stack {
+      grid-template-rows: auto auto auto;
+    }
+  }
+</style>

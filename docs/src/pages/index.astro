@@ -1,0 +1,64 @@
+---
+import packageJson from "../../../package.json"
+import DocsIndexStrip from "../components/marketing/DocsIndexStrip.astro"
+import HeroWorkbench from "../components/marketing/HeroWorkbench.astro"
+import PracticalGrid from "../components/marketing/PracticalGrid.astro"
+import SiteFooter from "../components/marketing/SiteFooter.astro"
+import SiteHeader from "../components/marketing/SiteHeader.astro"
+import { resolveSiteUrl, siteMeta, withBase } from "../config/site"
+import MarketingLayout from "../layouts/MarketingLayout.astro"
+
+const site = resolveSiteUrl(Astro.site)
+const homeUrl = new URL(withBase(), site).href
+const version = packageJson.version
+
+const structuredData = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": `${homeUrl}#organization`,
+      name: siteMeta.organization.name,
+      url: siteMeta.organization.url,
+      logo: new URL(withBase("pipe-mark.svg"), site).href,
+      sameAs: [siteMeta.repository],
+    },
+    {
+      "@type": "WebSite",
+      "@id": `${homeUrl}#website`,
+      name: siteMeta.name,
+      alternateName: siteMeta.shortName,
+      url: homeUrl,
+      description: siteMeta.description,
+      inLanguage: "en",
+      publisher: { "@id": `${homeUrl}#organization` },
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": `${homeUrl}#software`,
+      name: siteMeta.packageName,
+      alternateName: siteMeta.shortName,
+      url: homeUrl,
+      description: siteMeta.description,
+      codeRepository: siteMeta.repository,
+      programmingLanguage: "TypeScript",
+      runtimePlatform: "Node.js 26+",
+      version,
+      license: `${siteMeta.repository}/blob/main/LICENSE`,
+      isAccessibleForFree: true,
+      author: { "@id": `${homeUrl}#organization` },
+    },
+  ],
+}
+---
+
+<MarketingLayout structuredData={structuredData}>
+  <div id="top"></div>
+  <SiteHeader {version} homeHref="#top" />
+  <main id="main-content" class="flex-1">
+    <HeroWorkbench />
+    <PracticalGrid />
+    <DocsIndexStrip />
+  </main>
+  <SiteFooter homeHref="#top" />
+</MarketingLayout>

@@ -1,0 +1,413 @@
+<figure class="step-flow not-content" aria-labelledby="step-flow-title">
+  <figcaption>
+    <span class="step-flow__pip" aria-hidden="true" />
+    <strong id="step-flow-title">Step execution flow</strong>
+  </figcaption>
+
+  <div class="step-flow__layout">
+    <div class="step-flow__main">
+      <div class="sf-box sf-box--blue">
+        <div class="sf-box__head">
+          <span class="sf-pill sf-pill--blue">01 · Run</span>
+          <strong><code>step.run()</code></strong>
+        </div>
+        <small>Receives frozen state, per-step <code>ctx()</code>, and directive helpers.</small>
+      </div>
+
+      <div class="sf-branch-svg" aria-hidden="true">
+        <svg viewBox="0 0 600 32" fill="none" preserveAspectRatio="none" class="sf-svg--desktop">
+          <path d="M300 0 V13 H100 V28" stroke="currentColor" stroke-width="1.5" />
+          <path d="M300 13 V28" stroke="currentColor" stroke-width="1.5" />
+          <path d="M300 13 H500 V28" stroke="currentColor" stroke-width="1.5" />
+          <path d="M95 23 L100 29 L105 23" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M295 23 L300 29 L305 23" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M495 23 L500 29 L505 23" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <svg viewBox="0 0 24 20" fill="none" class="sf-svg--mobile">
+          <path d="M12 0 V17 M7 12 L12 18 L17 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </div>
+
+      <div class="sf-paths">
+        <div class="sf-path sf-path--emerald">
+          <span class="sf-pill sf-pill--emerald">Directive</span>
+          <b>Returns directive</b>
+          <small><code>next()</code>, <code>done()</code>, <code>goto()</code>, <code>retry()</code>, <code>waitFor()</code>, <code>sleep()</code></small>
+        </div>
+
+        <div class="sf-path sf-path--blue">
+          <span class="sf-pill sf-pill--blue">Decided</span>
+          <b>Value → <code>decide()</code></b>
+          <small>Validates optional <code>output</code>, then maps to directive.</small>
+        </div>
+
+        <div class="sf-path sf-path--gold">
+          <span class="sf-pill sf-pill--gold">Direct</span>
+          <b>Patch / <code>void</code></b>
+          <small>Wraps returned patch or <code>void</code> as implicit <code>next()</code>.</small>
+        </div>
+      </div>
+
+      <div class="sf-branch-svg" aria-hidden="true">
+        <svg viewBox="0 0 600 32" fill="none" preserveAspectRatio="none" class="sf-svg--desktop">
+          <path d="M100 0 V13 H300 V28" stroke="currentColor" stroke-width="1.5" />
+          <path d="M300 0 V28" stroke="currentColor" stroke-width="1.5" />
+          <path d="M500 0 V13 H300" stroke="currentColor" stroke-width="1.5" />
+          <path d="M295 23 L300 29 L305 23" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <svg viewBox="0 0 24 20" fill="none" class="sf-svg--mobile">
+          <path d="M12 0 V17 M7 12 L12 18 L17 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </div>
+
+      <div class="sf-box sf-box--emerald">
+        <div class="sf-box__head">
+          <span class="sf-pill sf-pill--emerald">02 · Commit</span>
+          <strong>Validate &amp; commit</strong>
+        </div>
+        <small>Applies Immer patch, validates <code>workflow.state</code>, commits frozen state.</small>
+      </div>
+    </div>
+
+    <aside class="sf-error-rail" aria-label="Error and retry branch">
+      <span class="sf-pill sf-pill--red">On error / timeout</span>
+
+      <div class="sf-error-item sf-error-item--red">
+        <b><code>NonRetriableError</code> / schema</b>
+        <small>Fails run immediately.</small>
+      </div>
+
+      <div class="sf-error-item sf-error-item--gold">
+        <b>Transient / <code>timeoutMs</code></b>
+        <small>Retries via <code>retryPolicy</code>, then fails.</small>
+      </div>
+    </aside>
+  </div>
+
+  <div class="sf-finally">
+    <span class="sf-pill sf-pill--neutral">finally</span>
+    <p>Disposes <code>ctx()[Symbol.asyncDispose]()</code> after every attempt.</p>
+  </div>
+</figure>
+
+<style>
+  .step-flow {
+    --diag-pad: clamp(1.1rem, 2.6vw, 1.55rem);
+    background-color: var(--pipes-surface);
+    background-image:
+      linear-gradient(to right, var(--pipes-grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--pipes-grid-line) 1px, transparent 1px);
+    background-size: 24px 24px;
+    border: 2px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-lg);
+    box-shadow: var(--pipes-shadow-sm);
+    margin: 2rem 0 2.5rem;
+    overflow: hidden;
+    padding: var(--diag-pad);
+  }
+
+  figcaption {
+    align-items: center;
+    background: var(--pipes-surface-subtle);
+    border-bottom: 2px solid var(--pipes-ink);
+    display: flex;
+    gap: 0.55rem;
+    margin: calc(var(--diag-pad) * -1) calc(var(--diag-pad) * -1) var(--diag-pad);
+    padding: 0.8rem var(--diag-pad);
+  }
+
+  .step-flow__pip {
+    background: var(--pipes-rail-blue);
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: 2px;
+    flex: none;
+    height: 0.62rem;
+    width: 0.62rem;
+  }
+
+  figcaption strong {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: clamp(1.05rem, 2.2vw, 1.28rem);
+    font-weight: 800;
+    letter-spacing: -0.022em;
+    line-height: 1.2;
+  }
+
+  .step-flow code {
+    background: var(--pipes-code-bg);
+    border: 1px solid var(--pipes-code-border);
+    border-radius: 0.28rem;
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-mono);
+    font-size: 0.71rem;
+    padding: 0.04rem 0.25rem;
+  }
+
+  .step-flow__layout {
+    align-items: stretch;
+    display: grid;
+    gap: 0.9rem;
+    grid-template-columns: minmax(0, 1fr) 13.75rem;
+  }
+
+  .step-flow__main {
+    align-content: start;
+    display: grid;
+    gap: 0.1rem;
+  }
+
+  .sf-box {
+    background: var(--pipes-surface);
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-md);
+    display: grid;
+    gap: 0.3rem;
+    overflow: hidden;
+    padding: 0.88rem 0.95rem 0.78rem;
+    position: relative;
+  }
+
+  .sf-box::before {
+    content: "";
+    height: 3px;
+    inset: 0 0 auto 0;
+    position: absolute;
+  }
+
+  .sf-box--blue::before {
+    background: var(--pipes-rail-blue);
+  }
+
+  .sf-box--emerald::before {
+    background: var(--pipes-rail-emerald);
+  }
+
+  .sf-box__head {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+
+  .sf-box strong {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: 0.95rem;
+    font-weight: 800;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+  }
+
+  .sf-box small {
+    color: var(--pipes-text-muted);
+    font-size: 0.78rem;
+    line-height: 1.45;
+  }
+
+  .sf-pill {
+    border: 1px solid transparent;
+    border-radius: 0.3rem;
+    font-family: var(--pipes-font-mono);
+    font-size: 0.62rem;
+    font-weight: 700;
+    justify-self: start;
+    letter-spacing: 0.04em;
+    padding: 0.14rem 0.45rem;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .sf-pill--blue {
+    background: var(--pipes-blue-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-blue) 45%, var(--pipes-border));
+    color: var(--pipes-blue);
+  }
+
+  .sf-pill--emerald {
+    background: var(--pipes-accent-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-emerald) 45%, var(--pipes-border));
+    color: var(--pipes-accent-ink);
+  }
+
+  .sf-pill--gold {
+    background: var(--pipes-gold-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-gold) 65%, var(--pipes-border));
+    color: var(--pipes-gold);
+  }
+
+  .sf-pill--red {
+    background: var(--pipes-red-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-red) 45%, var(--pipes-border));
+    color: var(--pipes-red);
+  }
+
+  .sf-pill--neutral {
+    background: var(--pipes-surface);
+    border-color: var(--pipes-border-mid);
+    color: var(--pipes-text);
+  }
+
+  .sf-branch-svg {
+    color: var(--pipes-text-muted);
+    display: grid;
+  }
+
+  .sf-svg--desktop {
+    display: block;
+    height: 28px;
+    width: 100%;
+  }
+
+  .sf-svg--mobile {
+    display: none;
+    height: 20px;
+    justify-self: center;
+    width: 24px;
+  }
+
+  .sf-paths {
+    display: grid;
+    gap: 0.55rem;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .sf-path {
+    align-content: start;
+    background: var(--pipes-surface);
+    border: 1.5px solid var(--pipes-border-mid);
+    border-radius: 0.55rem;
+    display: grid;
+    gap: 0.3rem;
+    overflow: hidden;
+    padding: 0.78rem 0.72rem 0.7rem;
+    position: relative;
+  }
+
+  .sf-path::before {
+    content: "";
+    height: 3px;
+    inset: 0 0 auto 0;
+    position: absolute;
+  }
+
+  .sf-path--emerald::before {
+    background: var(--pipes-rail-emerald);
+  }
+
+  .sf-path--blue::before {
+    background: var(--pipes-rail-blue);
+  }
+
+  .sf-path--gold::before {
+    background: var(--pipes-rail-gold);
+  }
+
+  .sf-path b {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: 0.85rem;
+    font-weight: 700;
+    line-height: 1.25;
+  }
+
+  .sf-path small {
+    color: var(--pipes-text-muted);
+    font-size: 0.74rem;
+    line-height: 1.44;
+  }
+
+  .sf-error-rail {
+    background: color-mix(in srgb, var(--pipes-red-soft) 32%, var(--pipes-surface));
+    border: 1.5px dashed color-mix(in srgb, var(--pipes-rail-red) 60%, var(--pipes-border-mid));
+    border-radius: var(--pipes-radius-md);
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    padding: 0.8rem;
+  }
+
+  .sf-error-item {
+    background: var(--pipes-surface);
+    border: 1.5px solid var(--pipes-border-mid);
+    border-radius: 0.48rem;
+    display: grid;
+    gap: 0.22rem;
+    overflow: hidden;
+    padding: 0.72rem 0.7rem 0.62rem;
+    position: relative;
+  }
+
+  .sf-error-item::before {
+    content: "";
+    height: 3px;
+    inset: 0 0 auto 0;
+    position: absolute;
+  }
+
+  .sf-error-item--red::before {
+    background: var(--pipes-rail-red);
+  }
+
+  .sf-error-item--gold::before {
+    background: var(--pipes-rail-gold);
+  }
+
+  .sf-error-item b {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: 0.82rem;
+    font-weight: 700;
+    line-height: 1.25;
+  }
+
+  .sf-error-item small {
+    color: var(--pipes-text-muted);
+    font-size: 0.74rem;
+    line-height: 1.4;
+  }
+
+  .sf-finally {
+    align-items: center;
+    background: var(--pipes-surface-subtle);
+    border: 1.5px solid var(--pipes-border-mid);
+    border-radius: var(--pipes-radius-sm);
+    display: flex;
+    gap: 0.6rem;
+    margin-top: 0.85rem;
+    padding: 0.6rem 0.85rem;
+  }
+
+  .sf-finally p {
+    color: var(--pipes-text-muted);
+    font-size: 0.79rem;
+    line-height: 1.45;
+    margin: 0;
+  }
+
+  @media (max-width: 58rem) {
+    .step-flow__layout {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  @media (max-width: 44rem) {
+    .sf-paths {
+      grid-template-columns: 1fr;
+    }
+
+    .sf-svg--desktop {
+      display: none;
+    }
+
+    .sf-svg--mobile {
+      display: block;
+    }
+
+    .sf-finally {
+      align-items: flex-start;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+  }
+</style>

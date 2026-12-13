@@ -1,0 +1,101 @@
+---
+import { withBase } from "../../config/site"
+
+const { siteTitleHref } = Astro.locals.starlightRoute
+---
+
+<span class="pipes-site-title">
+  <a href={withBase()} class="pipes-site-title__brand" aria-label="Pipes home">
+    <img src={withBase("pipe-mark.svg")} alt="" width="28" height="24" decoding="async" />
+    <strong>PIPES</strong>
+  </a>
+  <a href={siteTitleHref} class="pipes-site-title__badge">DOCS</a>
+</span>
+
+<style>
+  @layer pipes {
+    .pipes-site-title {
+      align-items: center;
+      display: inline-flex;
+      gap: 0.55rem;
+      white-space: nowrap;
+    }
+
+    .pipes-site-title__brand {
+      align-items: center;
+      color: var(--pipes-text);
+      display: inline-flex;
+      gap: 0.45rem;
+      text-decoration: none;
+    }
+
+    .pipes-site-title__brand img {
+      display: block;
+      height: 1.48rem;
+      transition: transform 150ms ease;
+      width: auto;
+    }
+
+    .pipes-site-title__brand:hover img {
+      transform: rotate(-6deg);
+    }
+
+    .pipes-site-title__brand strong {
+      color: var(--pipes-text);
+      font-family: var(--pipes-font-display);
+      font-size: 1.08rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      line-height: 1;
+      transition: color 120ms ease;
+    }
+
+    .pipes-site-title__brand:hover strong {
+      color: var(--pipes-accent-ink);
+    }
+
+    .pipes-site-title__brand:focus-visible,
+    .pipes-site-title__badge:focus-visible {
+      outline: 2px solid var(--pipes-rail-blue);
+      outline-offset: 3px;
+    }
+
+    .pipes-site-title__badge {
+      background: var(--pipes-surface);
+      border: 1.5px solid var(--pipes-ink);
+      border-radius: 0.34rem;
+      box-shadow: 1.5px 1.5px 0 var(--pipes-shadow-color);
+      color: var(--pipes-text);
+      font-family: var(--pipes-font-mono);
+      font-size: 0.68rem;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      line-height: 1;
+      padding: 0.24rem 0.46rem;
+      text-decoration: none;
+      text-transform: uppercase;
+      transition:
+        background-color 120ms ease,
+        border-color 120ms ease,
+        color 120ms ease,
+        transform 120ms ease;
+    }
+
+    .pipes-site-title__badge:hover {
+      background: var(--pipes-accent-soft);
+      border-color: var(--pipes-ink-hover);
+      color: var(--pipes-accent-ink);
+      transform: translate(-0.5px, -0.5px);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .pipes-site-title__brand img,
+      .pipes-site-title__brand:hover img,
+      .pipes-site-title__badge,
+      .pipes-site-title__badge:hover {
+        transform: none;
+        transition: none;
+      }
+    }
+  }
+</style>

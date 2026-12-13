@@ -1,0 +1,179 @@
+---
+title: Remote client & parity
+description: Use createHttpPipeClient and openPipeClient from server-side services, BFFs, and CLIs with PipeClient parity, bounded waitForRun deadlines, idempotency, and pagination.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Code written against [`PipeClient`](/docs/reference/pipe-client/) runs unchanged whether talking to an embedded worker in memory, directly to PostgreSQL, or over HTTPS to a remote [`PipeApi`](/docs/reference/pipe-api/).
+
+## Three ways to get a `PipeClient`
+
+| Factory | Transport | Owns DB connection? | Use when |
+| --- | --- | --- | --- |
+| **`server.client`** | In-process (shared [`PipeServer`](/docs/reference/pipe-server/)) | Owned by `PipeServer` | Running inside the same process as `PipeServer`. |
+| **[`openPipeClient(options)`](/docs/reference/pipe-client/)** | Direct database (SQLite or PostgreSQL; publishes cancels via `LISTEN`/`NOTIFY`) | Yes — call `await client.close()` | Backend cron job, CLI, or workerless service with direct DB access. |
+| **[`createHttpPipeClient(options)`](/docs/reference/pipe-client/)** | HTTP / HTTPS (`fetch`) against any `PipeApi` | No | Server-side callers: BFFs, Next.js/Remix server routes, microservices, and CLIs. |
+
+<Aside type="caution" title="Server-side only — call PipeApi through a BFF from browsers">
+  `createHttpPipeClient` targets **server-side** Node.js callers, not browser bundles: `@we-are-singular/pipes` has no browser entrypoint, `PipeApi` emits no CORS headers (`OPTIONS` returns `401`), and `BearerAuth` is a single admin secret that must never ship to browsers. Authenticate browser users in your BFF and call `createHttpPipeClient` from the server side.
+</Aside>
+
+## Connecting with `createHttpPipeClient`
+
+```ts
+import { createHttpPipeClient } from "@we-are-singular/pipes"
+
+const client = createHttpPipeClient({
+  // Include the API base path (default "/v1" or "<prefix>/v1"), or pass `server.address!.url`.
+  // Omitting "/v1" causes every method call to return 404 not_found.
+  baseUrl: "https://workflows.internal.example/v1",
+  token: process.env.PIPES_TOKEN,
+  timeoutMs: 15_000, // Per-request timeout (default: 30_000; 0 disables)
+})
+
+const { run, created } = await client.trigger("support-triage", {
+  state: { id: "t-42" },
+  externalKey: "ticket-42",
+  idempotencyKey: "webhook-evt-9981",
+})
+
+const finalRun = await client.waitForRun(run.id, {
+  timeoutMs: 60_000,
+  pollIntervalMs: 250,
+})
+```
+
+### Dynamic `headers` and custom `fetch`
+
+- **Rotating credentials (`headers`):** Pass a static header map or async `headers()` factory (such as short-lived OIDC/JWT tokens or trace headers). `headers` merges over `token` on every request; errors inside `headers()` raise [`PipeError`](/docs/reference/errors/) (`code: "invalid_config"`).
+- **Custom `fetch`:** Pass `fetch` for mTLS agents, proxies, or in-process testing without sockets (`fetch: request => api.fetch(request)`).
+
+See [PipeClient & HTTP client reference](/docs/reference/pipe-client/) for all `HttpPipeClientOptions`.
+
+## Full error and method parity (`PipeError`)
+
+`createHttpPipeClient` implements the complete `PipeClient` surface (`trigger`, `getRun`, `listRuns`, `waitForRun`, `signal`, `cancel`, `retry`, `listWorkflows`, `getWorkflow`, `getWorkflowSummary`, `listSteps`, `listHistory`, `ping`). Remote `PipeApi` errors reconstruct identically as [`PipeError`](/docs/reference/errors/) instances:
+
+```ts
+import { PipeError } from "@we-are-singular/pipes"
+
+try {
+  await client.signal(runId, "manager_decision", { approved: true })
+} catch (error) {
+  if (error instanceof PipeError) {
+    switch (error.code) {
+      case "state_validation_failed": // status 400
+      case "unauthorized": // status 401
+      case "workflow_not_found": // status 404
+      case "run_not_found": // status 404
+      case "duplicate_external_key": // status 409
+      case "idempotency_conflict": // status 409
+      case "run_not_retryable": // status 409
+      case "run_finished": // status 410 (signal) or 409 (cancel)
+      case "api_timeout": // status: undefined (per-request timeoutMs exceeded)
+      case "api_unreachable": // status: undefined (DNS, TCP, or TLS failure)
+      case "api_error": // non-Pipes HTTP error (e.g. reverse proxy 502)
+    }
+  }
+}
+```
+
+`api_timeout` and `api_unreachable` have `error.status === undefined` because no HTTP response was received.
+
+## Bounded `waitForRun()` deadlines
+
+`client.waitForRun(runId, { timeoutMs?, pollIntervalMs? })` polls `getRun(runId)` until `run.status` is terminal (`completed`, `failed`, or `canceled`), defaulting to `timeoutMs: 300_000` (5 minutes) and `pollIntervalMs: 100` (see [`WaitForRunOptions`](/docs/reference/pipe-client/)).
+
+- **Per-poll clamping:** Each HTTP `GET /runs/:runId` timeout clamps to `min(remainingMs, clientTimeoutMs)` so a hung socket never exceeds `timeoutMs`.
+- **Zero/negative timeout:** `timeoutMs <= 0` runs one bounded `getRun()` check before throwing [`run_wait_timeout`](/docs/reference/errors/).
+- **No automatic transport retries:** A `502`/`api_error` or `api_unreachable` error aborts `waitForRun()`. Wrap `waitForRun()` in a retry loop if traversing flaky gateways.
+
+## Idempotent `trigger()` and `signal()`
+
+Pass a non-empty `idempotencyKey` to make network retries safe (see [`TriggerOptions`](/docs/reference/pipe-client/) and [`SignalOptions`](/docs/reference/pipe-client/)):
+
+```ts
+const first = await client.trigger("invoice-sync", {
+  state: { invoiceId: "inv-7" },
+  idempotencyKey: "sync-inv-7",
+})
+// first.created === true (HTTP 201)
+
+const replay = await client.trigger("invoice-sync", {
+  state: { invoiceId: "inv-7" },
+  idempotencyKey: "sync-inv-7",
+})
+// replay.created === false (HTTP 200), replay.run.id === first.run.id
+```
+
+- **Key scoping:** Triggers scope per **`(workflowId, idempotencyKey)`** (checking `{ state, startAt, externalKey }`); signals scope per **`(runId, signal, idempotencyKey)`** (checking `{ signal, data, patch, goto, note }`).
+- **Replay vs conflict:** Matching content returns the original result (`created: false` / `duplicate: true`); differing content throws `409` [`idempotency_conflict`](/docs/reference/errors/). Key order differences never trigger false conflicts.
+- **Caveats:** `client.retry()` is **not** idempotent (no `idempotencyKey`), and `createHttpPipeClient` ignores empty-string `idempotencyKey: ""`.
+
+## Keyset cursor pagination
+
+`listRuns`, `listSteps`, and `listHistory` return cursor-paginated [`Page<T>`](/docs/reference/models/) envelopes (`{ data, pagination: { next } }`) with default `limit: 50` and max `limit: 200`:
+
+```ts
+import type { PipeRun } from "@we-are-singular/pipes"
+
+async function collectWaitingRuns(workflowId: string): Promise<PipeRun[]> {
+  const results: PipeRun[] = []
+  let cursor: string | undefined
+
+  do {
+    const page = await client.listRuns(
+      { workflowId, status: "waiting" },
+      { limit: 100, cursor }
+    )
+    results.push(...page.data)
+    cursor = page.pagination.next ?? undefined
+  } while (cursor !== undefined)
+
+  return results
+}
+```
+
+`listRuns` filters on `{ workflowId?, status?, step?, externalKey? }` (see [`PipeRun`](/docs/reference/models/)).
+
+## Direct DB access without a worker (`openPipeClient`)
+
+When a long-lived service or CLI sits inside the same VPC as PostgreSQL and needs no HTTP hop, use [`openPipeClient`](/docs/reference/pipe-client/):
+
+```ts
+import { openPipeClient } from "@we-are-singular/pipes"
+import { orderSpec } from "./workflows/spec.js"
+
+const client = await openPipeClient({
+  workflows: [orderSpec],
+  database: { postgresUrl: process.env.DATABASE_URL! },
+})
+
+try {
+  await client.ping()
+  const summary = await client.getWorkflowSummary("order-fulfillment")
+  console.log(summary)
+} finally {
+  await client.close()
+}
+```
+
+Operational rules:
+
+- **`workflows` is required for writes & lookups:** Supply every [`WorkflowSpec`](/docs/reference/workflows-and-steps/) you pass to `trigger()`, `getWorkflow()`, or `retry()`, or calls fail with [`workflow_not_found`](/docs/reference/errors/).
+- **Pool ownership:** Reuse one shared `openPipeClient` per process and call `await client.close()` on shutdown. Do not open and close it per request in serverless functions (use `createHttpPipeClient` against a persistent `PipeApi`).
+- **SQLite WAL cancel latency:** Calling `cancel()` from `openPipeClient` on a SQLite WAL file shared with a separate `PipeServer` process marks the run canceled durably, but the worker observes it on `cancelCheckMs` (default 15s). Use PostgreSQL for multi-process setups.
+
+<CardGrid>
+  <LinkCard
+    title="HTTP /v1 endpoints reference"
+    href="/docs/reference/http-endpoints/"
+    description="Exact endpoint URLs, headers, query parameters, status codes, and JSON shapes."
+  />
+  <LinkCard
+    title="PipeClient & HTTP client reference"
+    href="/docs/reference/pipe-client/"
+    description="Complete TypeScript interfaces for PipeClient, openPipeClient, and createHttpPipeClient."
+  />
+</CardGrid>

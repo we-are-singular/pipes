@@ -1,0 +1,133 @@
+---
+import { withBase } from "../../config/site"
+
+interface Props {
+  src: string
+  alt: string
+  caption?: string
+  eyebrow?: string
+  width?: number
+  height?: number
+}
+
+const { src, alt, caption, eyebrow, width = 1344, height = 756 } = Astro.props
+
+function resolveAssetSrc(value: string): string {
+  if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(value)) return value
+  const basePrefix = withBase().replace(/\/+$/, "")
+  if (basePrefix && (value === basePrefix || value.startsWith(`${basePrefix}/`))) return value
+  return withBase(value)
+}
+
+const resolvedSrc = resolveAssetSrc(src)
+---
+
+<figure class="pipes-illo-figure not-content">
+  <div class="pipes-illo-figure__frame">
+    <img src={resolvedSrc} alt={alt} width={width} height={height} loading="lazy" decoding="async" />
+  </div>
+  {
+    (eyebrow || caption) && (
+      <figcaption>
+        <div class="pipes-illo-figure__meta">
+          {eyebrow ? <span class="pipes-illo-figure__eyebrow">{eyebrow}</span> : <span />}
+          <span class="pipes-illo-figure__pips" aria-hidden="true">
+            <span class="pipes-illo-figure__pip pipes-illo-figure__pip--blue" />
+            <span class="pipes-illo-figure__pip pipes-illo-figure__pip--gold" />
+            <span class="pipes-illo-figure__pip pipes-illo-figure__pip--red" />
+            <span class="pipes-illo-figure__pip pipes-illo-figure__pip--emerald" />
+          </span>
+        </div>
+        {caption && <span class="pipes-illo-figure__caption">{caption}</span>}
+      </figcaption>
+    )
+  }
+</figure>
+
+<style>
+  .pipes-illo-figure {
+    background: var(--pipes-surface);
+    border: 2px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-lg);
+    box-shadow: var(--pipes-shadow-sm);
+    margin: 2rem 0 2.6rem;
+    overflow: hidden;
+  }
+
+  .pipes-illo-figure__frame {
+    background: var(--pipes-art-mat);
+    overflow: hidden;
+  }
+
+  .pipes-illo-figure__frame img {
+    display: block;
+    height: auto;
+    width: 100%;
+  }
+
+  /* Keep warm-paper illustrations framed cleanly against dark cast-iron surfaces */
+  :global(:root[data-theme="dark"]) .pipes-illo-figure__frame img {
+    filter: brightness(0.95) contrast(1.02);
+  }
+
+  figcaption {
+    background: var(--pipes-surface);
+    border-top: 2px solid var(--pipes-ink);
+    display: grid;
+    gap: 0.32rem;
+    padding: 0.85rem 1.15rem 0.95rem;
+  }
+
+  .pipes-illo-figure__meta {
+    align-items: center;
+    display: flex;
+    gap: 0.75rem;
+    justify-content: space-between;
+  }
+
+  .pipes-illo-figure__eyebrow {
+    color: var(--pipes-accent-ink);
+    font-family: var(--pipes-font-mono);
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.085em;
+    text-transform: uppercase;
+  }
+
+  .pipes-illo-figure__pips {
+    align-items: center;
+    display: inline-flex;
+    flex: none;
+    gap: 0.25rem;
+  }
+
+  .pipes-illo-figure__pip {
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: 1.5px;
+    display: block;
+    height: 0.56rem;
+    width: 0.56rem;
+  }
+
+  .pipes-illo-figure__pip--blue {
+    background: var(--pipes-rail-blue);
+  }
+
+  .pipes-illo-figure__pip--gold {
+    background: var(--pipes-rail-gold);
+  }
+
+  .pipes-illo-figure__pip--red {
+    background: var(--pipes-rail-red);
+  }
+
+  .pipes-illo-figure__pip--emerald {
+    background: var(--pipes-rail-emerald);
+  }
+
+  .pipes-illo-figure__caption {
+    color: var(--pipes-text-muted);
+    font-size: 0.87rem;
+    line-height: 1.52;
+  }
+</style>

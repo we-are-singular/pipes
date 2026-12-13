@@ -1,0 +1,193 @@
+---
+title: PipeClient & HTTP client
+description: Reference for PipeClient, openPipeClient, PipeClientOptions, createHttpPipeClient, HttpPipeClientOptions, control-plane methods, and option/return types.
+---
+
+import { Aside } from "@astrojs/starlight/components"
+
+`PipeClient` is the unified control-plane interface exposed by [`server.client`](/docs/reference/pipe-server/#lifecycle-methods-and-properties), `openPipeClient()`, and `createHttpPipeClient()`. All symbols on this page are exported from `@we-are-singular/pipes`.
+
+## `PipeClient`
+
+```ts
+export interface PipeClient {
+  listWorkflows(): Promise<readonly WorkflowInfo[]>
+  getWorkflow(workflowId: string): Promise<WorkflowDetail>
+  getWorkflowSummary(workflowId: string): Promise<WorkflowRunCounts>
+  trigger(workflowId: string, options: TriggerOptions): Promise<TriggerResult>
+  getRun(runId: string): Promise<PipeRun>
+  listRuns(filter?: ListRunsFilter, page?: PageRequest): Promise<Page<PipeRun>>
+  listSteps(runId: string, page?: PageRequest): Promise<Page<StepAttemptRecord>>
+  listHistory(runId: string, page?: PageRequest): Promise<Page<TransitionRecord>>
+  signal(runId: string, name: string, data?: unknown, options?: SignalOptions): Promise<SignalReceipt>
+  cancel(runId: string): Promise<PipeRun>
+  retry(runId: string, options?: RetryOptions): Promise<PipeRun>
+  waitForRun(runId: string, options?: WaitForRunOptions): Promise<PipeRun>
+}
+```
+
+### Method semantics
+
+| Method | Return type | Key behavior |
+| --- | --- | --- |
+| `listWorkflows()` | `readonly` [`WorkflowInfo`](#workflow-inspection-types)`[]` | Lists registered specs with `id`, `version`, `maxTransitions`, `steps`, [`graph`](/docs/reference/workflows-and-steps/#workflowgraph), and optional `meta`. |
+| `getWorkflow(workflowId)` | [`WorkflowDetail`](#workflow-inspection-types) | Returns `WorkflowInfo` plus live `counts` (`WorkflowRunCounts`). Throws [`workflow_not_found`](/docs/reference/errors/#client-and-control-plane-errors) (`404`) if unregistered. |
+| `getWorkflowSummary(workflowId)` | [`WorkflowRunCounts`](#workflow-inspection-types) | Counts runs by [`RunStatus`](/docs/reference/models/#piperun) and active runs per step (most crowded first). Throws `workflow_not_found` (`404`) if unregistered. |
+| `trigger(workflowId, options)` | [`TriggerResult`](#option-and-return-types) | Validates `state` and `startAt` (`400` on invalid). Replaying an existing `idempotencyKey` with identical canonical `(state, startAt, externalKey)` returns `{ run, created: false }`; differing parameters throw `idempotency_conflict` (`409`). |
+| `getRun(runId)` | [`PipeRun`](/docs/reference/models/#piperun) | Fetches a single run. Throws `run_not_found` (`404`) if missing. |
+| `listRuns(filter?, page?)` | [`Page<PipeRun>`](/docs/reference/models/#page-pagerequest-and-listrunsfilter) | Ordered newest first by `createdAt` descending, then `id` descending. Default `limit: 50`, max `200`. |
+| `listSteps(runId, page?)` | `Page<`[`StepAttemptRecord`](/docs/reference/models/#stepattemptrecord)`>` | Throws `run_not_found` (`404`) if missing. Ordered chronologically by `createdAt` ascending, then `id` ascending. |
+| `listHistory(runId, page?)` | `Page<`[`TransitionRecord`](/docs/reference/models/#transitionrecord)`>` | Throws `run_not_found` (`404`) if missing. Ordered by `seq` ascending. |
+| `signal(runId, name, data?, options?)` | [`SignalReceipt`](#option-and-return-types) | Buffers durably, attempts immediate delivery for up to `200 ms`, and returns `status: "delivered"` (`delivered: true`) if the run woke immediately; otherwise leaves it `"pending"` (`delivered: false`). Throws `run_finished` (`410`) on terminal runs, except idempotent replays of an already-recorded key (which return the original outcome with `duplicate: true`; differing content throws `409 idempotency_conflict`). |
+| `cancel(runId)` | [`PipeRun`](/docs/reference/models/#piperun) | Durably transitions an active run to `"canceled"`, notifies active workers (locally and over PostgreSQL `LISTEN`/`NOTIFY` when enabled), and emits [`"workflow:cancel"`](/docs/reference/hooks/#split-node-cancel-behavior). Idempotent if already `"canceled"`; throws `run_finished` (`409`) if `"completed"` or `"failed"`. |
+| `retry(runId, options?)` | [`PipeRun`](/docs/reference/models/#piperun) | Creates a new run with `retriedFromRunId: runId`, cloning `source.state` (optionally patched) and `source.externalKey` from a `"failed"` or `"canceled"` run (throws `409 run_not_retryable` for active or `"completed"` runs). In-process, omitting `startAt` defaults to `source.currentStep` (`startAt: null` starts from `steps[0]`). |
+| `waitForRun(runId, options?)` | [`PipeRun`](/docs/reference/models/#piperun) | Polls until `status` is `"completed"`, `"failed"`, or `"canceled"`. Throws [`PipeError`](/docs/reference/errors/#pipeerror) (`run_wait_timeout`, `details: { runId, timeoutMs, status }`) when the deadline expires. |
+
+<Aside type="caution" title="Important trigger, signal, and retry caveats">
+  - **Untyped `trigger()` state:** `TriggerOptions.state` is `Record<string, unknown>` (not narrowed per `workflowId` at compile time) and validated at runtime against `workflow.state`.
+  - **Plain-object patches only (`signal` and `retry`):** `SignalOptions.patch` and `RetryOptions.patch` accept plain objects (`Record<string, unknown>`) only — Immer draft callbacks `(draft) => ...` are not supported outside step handlers.
+  - **`undefined` values in patches:** `client.signal(..., { patch: { key: undefined } })` strips `undefined` properties during JSON serialization before storage, so a signal patch **cannot delete keys**. By contrast, in-process `client.retry(runId, { patch: { key: undefined } })` applies the patch immediately, which **deletes** `key` (subject to `workflow.state` validation). Over HTTP, `JSON.stringify` drops `undefined` keys before sending.
+  - **Signal name trimming asymmetry:** [`waitFor(signal)`](/docs/reference/directives/#stephelpers) trims leading and trailing whitespace, whereas `client.signal(runId, name, ...)` does **not** trim `name`. Sending `" approve "` when a step waits on `"approve"` buffers without waking the run.
+  - **HTTP `retry()` `startAt` default:** Over HTTP ([`POST /v1/runs/:runId/retry`](/docs/reference/http-endpoints/#12-post-runsrunidretry)), omitting `startAt` restarts at the **first step** (`steps[0]`), whereas in-process `PipeClient.retry(runId)` defaults `undefined` to `source.currentStep`. Pass an explicit `startAt` when calling `retry()` through `createHttpPipeClient` to control the starting step.
+</Aside>
+
+## Workflow inspection types
+
+```ts
+export interface WorkflowInfo {
+  readonly id: string
+  readonly version: string
+  readonly maxTransitions: number
+  readonly steps: readonly string[]
+  readonly graph: WorkflowGraph
+  readonly meta?: Readonly<Record<string, unknown>>
+}
+
+export interface WorkflowRunCounts {
+  readonly status: Readonly<Record<RunStatus, number>>
+  /** Active (non-terminal) runs currently sitting on each step, most crowded first. */
+  readonly steps: readonly { readonly step: string; readonly count: number }[]
+}
+
+export interface WorkflowDetail extends WorkflowInfo {
+  readonly counts: WorkflowRunCounts
+}
+```
+
+## Option and return types
+
+```ts
+export interface TriggerOptions {
+  /** Initial state, validated at runtime against the workflow's state schema. */
+  readonly state: Record<string, unknown>
+  /** Free-form business key to find the run by later. */
+  readonly externalKey?: string | null
+  /** Step to start at instead of the first one. */
+  readonly startAt?: string | null
+  /** Replaying the same key returns the original run instead of creating a second one. */
+  readonly idempotencyKey?: string | null
+}
+
+export interface TriggerResult {
+  readonly run: PipeRun
+  /** False when an earlier call with the same idempotencyKey already created the run. */
+  readonly created: boolean
+}
+
+export interface SignalOptions {
+  /** Plain JSON object merged in when the signal is consumed (Immer draft callbacks are not supported). */
+  readonly patch?: Record<string, unknown>
+  /** Step to jump to when the signal is consumed instead of resuming the waiting step. */
+  readonly goto?: string
+  readonly note?: string
+  /** Sending the same key twice delivers exactly once. */
+  readonly idempotencyKey?: string | null
+}
+
+export interface SignalReceipt {
+  readonly id: string
+  readonly runId: string
+  readonly name: string
+  readonly status: "pending" | "delivered" | "expired"
+  readonly createdAt: string
+  /** True when this call woke a run that was already parked on the signal. */
+  readonly delivered: boolean
+  /** True when an earlier call already buffered this exact signal under the same idempotencyKey. */
+  readonly duplicate: boolean
+}
+
+export interface RetryOptions {
+  /** Step the new run starts at (default in-process: source run's currentStep). */
+  readonly startAt?: string | null
+  /** Plain JSON object applied to the source run's final state before the new run starts. */
+  readonly patch?: Record<string, unknown>
+  readonly note?: string
+}
+
+export interface WaitForRunOptions {
+  /** Give up after this long in milliseconds (default: 300_000 / 5 minutes). */
+  readonly timeoutMs?: number
+  /** How often to re-read the run in milliseconds (default: 100). */
+  readonly pollIntervalMs?: number
+}
+```
+
+## `openPipeClient`
+
+Opens a standalone database connection (and PostgreSQL cancel publishing when enabled) without starting a worker — designed for web backends, CLI tools, or stateless API processes paired with remote [`PipeServer`](/docs/reference/pipe-server/) workers.
+
+```ts
+export interface PipeClientOptions {
+  /** Pure-TS WorkflowSpec contracts this client may trigger, signal, and retry. */
+  readonly workflows: readonly AnyWorkflowSpec[]
+  readonly database?: DatabaseConfig
+  readonly uniqueExternalKey?: boolean
+  /** Defaults to createLogger({ app: "pipes", errorMode: "safe" }) — not silent. */
+  readonly logger?: PipeLogger
+  /** Only "workflow:cancel" can emit because openPipeClient starts no worker. */
+  readonly hooks?: Partial<PipeHooks>
+}
+
+export interface OwnedPipeClient extends PipeClient {
+  /** Verify the database answers, rejecting when it cannot be reached. */
+  ping(): Promise<void>
+  close(): Promise<void>
+}
+
+export function openPipeClient(options: PipeClientOptions): Promise<OwnedPipeClient>
+```
+
+- **Pure specs only:** Accepts [`AnyWorkflowSpec`](/docs/reference/workflows-and-steps/#workflowspec-and-anyworkflowspec) contracts without importing step handlers or worker dependencies.
+- **Default logger:** Defaults to `createLogger({ app: "pipes", errorMode: "safe" })` (not silent). Pass `logger: { level: "silent" }` to suppress output.
+- **Hooks scope:** Only [`"workflow:cancel"`](/docs/reference/hooks/#split-node-cancel-behavior) can emit on `PipeClientOptions.hooks` because no worker runs in this process.
+- **Resource cleanup:** Always call `await client.close()` during shutdown to release database pools and notification connections.
+
+## `createHttpPipeClient`
+
+Returns a `PipeClient` backed by HTTP calls against a [`PipeApi`](/docs/reference/pipe-api/) instance. Reconstructs remote `{ error: { code, message, details? } }` responses into `PipeError` instances preserving `code`, `status`, and `details`. See [Remote client & parity](/docs/remote-client/) for usage guides.
+
+```ts
+export interface HttpPipeClientOptions {
+  /** Base URL including basePath (e.g. "http://127.0.0.1:3000/v1" or server.address.url). */
+  readonly baseUrl: string
+  /** Sent as `Authorization: Bearer <token>` on every request. */
+  readonly token?: string
+  /** Static headers or per-request async factory. Merged over `token`. */
+  readonly headers?:
+    | Readonly<Record<string, string>>
+    | (() => Readonly<Record<string, string>> | Promise<Readonly<Record<string, string>>>)
+  /** Custom fetch implementation (default: global `fetch`). */
+  readonly fetch?: typeof fetch
+  /** Per-request timeout in ms (default: 30_000). Set 0 to disable. */
+  readonly timeoutMs?: number
+}
+
+export function createHttpPipeClient(options: HttpPipeClientOptions): PipeClient
+```
+
+### Header precedence and timeout behavior
+
+- **Header precedence:** `token` sets `Authorization: Bearer <token>` first; `headers` (static object or per-request callback) merges **over** `token`, enabling rotating bearer tokens or custom trace headers. If `headers()` throws, `createHttpPipeClient` throws [`PipeError`](/docs/reference/errors/#pipeerror) (`invalid_config`).
+- **Per-request timeout:** Defaults to `30_000` ms (`0` disables). Negative or non-finite values throw `invalid_config` on construction. Expired requests throw `PipeError` (`api_timeout`, `details: { timeoutMs }`).
+- **Transport and proxy errors:** Network or DNS failures throw `PipeError` (`api_unreachable`). Non-envelope HTTP error responses or invalid JSON bodies throw `PipeError` (`api_error`, `status`).
+- **`waitForRun` deadline cap:** Caps each poll's HTTP timeout to the remaining wait budget; if a capped poll hits `api_timeout`, `waitForRun` converts it into `PipeError` (`run_wait_timeout`).

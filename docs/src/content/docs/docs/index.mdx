@@ -1,0 +1,97 @@
+---
+title: Pipes documentation
+description: Embeddable TypeScript durable workflow orchestrator with immutable JSON state, Standard Schema validation, race-free signals, and a stateless HTTP control plane.
+hero:
+  tagline: Durable TypeScript workflows with immutable JSON state, bounded stage transitions, race-free signals, and a stateless HTTP control plane.
+  actions:
+    - text: Quick Start
+      link: ./getting-started/
+      icon: right-arrow
+    - text: View on GitHub
+      link: https://github.com/we-are-singular/pipes
+      variant: minimal
+---
+
+import ArchitectureMap from "../../../components/docs/ArchitectureMap.astro"
+
+`@we-are-singular/pipes` is an embeddable TypeScript durable workflow orchestrator for Node.js 26+. Model workflows as typed stages over immutable JSON state validated by any [Standard Schema v1](https://standardschema.dev/) library (Zod, Valibot, or ArkType). Each stage returns a [control directive](/docs/reference/directives/) (`next`, `done`, `goto`, `retry`, `waitFor`, or `sleep`), and [`PipeServer`](/docs/reference/pipe-server/) executes runs durably on SQLite or PostgreSQL.
+
+Pipes stays framework-agnostic: inject AI SDKs, agent runtimes, browsers, or services per step through [`ctx()`](/docs/runtime-and-topologies/) with automatic `[Symbol.asyncDispose]` cleanup.
+
+```ts title="At a glance"
+import { createPipes } from "@we-are-singular/pipes"
+import { z } from "zod"
+
+const pipes = createPipes<{ review: (text: string) => Promise<boolean> }>()
+const flow = pipes.workflow({
+  id: "review-doc",
+  state: z.object({ doc: z.string(), approved: z.boolean().default(false) }),
+  steps: ["check"] as const,
+})
+const check = flow.step("check", {
+  run: async ({ state, ctx, done, waitFor }) =>
+    (await ctx.review(state.doc)) ? done({ approved: true }) : waitFor("manual_override"),
+})
+export const reviewWorkflow = flow.build([check])
+```
+
+<ArchitectureMap />
+
+## Start with what you need
+
+| Guide | What you get |
+| --- | --- |
+| [Quick Start](/docs/getting-started/) | Build a durable two-step workflow on SQLite `:memory:`, pause for a signal, and expose `/v1` HTTP routes. |
+| [Recommended project layout](/docs/project-layout/) | Keep [`WorkflowSpec`](/docs/reference/workflows-and-steps/) contracts pure TypeScript and isolate worker-only SDKs. |
+| [Core concepts](/docs/concepts/) | Separate contracts, durable execution, and the stateless HTTP control plane. |
+| [Workflows, state & directives](/docs/workflows-and-state/) | Configure immutable state, `run`/`decide` steps, directives, and bounded loops. |
+| [Signals & human-in-the-loop](/docs/signals/) | Park runs at zero worker slots with declarative signal schemas and race-free buffering. |
+| [HTTP control plane](/docs/http-api/) | Expose a fail-closed `/v1` API via `api.listen()`, Node `http`, Fastify v5, Express, or Hono. |
+| [Testing workflows](/docs/testing/) | Run deterministic Vitest suites with [`createTestServer`](/docs/reference/testing/) and in-memory SQLite. |
+| [Cookbook](/docs/cookbook/) | Copy runnable architectures for AML, Vercel AI + OpenCode, webhooks, Fastify + SQLite, and PostgreSQL. |
+
+## Install Pipes
+
+<div class="docs-install-grid not-content">
+  <section class="docs-install-panel">
+    <p class="docs-install-panel__eyebrow">Library & runtime</p>
+    <h3>Install the ESM package</h3>
+    <p><code>@we-are-singular/pipes</code> is MIT licensed and ships as a pure ESM package:</p>
+
+```sh
+npm install @we-are-singular/pipes
+```
+
+    <p class="docs-install-panel__note">Requires Node.js 26+, <code>"type": "module"</code>, and any Standard Schema v1 library (<code>zod</code>, <code>valibot</code>, or <code>arktype</code>). Install optional peers (<code>postgres</code>, <code>fastify</code>, <code>express</code>) only for adapters you use.</p>
+
+    <a href="/docs/getting-started/">Run your first workflow on SQLite :memory: →</a>
+
+  </section>
+
+  <section class="docs-install-panel docs-install-panel--agent">
+    <p class="docs-install-panel__eyebrow">Package entrypoints</p>
+    <h3>Six focused exports</h3>
+    <p>Author with <a href="/docs/reference/workflows-and-steps/"><code>createPipes</code></a> (or <code>defineWorkflow</code> / <code>defineStep</code>), and import <a href="/docs/reference/testing/">testing</a> or <a href="/docs/adapters/">HTTP adapters</a> only where needed.</p>
+
+```text
+@we-are-singular/pipes
+  createPipes, PipeServer, PipeClient
+  PipeApi, createHttpPipeClient
+@we-are-singular/pipes/testing
+  createTestServer
+@we-are-singular/pipes/http/node
+  toNodeHandler
+@we-are-singular/pipes/http/fastify
+  pipesFastifyPlugin
+@we-are-singular/pipes/http/express
+  pipesExpressMiddleware
+@we-are-singular/pipes/http/hono
+  pipesHonoApp, mountPipeApi
+```
+
+    <a href="/docs/reference/">Browse the API reference →</a>
+
+  </section>
+</div>
+
+Agent docs: [llms.txt](/llms.txt) · [Full docs](/docs/llms.txt).

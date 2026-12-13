@@ -1,0 +1,176 @@
+---
+import { siteMeta, withBase } from "../../config/site"
+
+interface Props {
+  version: string
+  homeHref?: string
+}
+
+const { version, homeHref = withBase() } = Astro.props
+
+const navLinks = [
+  { label: "Docs", href: withBase("docs/"), isExternal: false },
+  { label: "Adapters", href: withBase("docs/adapters/"), isExternal: false },
+  { label: "Cookbook", href: withBase("docs/cookbook/"), isExternal: false },
+  { label: "Reference", href: withBase("docs/reference/"), isExternal: false },
+  { label: "GitHub", href: siteMeta.repository, isExternal: true },
+] as const
+---
+
+<header class="sticky top-0 z-50 border-b-2 border-[var(--home-header-border)] bg-[var(--home-header-bg)] backdrop-blur-sm">
+  <nav
+    class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-4 px-4 sm:h-14 sm:flex-nowrap sm:px-6"
+    aria-label="Primary"
+  >
+    <div class="order-1 flex h-12 shrink-0 items-center gap-2 sm:h-auto sm:gap-2.5">
+      <a href={homeHref} class="group inline-flex items-center gap-1.5 no-underline sm:gap-2" aria-label="Pipes home">
+        <img
+          src={withBase("pipe-mark.svg")}
+          alt=""
+          width="28"
+          height="24"
+          class="h-5.5 w-auto transition-transform duration-150 group-hover:-rotate-6 sm:h-6"
+        />
+        <span class="home-display text-[16px] font-extrabold tracking-[-0.02em] text-[var(--home-ink)] sm:text-[18px]">
+          PIPES
+        </span>
+      </a>
+      <span
+        class="home-mono inline-flex rounded border border-[var(--home-border-ink)] bg-[var(--home-surface)] px-1.5 py-0.5 text-[11px] font-semibold leading-none text-[var(--home-ink)]"
+        title={`@we-are-singular/pipes v${version}`}
+      >
+        v{version}
+      </span>
+    </div>
+
+    <div
+      class="order-3 flex w-full items-center justify-between border-t border-[var(--home-rule)] py-1.5 sm:order-2 sm:ml-auto sm:w-auto sm:justify-end sm:gap-5 sm:border-t-0 sm:py-0 md:gap-6"
+    >
+      {
+        navLinks.map(link => (
+          <a
+            href={link.href}
+            target={link.isExternal ? "_blank" : undefined}
+            rel={link.isExternal ? "noreferrer" : undefined}
+            class="home-mono py-1.5 text-[12px] font-medium whitespace-nowrap text-[var(--home-ink-soft)] no-underline transition-colors hover:text-[var(--home-ink)] hover:underline hover:decoration-2 hover:underline-offset-4 sm:py-2 sm:text-[13px]"
+          >
+            {link.label}
+          </a>
+        ))
+      }
+    </div>
+
+    <div class="order-2 flex shrink-0 items-center sm:order-3 sm:ml-1">
+      <button
+        type="button"
+        data-theme-toggle
+        class="theme-toggle-btn"
+        aria-label="Toggle color theme"
+        aria-pressed="false"
+        title="Toggle color theme"
+      >
+        <svg
+          class="theme-toggle-sun size-4"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2"></path>
+          <path d="M12 20v2"></path>
+          <path d="m4.93 4.93 1.41 1.41"></path>
+          <path d="m17.66 17.66 1.41 1.41"></path>
+          <path d="M2 12h2"></path>
+          <path d="M20 12h2"></path>
+          <path d="m6.34 17.66-1.41 1.41"></path>
+          <path d="m19.07 4.93-1.41 1.41"></path>
+        </svg>
+        <svg
+          class="theme-toggle-moon size-4"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+        </svg>
+      </button>
+    </div>
+  </nav>
+</header>
+
+<script>
+  type Theme = "dark" | "light"
+
+  const STORAGE_KEY = "starlight-theme"
+  const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)")
+
+  function readStoredTheme(): Theme | null {
+    try {
+      const value = window.localStorage.getItem(STORAGE_KEY)
+      return value === "dark" || value === "light" ? value : null
+    } catch {
+      return null
+    }
+  }
+
+  function resolveTheme(): Theme {
+    return readStoredTheme() ?? (mediaQuery.matches ? "dark" : "light")
+  }
+
+  function syncToggleButtons(theme: Theme): void {
+    const label = theme === "dark" ? "Switch to light theme" : "Switch to dark theme"
+    document.querySelectorAll<HTMLButtonElement>("[data-theme-toggle]").forEach(button => {
+      button.setAttribute("aria-label", label)
+      button.setAttribute("aria-pressed", String(theme === "dark"))
+      button.title = label
+    })
+  }
+
+  function applyTheme(theme: Theme, persist: boolean): void {
+    document.documentElement.dataset.theme = theme
+    if (persist) {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, theme)
+      } catch {
+        // Ignore storage errors in restricted browser contexts
+      }
+    }
+    syncToggleButtons(theme)
+  }
+
+  const initialTheme: Theme =
+    document.documentElement.dataset.theme === "dark" || document.documentElement.dataset.theme === "light"
+      ? document.documentElement.dataset.theme
+      : resolveTheme()
+
+  document.documentElement.dataset.theme = initialTheme
+  syncToggleButtons(initialTheme)
+
+  document.querySelectorAll<HTMLButtonElement>("[data-theme-toggle]").forEach(button => {
+    button.addEventListener("click", () => {
+      const current = document.documentElement.dataset.theme === "dark" ? "dark" : "light"
+      const next: Theme = current === "dark" ? "light" : "dark"
+      applyTheme(next, true)
+    })
+  })
+
+  mediaQuery.addEventListener("change", () => {
+    if (readStoredTheme() === null) {
+      applyTheme(mediaQuery.matches ? "dark" : "light", false)
+    }
+  })
+
+  window.addEventListener("storage", event => {
+    if (event.key === STORAGE_KEY) {
+      applyTheme(resolveTheme(), false)
+    }
+  })
+</script>

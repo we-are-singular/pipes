@@ -1,0 +1,197 @@
+---
+import { withBase } from "../../config/site"
+import { directiveSamples } from "./directives"
+import { highlightCode } from "./highlight"
+
+const installCommand = "npm install @we-are-singular/pipes"
+
+const highlightedDirectives = await Promise.all(
+  directiveSamples.map(async sample => ({
+    ...sample,
+    codeLightHtml: await highlightCode(sample.code, "ts", "github-light"),
+    codeDarkHtml: await highlightCode(sample.code, "ts", "dark-plus"),
+    snapshotHtml: await highlightCode(sample.snapshotJson, "json", "dark-plus"),
+  }))
+)
+---
+
+<section class="mx-auto max-w-6xl px-4 pt-8 pb-12 sm:px-6 sm:pt-11 sm:pb-16">
+  <!-- Focused Hero Header -->
+  <div class="grid items-center gap-7 lg:grid-cols-[minmax(0,1fr)_316px] lg:gap-10">
+    <!-- Brand Stamp (mobile first on top, right column on desktop) -->
+    <div class="order-first mx-auto w-full max-w-[270px] sm:max-w-[300px] lg:order-last lg:mx-0 lg:max-w-none">
+      <div class="ink-stamp overflow-hidden rounded-xl">
+        <div class="aspect-[2.35/1] w-full overflow-hidden bg-[var(--home-logo-paper)]">
+          <img
+            src={withBase("logo.jpg")}
+            alt="Pipes logo — emerald warp-pipe with red stem beside colorful PIPES lettering"
+            width="1024"
+            height="512"
+            fetchpriority="high"
+            decoding="async"
+            class="block h-full w-full scale-[1.34] object-cover object-center"
+          />
+        </div>
+        <div
+          class="flex items-center justify-between border-t-2 border-[var(--home-border-ink)] bg-[var(--home-surface)] px-3 py-1.5"
+        >
+          <span class="home-mono text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--home-ink-soft)]">
+            Node 26+ · ESM · MIT
+          </span>
+          <span class="flex items-center gap-1" aria-hidden="true">
+            <span class="size-2.5 border border-[var(--home-border-ink)] bg-[var(--home-blue)]"></span>
+            <span class="size-2.5 border border-[var(--home-border-ink)] bg-[var(--home-gold)]"></span>
+            <span class="size-2.5 border border-[var(--home-border-ink)] bg-[var(--home-crimson)]"></span>
+            <span class="size-2.5 border border-[var(--home-border-ink)] bg-[var(--home-emerald)]"></span>
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Thesis + Install + Primary CTAs -->
+    <div class="min-w-0">
+      <h1
+        class="home-display text-[2.2rem] font-extrabold leading-[1.03] tracking-[-0.03em] text-[var(--home-ink)] sm:text-[3.05rem] lg:text-[3.45rem]"
+      >
+        Durable workflows in plain TypeScript.
+      </h1>
+
+      <p class="mt-3.5 max-w-2xl text-[1.05rem] leading-[1.55] text-[var(--home-ink-soft)] sm:text-[1.15rem]">
+        Write plain async steps returning typed directives. Pipes handles frozen Immer state, replay, bounded loops,
+        signals, and an embeddable HTTP API.
+      </p>
+
+      <div class="mt-5 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+        <!-- Copyable Install Strip -->
+        <div
+          class="flex min-w-0 max-w-full items-center justify-between gap-2 overflow-hidden rounded-lg border-2 border-[var(--home-border-ink)] bg-[var(--home-surface)] py-1.5 pr-1.5 pl-3 shadow-[var(--home-shadow-sm)]"
+        >
+          <code
+            class="home-mono min-w-0 overflow-x-auto whitespace-nowrap text-[11.5px] font-medium text-[var(--home-ink)] sm:text-[12.5px]"
+          >
+            <span class="select-none text-[var(--home-emerald)]">$</span> {installCommand}
+          </code>
+          <button
+            type="button"
+            data-copy={installCommand}
+            data-copy-label="Copy"
+            aria-label="Copy install command"
+            class="copy-cmd-btn home-mono shrink-0 cursor-pointer rounded border border-[var(--home-border-ink)] bg-[var(--home-surface-muted)] px-2.5 py-1 text-[11px] font-semibold text-[var(--home-ink)] transition-colors hover:bg-[var(--home-copy-hover-bg)]"
+          >
+            Copy
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5">
+          <a href={withBase("docs/getting-started/")} class="ink-btn ink-btn-primary">
+            Read the docs
+            <span class="ink-btn-arrow" aria-hidden="true">→</span>
+          </a>
+          <a href={withBase("docs/cookbook/")} class="ink-btn ink-btn-secondary"> Cookbook </a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Signature Element: The 6-Directive Live Workbench -->
+  <div class="ink-frame-lg mt-9 overflow-hidden rounded-xl sm:mt-11" data-tabs>
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 border-b-2 border-[var(--home-border-ink)] bg-[var(--home-surface-muted)] px-4 py-2.5"
+    >
+      <div class="flex flex-wrap items-center gap-2.5">
+        <span class="home-mono text-[11.5px] font-bold uppercase tracking-[0.1em] text-[var(--home-ink)]">
+          Inspect a durable step
+        </span>
+        <span
+          class="home-mono rounded border border-[var(--home-rule-strong)] bg-[var(--home-surface)] px-2 py-0.5 text-[11px] text-[var(--home-ink-soft)]"
+        >
+          steps: ["draft", "review", "publish"]
+        </span>
+      </div>
+    </div>
+
+    <!-- Six Color-Coded Directive Switches -->
+    <div
+      role="tablist"
+      aria-label="Pipes step directives"
+      class="grid grid-cols-2 gap-px border-b-2 border-[var(--home-border-ink)] bg-[var(--home-rule)] sm:grid-cols-3 lg:grid-cols-6"
+    >
+      {
+        highlightedDirectives.map((item, index) => (
+          <button
+            type="button"
+            role="tab"
+            id={`directive-tab-${item.id}`}
+            aria-controls={`directive-panel-${item.id}`}
+            aria-selected={index === 0 ? "true" : "false"}
+            tabindex={index === 0 ? 0 : -1}
+            data-tone={item.tone}
+            class="workbench-tab min-w-0"
+          >
+            <span class="flex items-center gap-1.5">
+              <span
+                class="tone-dot size-2 shrink-0 rounded-[2px] border border-[var(--home-border-ink)]"
+                data-tone={item.tone}
+              />
+              <span class="home-mono text-[13px] font-bold tracking-[-0.01em]">{item.label}</span>
+            </span>
+            <span class="home-mono pl-3.5 text-[10.5px] font-medium text-[var(--home-muted)]">{item.actionTag}</span>
+          </button>
+        ))
+      }
+    </div>
+
+    <!-- Side-by-Side Dual-Theme TS Step & Durable Run Snapshot Console -->
+    {
+      highlightedDirectives.map((item, index) => (
+        <div
+          role="tabpanel"
+          id={`directive-panel-${item.id}`}
+          aria-labelledby={`directive-tab-${item.id}`}
+          hidden={index !== 0}
+          class="grid lg:min-h-[390px] lg:grid-cols-2"
+        >
+          {/* Left Pane: Plain TypeScript step (Shiki github-light / dark-plus) */}
+          <div class="flex min-w-0 flex-col border-b-2 border-[var(--home-border-ink)] bg-[var(--home-surface)] lg:border-r-2 lg:border-b-0">
+            <div class="flex items-center justify-between gap-2 border-b border-[var(--home-rule)] bg-[var(--home-pane-bar)] px-4 py-2">
+              <span class="home-mono text-[11.5px] font-semibold text-[var(--home-ink)]">{item.fileName}</span>
+            </div>
+            <div class="flex-1 overflow-x-auto p-4 sm:p-5">
+              <pre class="workbench-pre workbench-code-light"><code set:html={item.codeLightHtml} /></pre>
+              <pre class="workbench-pre workbench-code-dark"><code set:html={item.codeDarkHtml} /></pre>
+            </div>
+          </div>
+
+          {/* Right Pane: Resulting durable state snapshot */}
+          <div class="flex min-w-0 flex-col bg-[var(--home-console)] text-[var(--home-console-text)]">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--home-console-rule)] bg-[var(--home-console-bar)] px-4 py-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <span
+                  data-tone={item.tone}
+                  class="console-status-pill home-mono rounded border px-2 py-0.5 text-[11px] font-semibold"
+                >
+                  {item.statusLabel}
+                </span>
+                <span class="home-mono text-[11.5px] text-[var(--home-console-muted)]">{item.transitionFlow}</span>
+              </div>
+              <span
+                data-slots={item.workerSlots === 0 ? "0" : "1"}
+                class="console-slot-pill home-mono rounded border px-2 py-0.5 text-[10.5px] font-semibold"
+              >
+                {item.workerSlots === 0 ? "0 worker slots" : "1 worker slot"}
+              </span>
+            </div>
+
+            <div class="flex-1 overflow-x-auto p-4 sm:p-5">
+              <pre class="workbench-pre"><code set:html={item.snapshotHtml} /></pre>
+            </div>
+
+            <div class="border-t border-[var(--home-console-rule)] bg-[var(--home-console-footer)] px-4 py-2.5">
+              <p class="text-[12.5px] leading-snug text-[var(--home-console-guarantee)]">{item.guarantee}</p>
+            </div>
+          </div>
+        </div>
+      ))
+    }
+  </div>
+</section>

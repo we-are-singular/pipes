@@ -1,0 +1,251 @@
+---
+title: Building adapters & contributing
+description: Contribute HTTP framework adapters, store improvements, cookbook recipes, and API feedback to Pipes.
+---
+
+import { CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Pull requests and API feedback are welcome. Pipes is designed so the core stays small while ecosystem integrations live in thin, well-tested adapters and recipes.
+
+High-impact areas for contributions:
+
+- **HTTP framework adapters:** Adapters for H3 / Nitro, Koa, Elysia, Remix / React Router, or edge runtimes built over [`PipeApi.fetch()`](/docs/reference/pipe-api/).
+- **Store improvements:** Query optimizations, index refinements, and diagnostics for SQLite and PostgreSQL backed by the shared store conformance suite.
+- **Cookbook recipes & runnable examples:** Production patterns, agent SDK integrations, and webhook workflows (see [Cookbook](/docs/cookbook/)).
+- **API feedback & bug reports:** Edge cases in replay, signals, pagination, HTTP error envelopes, or TypeScript inference.
+
+## Blueprint: Building an HTTP framework adapter
+
+[`PipeApi`](/docs/reference/pipe-api/) is a stateless Web Standard handler implementing `FetchHandler` (`src/http/node.ts`):
+
+```ts
+export interface FetchHandler {
+  fetch(request: Request): Response | Promise<Response>
+}
+```
+
+Every HTTP adapter translates a host framework's incoming request into a Web Standard `Request`, strips any mount prefix, calls `api.fetch(request)`, and streams the returned `Response` back to the client. All routing, authentication, JSON validation, and [HTTP endpoints](/docs/reference/http-endpoints/) stay inside `PipeApi`.
+
+Use the four built-in adapters as reference implementations:
+
+| Adapter | Source | Pattern demonstrated |
+| --- | --- | --- |
+| Node.js `node:http` | `src/http/node.ts` | Shared low-level helpers (`requestHead`, `hasWireBody`, `toWebRequest`, `answerWith`, `toNodeHandler`) with raw stream forwarding. |
+| Hono | `src/http/hono.ts` | Native Web Standard `Request`/`Response` pass-through with static and parameterized prefix stripping (`pipesHonoApp`, `mountPipeApi`). |
+| Fastify v5 | `src/http/fastify.ts` | Scoped raw-`Buffer` content-type parser, `FST_ERR_CTP_*` error envelope mapping, and `reply.hijack()` response streaming. |
+| Express 4/5 | `src/http/express.ts` | Dual-mode raw stream forwarding *and* pre-parsed `req.body` re-serialization, plus `pipesExpressErrorHandler` for upstream `express.json()` errors. |
+
+### Five adapter requirements
+
+Every adapter PR should satisfy five invariants so callers get identical behavior across every HTTP host:
+
+1. **Prefix normalization and boundary matching:** Normalize configured prefixes by stripping trailing slashes, ensuring a leading `/`, and treating `"/"` as `""`. Strip the prefix before constructing the `Request` URL so `PipeApi` always routes from its own `basePath` (default `/v1`). Match whole path segments (`pathname === prefix || pathname.startsWith(prefix + "/")`) so `/pipes` never matches `/pipes-admin`. If the host framework already strips the mount path (like Express's `app.use("/pipes", ...)`), document that callers omit `{ prefix }` to avoid double-stripping.
+2. **Streaming body handling (`duplex: "half"`):** For Node.js streams, check `hasWireBody(req)` (never attach a body on `GET`/`HEAD` or `Content-Length: 0` without `Transfer-Encoding`), convert the stream with `Readable.toWeb(req)`, and set `duplex: "half"` (`StreamingRequestInit`) on `new Request(url, init)`. Build the URL from `requestHead(req)` (socket TLS state + `Host` header) rather than blindly trusting spoofable `X-Forwarded-*` headers.
+3. **Pre-parsed body compatibility:** If your framework parses request bodies before handlers run—or users commonly install a global JSON parser ahead of middleware—handle pre-parsed bodies cleanly. Either isolate a raw `Buffer` parser inside your plugin scope (the Fastify pattern), or detect an already-populated parsed body (`Buffer`, `Uint8Array`, `string`, or JSON object), re-serialize it to bytes, update `Content-Length`, and delete `Transfer-Encoding` before calling `api.fetch()` (the Express pattern).
+4. **Preserving Pipes JSON error envelopes (`400`, `413`, `415`):** `PipeApi` rejects non-JSON bodies with `415 unsupported_media_type`, oversized bodies above `maxBodyBytes` (default `1_048_576`) with `413 payload_too_large`, and malformed JSON with `400 invalid_request`, all in the `{ error: { code, message, details? } }` shape (see [Errors reference](/docs/reference/errors/)). If the host framework rejects a request before it reaches `api.fetch()`, map those parser errors into the same envelope using `errorBody()` and `payloadTooLarge()` from `src/http/routes.ts` and `fail()` from `src/runtime/errors.ts`.
+5. **Streaming responses and optional peer dependencies:** Stream `response.body` back without buffering, forward all headers including multi-value `Set-Cookie` via `response.headers.getSetCookie()`, and respond with an empty `500` (or destroy the socket if headers were already sent) on unexpected adapter failures—`answerWith()` in `src/http/node.ts` handles this for Node-backed frameworks. Import framework types with `import type` only and declare the framework under optional `peerDependencies` so users who do not install it are unaffected.
+
+### Minimal adapter skeleton
+
+For any Node.js-backed framework (for example Koa or Connect-style middleware), reuse the helpers in `src/http/node.ts`:
+
+```ts
+import type { IncomingMessage, ServerResponse } from "node:http"
+import { Readable } from "node:stream"
+import type { ReadableStream as WebReadableStream } from "node:stream/web"
+import { answerWith, hasWireBody, requestHead, type FetchHandler, type StreamingRequestInit } from "./node.js"
+
+function normalizePrefix(prefix: string | undefined): string {
+  if (!prefix || prefix === "/") return ""
+  const trimmed = prefix.replace(/\/+$/, "")
+  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`
+}
+
+function toWebRequestWithPrefix(incoming: IncomingMessage, prefix: string, parsedBody?: unknown): Request {
+  const { headers, url } = requestHead(incoming)
+  if (prefix !== "" && (url.pathname === prefix || url.pathname.startsWith(`${prefix}/`))) {
+    url.pathname = url.pathname.slice(prefix.length) || "/"
+  }
+  const method = incoming.method ?? "GET"
+  if (!hasWireBody(incoming)) return new Request(url, { method, headers })
+
+  // Support host apps that already ran a JSON/text/raw body parser upstream.
+  if (parsedBody !== undefined) {
+    const bytes = Buffer.isBuffer(parsedBody)
+      ? parsedBody
+      : parsedBody instanceof Uint8Array
+        ? Buffer.from(parsedBody.buffer, parsedBody.byteOffset, parsedBody.byteLength)
+        : Buffer.from(typeof parsedBody === "string" ? parsedBody : JSON.stringify(parsedBody), "utf8")
+    headers.set("content-length", String(bytes.byteLength))
+    headers.delete("transfer-encoding")
+    return new Request(url, { method, headers, body: bytes })
+  }
+
+  const init: StreamingRequestInit = {
+    method,
+    headers,
+    body: Readable.toWeb(incoming) as WebReadableStream<Uint8Array>,
+    duplex: "half",
+  }
+  return new Request(url, init)
+}
+
+export function createFrameworkAdapter(api: FetchHandler, options: { readonly prefix?: string } = {}) {
+  const prefix = normalizePrefix(options.prefix)
+  return async (req: IncomingMessage, res: ServerResponse, next: () => Promise<void> | void, parsedBody?: unknown) => {
+    const pathname = (req.url ?? "/").split("?", 1)[0] ?? "/"
+    if (prefix !== "" && pathname !== prefix && !pathname.startsWith(`${prefix}/`)) {
+      await next()
+      return
+    }
+    await answerWith(res, () => api.fetch(toWebRequestWithPrefix(req, prefix, parsedBody)))
+  }
+}
+```
+
+For native Web Standard frameworks (such as H3 v2, Elysia, or WinterCG runtimes), follow `src/http/hono.ts`: rewrite `url.pathname` on a new `Request(url, { method, headers, signal, body, duplex: "half" })` and return `api.fetch(rewritten)` directly without touching `node:http`.
+
+### Run the shared `PipeClient` parity suite
+
+Every HTTP adapter must pass the shared parity suite in `tests/integration/client/parity.ts`. It drives every [`PipeClient`](/docs/reference/pipe-client/) method (`listWorkflows`, `getWorkflow`, `getWorkflowSummary`, `trigger`, `getRun`, `listRuns`, `listSteps`, `listHistory`, `signal`, `cancel`, `retry`, `waitForRun`) over `createHttpPipeClient` so transport bugs surface immediately:
+
+```ts
+import { afterEach, describe, expect, it } from "vitest"
+import { createHttpPipeClient, PipeServer } from "../../../src/index.js"
+import { defineClientParitySuite, type ClientHarness } from "../client/parity.js"
+import { AUTH, bearer, TOKEN, workerWorkflows } from "../http/helpers.js"
+
+const harness: ClientHarness = {
+  name: "over MyFramework",
+  async open(workflows) {
+    // Start a PipeServer, mount your adapter at "/pipes", and listen on 127.0.0.1:0.
+    const { url } = await startMyFramework({ workflows, prefix: "/pipes", auth: AUTH })
+    return createHttpPipeClient({ baseUrl: url, token: TOKEN })
+  },
+  async close() {
+    await closeMyFramework()
+  },
+}
+
+defineClientParitySuite(harness)
+
+describe("myFrameworkAdapter", () => {
+  it("preserves 415, 413, and 400 Pipes JSON error envelopes and leaves host routes untouched", async () => {
+    const { port, url } = await startMyFramework({ maxBodyBytes: 512, ownRoute: true })
+
+    const wrongType = await fetch(`${url}/workflows/tally/runs`, {
+      method: "POST",
+      headers: { ...bearer(), "Content-Type": "text/plain" },
+      body: "{}",
+    })
+    expect(wrongType.status).toBe(415)
+    expect(await wrongType.json()).toMatchObject({ error: { code: "unsupported_media_type" } })
+
+    const tooLarge = await fetch(`${url}/workflows/tally/runs`, {
+      method: "POST",
+      headers: { ...bearer(), "Content-Type": "application/json" },
+      body: JSON.stringify({ state: { n: 1 }, padding: "x".repeat(2_048) }),
+    })
+    expect(tooLarge.status).toBe(413)
+    expect(await tooLarge.json()).toMatchObject({ error: { code: "payload_too_large" } })
+  })
+})
+```
+
+### Checklist for first-party adapter PRs
+
+- Add the adapter module at `src/http/<framework>.ts` and export it in `package.json` under `"exports": { "./http/<framework>": { "types": "./dist/http/<framework>.d.ts", "import": "./dist/http/<framework>.js" } }`.
+- Declare the framework under `devDependencies` (for tests) and optional `peerDependencies` + `peerDependenciesMeta` (`optional: true`), using type-only imports in `src/http/<framework>.ts`.
+- Wire `defineClientParitySuite` plus adapter-specific tests (`400`/`413`/`415` error envelopes, `HEAD` requests, root and prefixed mounts, host route isolation, and pre-parsed body handling if applicable).
+- Add the new subpath to the CI export smoke check in `.github/workflows/ci.yml` and add a matching guide under `docs/src/content/docs/docs/adapters/`.
+
+## Store improvements and conformance testing
+
+All companion stores (`MemoryPipeStore`, `SqlitePipeStore`, and `PostgresPipeStore`) implement `PipeStore` (`src/runtime/store.ts`) and are verified by the shared conformance suite in `tests/integration/store/conformance.ts` (`StoreHarness`).
+
+When modifying a store implementation:
+
+- Keep `transition_seq` fencing, FIFO signal delivery, idempotency conflict detection, and entity lock lease semantics identical across all three backends.
+- Never call `.end()` on externally injected database pools.
+- Never edit shipped entries in `pipesMigrations()` (`src/runtime/stores/schema.ts`); append a new version and lock its SHA-256 hashes in `tests/unit/runtime/schema.test.ts` (see [How Pipes works internally](/docs/extending/architecture/) and [Database operations reference](/docs/reference/database-operations/)).
+
+## Local development setup
+
+### Prerequisites
+
+- **Node.js 26** (pinned in `.nvmrc`; `engines.node` is `>=26 <27`)
+- **npm** (bundled with Node 26)
+- **Docker** (optional, required to run the live PostgreSQL and multi-node integration suites)
+
+Install dependencies and Husky Git hooks:
+
+```bash
+npm install
+```
+
+### Verification commands
+
+Run the full check suite before opening a PR:
+
+| Command | What it runs |
+| --- | --- |
+| `npm run format` | Format files with `oxfmt` |
+| `npm run lint` | `oxfmt --check .`, `tsc --noEmit`, type-aware `oxlint .`, and `knip` unused export/dependency check |
+| `npm test` | Vitest unit and integration suites (single run) |
+| `npm run test:coverage` | Vitest with V8 coverage (`text`, `json-summary`, `lcov` in `coverage/`) |
+| `npm run build` | Compile ESM output and `.d.ts` files to `dist/` via `tsconfig.build.json` |
+| `npx publint --strict` | Verify package exports, types, and ESM metadata against `dist/` |
+
+### Running PostgreSQL integration tests
+
+PostgreSQL store and multi-node suites skip automatically when `TEST_DATABASE_URL` is unset. Start the throwaway PostgreSQL 17 container defined in `ops/docker-compose.yml` (bound to `127.0.0.1:55432` with a RAM-backed `tmpfs` volume so it never collides with a host database):
+
+```bash
+docker compose -f ops/docker-compose.yml up -d --wait
+TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/postgres npm test
+docker compose -f ops/docker-compose.yml down -v
+```
+
+### Testing conventions
+
+- Place pure unit tests in `tests/unit/<module>.test.ts` mirroring `src/` (no database, network, or child processes).
+- Place database, runtime, HTTP, and client parity suites under `tests/integration/<area>/`.
+- Use explicit imports from Vitest (`import { describe, expect, it } from "vitest"`) rather than implicit globals.
+- Assert against explicit expected values, side effects, or error codes rather than duplicating implementation constants. See the [Testing reference](/docs/reference/testing/) for helper APIs.
+
+### Commit conventions and Git hooks
+
+Commits follow Conventional Commits validated by `commitlint` via Husky:
+
+```text
+type(scope): lowercase imperative subject
+```
+
+- **Allowed types:** `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `ci`, `tools`, `style`, `design`, `revert`, `release` (use `tools` or `build` instead of `chore`).
+- **Allowed scopes:** `core`, `runtime`, `http`, `client`, `testing`, `docs`, `examples`, `deps`, `root`. Scope is required for code and test changes; `build`, `ci`, `docs`, `tools`, `style`, `revert`, and `release` may omit it when cross-cutting.
+- **Git hooks:** `pre-commit` runs `lint-staged` (`oxlint --fix` + `oxfmt`), `commit-msg` validates `commitlint`, and `pre-push` runs `format:check`, `lint`, `test`, and `build`.
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="How Pipes works internally"
+    href="/docs/extending/architecture/"
+    description="Understand pure core boundaries, OpenWorkflow replay invariants, companion tables, and migration hashes."
+  />
+  <LinkCard
+    title="Adapters overview"
+    href="/docs/adapters/"
+    description="Compare the built-in Node.js, Hono, Fastify, Express, and storage adapters."
+  />
+  <LinkCard
+    title="PipeApi reference"
+    href="/docs/reference/pipe-api/"
+    description="Review PipeApi options, fail-closed auth contracts, and request guards."
+  />
+  <LinkCard
+    title="Testing reference"
+    href="/docs/reference/testing/"
+    description="Use createTestServer and deterministic helpers in workflow and adapter tests."
+  />
+</CardGrid>

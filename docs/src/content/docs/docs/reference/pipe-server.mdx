@@ -1,0 +1,143 @@
+---
+title: PipeServer
+description: Reference for PipeServer, PipeServerOptions, AnyWorkflowDefinition, PipeCtxFactory, PipeCtxInfo, worker defaults, DatabaseConfig, and PipeLogger.
+---
+
+`PipeServer` runs registered workflows against SQLite or PostgreSQL, manages worker concurrency and `concurrencyKey` locks, reconciles durable cancels and buffered signals, and optionally serves [`PipeApi`](/docs/reference/pipe-api/). All symbols on this page are exported from `@we-are-singular/pipes`.
+
+## `PipeServer`
+
+```ts
+import type { LoggerClass, LoggerOptions } from "@we-are-singular/logger"
+
+export type PipeLogger = LoggerClass | LoggerOptions
+
+/** Erased executable workflow type accepted by PipeServerOptions.workflows. */
+export type AnyWorkflowDefinition<TAppCtx> = WorkflowDefinition<any, TAppCtx, any>
+
+export interface PipeServerOptions<TAppCtx = Record<string, never>> {
+  readonly workflows: readonly AnyWorkflowDefinition<TAppCtx>[]
+  readonly database?: DatabaseConfig
+  readonly uniqueExternalKey?: boolean
+  readonly ctx?: PipeCtxFactory<TAppCtx>
+  readonly logger?: PipeLogger
+  readonly hooks?: Partial<PipeHooks>
+  readonly worker?: {
+    readonly concurrency?: number
+    readonly leaseDurationMs?: number
+    readonly cancelCheckMs?: number
+    readonly stepTimeoutMs?: number
+    readonly shutdownMs?: number
+  }
+  readonly handleSignals?: boolean
+  readonly http?: false | PipeApiListenOptions
+}
+
+export class PipeServer<TAppCtx = Record<string, never>> {
+  readonly hooks: PipeHookRegistry
+  readonly logger: LoggerClass
+
+  constructor(options: PipeServerOptions<TAppCtx>)
+
+  get isRunning(): boolean
+  get address(): PipeApiAddress | null
+  get client(): PipeClient
+
+  api(options?: PipeApiOptions): PipeApi
+  start(): Promise<this>
+  stop(): Promise<void>
+}
+```
+
+## `PipeServerOptions`
+
+| Option | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `workflows` | `readonly` [`AnyWorkflowDefinition<TAppCtx>`](/docs/reference/workflows-and-steps/#workflowdefinition-and-anyworkflowdefinition)`[]` | Yes | — | Executable workflows. Duplicate `workflow.id` values or `maxTransitions > 300` throw [`PipeError`](/docs/reference/errors/#pipeerror) (`invalid_config`). |
+| `database` | [`DatabaseConfig`](#databaseconfig) | No | `{ sqlite: ":memory:" }` | SQLite path, PostgreSQL URL, or explicit database config object. |
+| `uniqueExternalKey` | `boolean` | No | `false` | Creates a partial unique index enforcing one non-retried run per `(workflowId, externalKey)` in this namespace. Retried runs stay exempt. Additive only: later opening with `false` never drops the index. See [`uniqueExternalKey` index safety](/docs/reference/database-operations/#uniqueexternalkey-index-safety). |
+| `ctx` | [`PipeCtxFactory<TAppCtx>`](#pipectxfactory-and-pipectxinfo) | Conditional | `undefined` | Per-step context factory. Required at compile time on `pipes.PipeServer` when [`createPipes<TAppCtx>()`](/docs/reference/workflows-and-steps/#createpipes) declares a non-empty `TAppCtx`. |
+| `logger` | [`PipeLogger`](#pipelogger) | No | `createLogger({ app: "pipes", errorMode: "safe" })` | Pre-built `LoggerClass` instance or `@we-are-singular/logger` `LoggerOptions` merged over Pipes defaults. |
+| `hooks` | `Partial<`[`PipeHooks`](/docs/reference/hooks/#pipehooks)`>` | No | `undefined` | Lifecycle handlers registered before `start()` (so `"server:ready"` is captured). Additional handlers can be added anytime on `server.hooks`. |
+| `worker.concurrency` | `number` | No | `4` | Maximum concurrent workflow runs executed by this worker node. Positive integer. |
+| `worker.leaseDurationMs` | `number` | No | `60_000` | Run lease duration and entity lock lease duration in milliseconds. Positive integer. |
+| `worker.cancelCheckMs` | `number` | No | `15_000` | Fallback polling interval (ms) for checking durable cancels if real-time notifications are missed or disabled. Positive integer. |
+| `worker.stepTimeoutMs` | `number` | No | `300_000` | Default per-step attempt timeout in milliseconds (`0` disables). Non-negative integer. Overridden per step by [`step.timeoutMs`](/docs/reference/workflows-and-steps/#step-options). |
+| `worker.shutdownMs` | `number` | No | `30_000` | Maximum time `stop()` waits for in-flight steps to yield before closing resources. Positive integer. |
+| `handleSignals` | `boolean` | No | `false` | When `true`, installs one-shot `SIGINT` and `SIGTERM` handlers that call `stop()`, detach handlers, and re-raise the signal. A second signal forces exit. |
+| `http` | `false \|` [`PipeApiListenOptions`](/docs/reference/pipe-api/#option-interfaces) | No | `undefined` | When provided (and not `false`), creates and binds a [`PipeApi`](/docs/reference/pipe-api/) at the end of `start()`. Fail-closed: requires `auth` or `allowUnauthenticated: true`. |
+
+## Lifecycle methods and properties
+
+| Member | Behavior |
+| --- | --- |
+| `start()` | Atomic startup: opens the database and runs migrations → subscribes to PostgreSQL cancel notifications when enabled (connection errors log a warning and fall back to polling) → creates [`PipeClient`](/docs/reference/pipe-client/) → starts the worker → binds optional `http` listener → starts maintenance timers (`cancelCheckMs` and 1-second buffered-signal delivery) → emits [`"server:ready"`](/docs/reference/hooks/#all-14-lifecycle-hooks). Rolls back all opened resources in reverse order if any step fails. No-op when already running. |
+| `stop()` | Idempotent graceful shutdown: stops maintenance timers and signal handlers → closes every `PipeApi` created via `options.http` or `server.api()` → emits `"server:stopping"` → aborts active runs so steps yield cleanly without consuming retries → drains the worker bounded by `shutdownMs` → closes notification subscriptions and the database connection → flushes the logger (5-second timeout) → emits `"server:stopped"`. |
+| `isRunning` | `true` between `start()` resolving and `stop()` beginning. |
+| `address` | Bound [`PipeApiAddress`](/docs/reference/pipe-api/#option-interfaces) (`{ host, port, url }`) when `options.http` is active, otherwise `null`. |
+| `client` | Returns the server's [`PipeClient`](/docs/reference/pipe-client/) sharing its database connection and immediate local cancel abort notifications. Throws `PipeError` (`server_not_started`) before `start()` resolves or after `stop()`. |
+| `api(options?)` | Creates a [`PipeApi`](/docs/reference/pipe-api/) using [`PipeApiOptions`](/docs/reference/pipe-api/#option-interfaces) over this server's client and database connection (`GET /ready` pings the database and reports `{ worker: { running, activeRuns } }`). Not listening until you call `api.listen()`. Closed automatically on `server.stop()`. Throws `server_not_started` when not running. |
+| `hooks` | [`PipeHookRegistry`](/docs/reference/hooks/#pipehooks) (`Hookable<PipeHooks>`) for registering lifecycle handlers. |
+| `logger` | Resolved `@we-are-singular/logger` `LoggerClass` instance. |
+
+## `PipeCtxFactory` and `PipeCtxInfo`
+
+```ts
+export interface PipeCtxInfo {
+  readonly runId: string
+  readonly workflowId: string
+  readonly stepId: string
+  readonly externalKey: string | null
+  /** Aborted on cancel, step timeout, shutdown, or a lost lease. */
+  readonly signal: AbortSignal
+  /** Step-scoped child logger bound with workflow, step, and run identifiers. */
+  readonly logger: LoggerClass
+}
+
+export type PipeCtxFactory<TAppCtx> = (info: PipeCtxInfo) => TAppCtx | Promise<TAppCtx>
+```
+
+- **Per-step disposal:** If the returned `appCtx` defines `[Symbol.asyncDispose]()`, Pipes awaits it in a `finally` block after every step attempt (whether `run`/`decide` succeeded or threw). Disposal errors log as warnings and never mask the step outcome.
+- **Factory failure handling:** Errors thrown by `ctx()` are classified through [`step.retryPolicy`](/docs/reference/workflows-and-steps/#stepretrypolicy) and [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) rules identically to errors thrown inside `step.run`. Clean up any partial resources acquired before throwing.
+
+## `DatabaseConfig`
+
+```ts
+export type DatabaseConfig =
+  | string
+  | {
+      readonly postgresUrl: string
+      readonly schema?: string          // default: "pipes"
+      readonly namespace?: string       // default: "default"
+      readonly runMigrations?: boolean  // default: true
+      readonly listen?: boolean         // default: true
+      readonly listenUrl?: string       // default: postgresUrl
+      readonly maxConnections?: number  // default: 10 (1..1000)
+    }
+  | {
+      readonly sqlite: string           // ":memory:" or file path
+      readonly namespace?: string       // default: "default"
+    }
+```
+
+| Field | Validation & behavior |
+| --- | --- |
+| String shorthand | `postgres://` or `postgresql://` selects PostgreSQL with defaults. Any non-empty string without a URL scheme selects SQLite (`":memory:"` or file path). Other URL schemes throw `invalid_config`. |
+| `schema` | PostgreSQL schema holding Pipes tables and OpenWorkflow companion tables. Must match `/^[a-zA-Z_][a-zA-Z0-9_]*$/` and fit within 63 UTF-8 bytes. Default: `"pipes"`. |
+| `namespace` | Logical multi-tenant isolation key inside one database. Must match `/^[a-z0-9][a-z0-9._-]{0,99}$/i`. Default: `"default"`. |
+| `runMigrations` | Controls OpenWorkflow's own DDL migrations (default: `true`). Pipes' `pipes_*` migrations always run idempotently on open under a PostgreSQL advisory lock. |
+| `listen` | Enables real-time PostgreSQL `LISTEN`/`NOTIFY` cancel propagation across worker nodes (default: `true`). Set `false` behind PgBouncer transaction pooling, or supply `listenUrl`. |
+| `listenUrl` | Optional direct, unpooled PostgreSQL URL used exclusively for `LISTEN`/`NOTIFY` cancel notifications. |
+| `maxConnections` | Pool size for Pipes' store pool (`1`–`1000`, default: `10`). OpenWorkflow maintains its own pool. |
+
+See [Storage backends](/docs/adapters/storage/) and [Database operations](/docs/reference/database-operations/) for connection budgeting, PgBouncer setup, and role privileges.
+
+## `PipeLogger`
+
+```ts
+import type { LoggerClass, LoggerOptions } from "@we-are-singular/logger"
+
+export type PipeLogger = LoggerClass | LoggerOptions
+```
+
+Pass either an existing `LoggerClass` instance or a partial `LoggerOptions` object (for example, `{ level: "silent" }` or `{ level: "debug" }`). Pipes merges options over `{ app: "pipes", errorMode: "safe" }` and binds per-step immutable child loggers without logging workflow `state`. See [Metrics, hooks & logging](/docs/observability/).

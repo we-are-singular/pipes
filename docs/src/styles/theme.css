@@ -1,0 +1,65 @@
+@theme static {
+  --spacing: 0.25rem;
+
+  --font-display: "Bricolage Grotesque Variable", "Space Grotesk Variable", system-ui, sans-serif;
+  --font-body: "Source Sans 3 Variable", "Source Sans 3", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", "SFMono-Regular", Menlo, monospace;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 700;
+
+  --color-paper: #fafbf9;
+  --color-surface: #ffffff;
+  --color-surface-subtle: #f1f4f2;
+  --color-surface-hover: #e7ede9;
+  --color-ink: #111816;
+  --color-ink-soft: #485450;
+  --color-muted: #62706b;
+  --color-line: #d5dfd9;
+  --color-line-strong: #111816;
+
+  --color-pipes-accent: #227c37;
+  --color-pipes-accent-hover: #195f29;
+  --color-pipes-accent-soft: #e5f5e8;
+  --color-pipes-blue: #189bd4;
+  --color-pipes-blue-soft: #e6f6fd;
+  --color-pipes-gold: #f4b800;
+  --color-pipes-gold-soft: #fff6d4;
+  --color-pipes-red: #d9372d;
+  --color-pipes-red-soft: #fde9e7;
+
+  --animate-pulse-dot: pulse-dot 1.6s ease-in-out infinite;
+  --animate-caret: caret 1s steps(1) infinite;
+  --animate-marquee: marquee 40s linear infinite;
+
+  @keyframes marquee {
+    from {
+      transform: translateX(0);
+    }
+    to {
+      transform: translateX(-50%);
+    }
+  }
+
+  @keyframes pulse-dot {
+    0%,
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.45;
+      transform: scale(0.8);
+    }
+  }
+
+  @keyframes caret {
+    0%,
+    49% {
+      opacity: 1;
+    }
+    50%,
+    100% {
+      opacity: 0;
+    }
+  }
+}

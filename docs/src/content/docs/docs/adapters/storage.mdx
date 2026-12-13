@@ -1,0 +1,223 @@
+---
+title: Storage backends (SQLite & PostgreSQL)
+description: Configure DatabaseConfig for SQLite and PostgreSQL, size PostgreSQL connection budgets, set TLS and role privileges, and run behind PgBouncer.
+---
+
+import { Aside } from "@astrojs/starlight/components"
+import TopologyDiagram from "../../../../components/docs/TopologyDiagram.astro"
+
+[`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`openPipeClient()`](/docs/reference/pipe-client/) each accept one [`DatabaseConfig`](/docs/reference/pipe-server/) connecting both the OpenWorkflow engine and the [`pipes_*` tables](/docs/reference/database-operations/).
+
+<TopologyDiagram />
+
+## `DatabaseConfig` variants
+
+Accepts `undefined`, a shorthand `string`, a SQLite options object, or a PostgreSQL options object:
+
+```ts
+import type { DatabaseConfig } from "@we-are-singular/pipes"
+
+// 1. Omitted or ":memory:" -> isolated in-memory SQLite (namespace: "default")
+const ephemeral: DatabaseConfig = ":memory:"
+
+// 2. Local SQLite file path string -> durable WAL SQLite (namespace: "default")
+const fileShorthand: DatabaseConfig = "./pipes.db"
+
+// 3. Explicit SQLite options
+const sqliteExplicit: DatabaseConfig = {
+  sqlite: "./pipes.db",
+  namespace: "billing",
+}
+
+// 4. PostgreSQL URL string -> schema "pipes", namespace "default", listen true, maxConnections 10
+const postgresShorthand: DatabaseConfig = process.env.DATABASE_URL!
+
+// 5. Explicit PostgreSQL options
+const postgresExplicit: DatabaseConfig = {
+  postgresUrl: process.env.DATABASE_URL!,
+  schema: "pipes",
+  namespace: "production",
+  runMigrations: true,
+  listen: true,
+  listenUrl: process.env.DATABASE_DIRECT_URL,
+  maxConnections: 10,
+}
+```
+
+### Configuration validation rules
+
+Validation runs eagerly and throws [`PipeError`](/docs/reference/errors/) (`code: "invalid_config"`) before opening any file or socket:
+
+| Field | Applies to | Default | Validation / Contract |
+| --- | --- | --- | --- |
+| `sqlite` | SQLite | `":memory:"` | Non-empty file path or `":memory:"`. Rejects URL schemes (`sqlite://`, `mysql://`). |
+| `postgresUrl` | PostgreSQL | — (required) | Must start with `postgres://` or `postgresql://`. Pass TLS options as query params. |
+| `schema` | PostgreSQL | `"pipes"` | Valid PG identifier (`^[a-zA-Z_][a-zA-Z0-9_]*$`, max 63 UTF-8 bytes) holding engine and `pipes_*` tables. |
+| `namespace` | Both | `"default"` | 1–100 chars (`^[a-z0-9][a-z0-9._-]{0,99}$/i`). Isolates runs, [signals](/docs/signals/), [`concurrencyKey`](/docs/runtime-and-topologies/) locks, `uniqueExternalKey`, and cancel delivery. |
+| `runMigrations` | PostgreSQL | `true` | Controls OpenWorkflow engine migrations on open. See [Migrations and `runMigrations`](#migrations-and-runmigrations). |
+| `listen` | PostgreSQL | `true` | Enables cross-node `LISTEN`/`NOTIFY` cancel delivery. See [PgBouncer and transaction pooling](#pgbouncer-and-transaction-pooling). |
+| `listenUrl` | PostgreSQL | `postgresUrl` | Direct PostgreSQL URL used only for `LISTEN`/`NOTIFY` when `listen` is `true`. |
+| `maxConnections` | PostgreSQL | `10` | Integer `1..1000` capping the Pipes store pool. See [PostgreSQL connection budgeting](#postgresql-connection-budgeting). |
+
+<Aside type="caution" title="In-memory SQLite is isolated per call">
+  Omitting `database` or passing `sqlite: ":memory:"` creates a private store per `PipeServer`, `PipeApi.open()`, or `openPipeClient()` call. Serve an in-memory server via `server.api(...)`, or use a shared SQLite file or PostgreSQL URL.
+</Aside>
+
+## Concurrency and durability matrix
+
+| Capability | SQLite `:memory:` | SQLite WAL file | PostgreSQL |
+| --- | --- | --- | --- |
+| **Extra dependency** | None (`node:sqlite`, Node 26) | None (`node:sqlite`, Node 26) | Optional peer `postgres@^3.4.0 \|\| ^4.0.0` (loaded lazily) |
+| **Survives restart** | No | Yes (local disk) | Yes (network database) |
+| **Multi-node workers** | No | **No — single host only** | **Yes** (exclusive row-level claiming) |
+| **Writer concurrency** | Single process, in-memory | WAL mode, 5 s busy timeout, serialized immediate writes | MVCC, row locks, transaction-scoped advisory locks |
+| **Clock authority** | Local Node.js clock | Local Node.js clock | PostgreSQL `clock_timestamp()` (signal ordering/expiry and [`concurrencyKey`](/docs/runtime-and-topologies/) leases) |
+| **Namespace isolation** | Isolated per instance | Isolated by `namespace` | Isolated by `namespace` (including `uniqueExternalKey` and cancel channels) |
+| **Cancel delivery** | Immediate in-process | Immediate in-process; `worker.cancelCheckMs` poll (15 s default) for sibling local processes | Cross-node `LISTEN`/`NOTIFY` + `worker.cancelCheckMs` fallback poll |
+
+### SQLite single-host rules
+
+File-backed SQLite runs in WAL mode with a 5-second busy timeout:
+
+- **Create parent directories first:** `node:sqlite` never creates missing folders and fails with [`PipeError`](/docs/reference/errors/) `database_unavailable` (`SQLITE_CANTOPEN`) if `.pipes/` does not exist. Use `./pipes.db` or call `mkdirSync(".pipes", { recursive: true })` before starting.
+- **Local disk only:** Never put SQLite on NFS, SMB, EFS, or multi-host container volumes—SQLite file locks break over network filesystems.
+- **Prefer one process per host:** Sibling local processes cannot push live cancel events over SQLite; workers discover durable cancels on `worker.cancelCheckMs` (default `15_000` ms). Serving `server.api(...)` in-process delivers cancels immediately.
+
+## PostgreSQL setup, TLS, and privileges
+
+Install `postgres` (`postgres.js`) only where PostgreSQL is used (loaded dynamically on first PostgreSQL open):
+
+```bash
+npm install @we-are-singular/pipes postgres
+```
+
+### TLS / SSL configuration
+
+Configure TLS via `postgresUrl` (and `listenUrl`) query params or standard libpq env vars (`PGSSLMODE`, `PGSSLROOTCERT`):
+
+```ts
+const database = {
+  postgresUrl: "postgresql://pipes_app:secret@db.example.com:5432/app?sslmode=verify-full&sslrootcert=/etc/ssl/certs/rds-ca.pem",
+  listenUrl: "postgresql://pipes_app:secret@db-direct.example.com:5432/app?sslmode=verify-full&sslrootcert=/etc/ssl/certs/rds-ca.pem",
+}
+```
+
+Use `sslmode=require` (encrypted) or `sslmode=verify-full` with `sslrootcert`, `sslcert`, and `sslkey`.
+
+### Required PostgreSQL role privileges
+
+Grant the application role:
+
+- **`CREATE` on the database** (or pre-create `schema` and grant `USAGE, CREATE` on it) for schema, table, and index creation.
+- **`SELECT`, `INSERT`, `UPDATE`, `DELETE`** on all tables inside `schema`.
+- **Advisory locks** (`pg_advisory_xact_lock`, available to standard non-superuser roles) for concurrent migrations and [`concurrencyKey`](/docs/runtime-and-topologies/) locks.
+- **`LISTEN` and `NOTIFY`** on the database when `listen !== false`.
+
+### Migrations and `runMigrations`
+
+Multiple replicas booting simultaneously serialize migrations cleanly without races. To skip OpenWorkflow's engine migration check when running migrations in a separate release step, set `runMigrations: false`:
+
+- Skips **only** OpenWorkflow's engine migrations.
+- Pipes' own `pipes_*` migrations still run a fast idempotent version check on open.
+
+See [Database operations](/docs/reference/database-operations/) for the 5 `pipes_*` tables and migration immutability rules.
+
+## `uniqueExternalKey` safety
+
+Passing `uniqueExternalKey: true` to [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), or [`openPipeClient()`](/docs/reference/pipe-client/) creates a partial unique index on `(namespace_id, workflow_id, external_key)` where `external_key IS NOT NULL AND retried_from_run_id IS NULL`:
+
+- **Scoped per `namespace` and `workflowId`:** Separate workflows or namespaces can reuse the same `externalKey`.
+- **Retried runs are exempt:** [`client.retry()`](/docs/reference/pipe-client/) keeps the original `externalKey` across retries without conflict.
+- **Additive:** Enabling creates the index if absent; nodes with default `uniqueExternalKey: false` never drop it.
+- **Fail-fast on duplicates:** Pre-existing duplicate non-retried keys fail startup with [`PipeError`](/docs/reference/errors/) `duplicate_external_key` (`409`). Deduplicate rows before enabling.
+
+## PostgreSQL connection budgeting
+
+Pipes owns every pool opened from `DatabaseConfig` and closes them on `server.stop()`, `api.close()`, or `client.close()` (draining store queries up to 5 s on normal shutdown, or closing immediately on startup rollback). External pool injection is not supported.
+
+Budget all three connection groups per Node.js process:
+
+| Connection group | `PipeServer` (worker) | `PipeApi.open()` / `openPipeClient()` | Pool sizing |
+| --- | --- | --- | --- |
+| **OpenWorkflow engine pool** | Opened on `start()` | Opened on `open()` | `10` connections (`postgres.js` default; +1 brief migration conn on startup when `runMigrations: true`) |
+| **Pipes store pool (`pipes_*`)** | Opened on `start()` | Opened on `open()` | `database.maxConnections` (default `10`, range `1..1000`) |
+| **Cancel `LISTEN`/`NOTIFY` bus** (`listen !== false`) | 1 `LISTEN` + up to 1 lazy `NOTIFY` on cancel | No `LISTEN`; up to 1 lazy `NOTIFY` on first cancel | `0` when `listen: false`; `1–2` on workers, `0–1` on API/client processes |
+
+Defaults (`maxConnections: 10`, `listen: true`) consume up to **22 connections per `PipeServer`** and **21 per `PipeApi.open()` replica**. On large stateless API fleets, lower `maxConnections` (e.g., `3`–`5`).
+
+## PgBouncer and transaction pooling
+
+PgBouncer in **transaction pooling** mode does not support session-scoped `LISTEN`/`NOTIFY`:
+
+```text
+Node.js process (PipeServer)
+  ├── OpenWorkflow pool (default 10) ──┐
+  ├── Pipes store pool (maxConnections)├──► postgresUrl ──► PgBouncer (transaction pool) ──► PostgreSQL
+  └── Cancel LISTEN/NOTIFY (1–2 conns) └──► listenUrl   ───────────────────────────────────► PostgreSQL (direct)
+                                            (or listen: false -> poll via worker.cancelCheckMs)
+```
+
+### Option 1: Direct `listenUrl` (recommended)
+
+Point `postgresUrl` at PgBouncer and `listenUrl` at a direct unpooled PostgreSQL host for instant cross-node cancel:
+
+```ts
+import { PipeServer } from "@we-are-singular/pipes"
+
+const server = new PipeServer({
+  workflows: [publishWorkflow],
+  database: {
+    postgresUrl: process.env.PGBOUNCER_URL!, // transaction-pooled endpoint
+    listenUrl: process.env.POSTGRES_DIRECT_URL!, // direct unpooled endpoint for LISTEN/NOTIFY
+    schema: "pipes",
+    namespace: "production",
+    maxConnections: 10,
+  },
+})
+```
+
+### Option 2: Pooler-only (`listen: false` + `cancelCheckMs`)
+
+If only a transaction-pooled endpoint is reachable, set `listen: false` and lower `worker.cancelCheckMs` from `15_000` ms:
+
+```ts
+import { PipeServer } from "@we-are-singular/pipes"
+
+const server = new PipeServer({
+  workflows: [publishWorkflow],
+  database: {
+    postgresUrl: process.env.PGBOUNCER_URL!,
+    listen: false,
+    schema: "pipes",
+    namespace: "production",
+  },
+  worker: {
+    // Poll durable canceled status every 3s instead of the default 15s.
+    cancelCheckMs: 3_000,
+  },
+})
+```
+
+<Aside type="note" title="Cancels remain durable if LISTEN drops">
+  [`client.cancel()`](/docs/reference/pipe-client/) commits canceled status to PostgreSQL **before** sending `NOTIFY`. If `LISTEN` drops transiently, `postgres.js` reconnects and `worker.cancelCheckMs` still picks up canceled runs.
+</Aside>
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| [`PipeError`](/docs/reference/errors/) `invalid_config` | Invalid `schema`, `namespace`, URL scheme (`sqlite://`), or `maxConnections` outside `1..1000`. | Match [Configuration validation rules](#configuration-validation-rules). |
+| `PipeError` `database_unavailable` | DB unreachable, bad credentials, missing SQLite parent dir (`SQLITE_CANTOPEN`), or missing `postgres` peer. | Check `error.cause`, create parent dir (or use `./pipes.db`), or run `npm install postgres`. |
+| `PipeError` `duplicate_external_key` (`409`) | Duplicate non-retried `(namespace_id, workflow_id, external_key)` rows exist. | Deduplicate rows before enabling `uniqueExternalKey: true`. |
+| `PipeApi.open()` sees zero runs | Both `PipeServer` and `PipeApi.open()` used omitted / `":memory:"` SQLite. | Use `server.api(...)`, a shared SQLite file, or PostgreSQL. |
+| Cross-node cancels take up to 15 s | `listen: false` or PgBouncer dropping `LISTEN`. | Set direct `listenUrl` or lower `worker.cancelCheckMs`. |
+| `SQLITE_BUSY` under heavy writes | Multi-process contention past 5 s timeout, or SQLite on a network mount. | Keep SQLite on local disk in one process, or switch to PostgreSQL. |
+
+## References
+
+- [Runtime & deployment topologies](/docs/runtime-and-topologies/)
+- [Database operations (`pipes_*` tables)](/docs/reference/database-operations/)
+- [PipeServer reference](/docs/reference/pipe-server/)
+- [Fastify + SQLite recipe](/docs/cookbook/fastify-sqlite/)
+- [Multi-node PostgreSQL recipe](/docs/cookbook/multi-node-postgres/)
+- [Adapters overview](/docs/adapters/)

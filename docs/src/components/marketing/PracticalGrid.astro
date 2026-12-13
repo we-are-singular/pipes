@@ -1,0 +1,147 @@
+---
+import { withBase } from "../../config/site"
+
+const topologies = [
+  {
+    railColor: "bg-[var(--home-blue)]",
+    title: "SQLite",
+    body: 'Built-in node:sqlite in ":memory:" or WAL file—zero Docker or broker.',
+    snippet: 'database: { sqlite: ":memory:" }',
+    href: withBase("docs/adapters/storage/"),
+    linkLabel: "Storage backends",
+  },
+  {
+    railColor: "bg-[var(--home-gold)]",
+    title: "Embedded HTTP",
+    body: "Mount fail-closed /v1 routes on Node, Fastify v5, Express, or Hono.",
+    snippet: 'server.api({ auth: { type: "bearer", token } })',
+    href: withBase("docs/adapters/"),
+    linkLabel: "HTTP adapters",
+  },
+  {
+    railColor: "bg-[var(--home-emerald)]",
+    title: "Multi-node Postgres",
+    body: "Scale stateless PipeApi pods separately from PipeServer workers over PostgreSQL.",
+    snippet: "PipeApi.open({ workflows, database, auth })",
+    href: withBase("docs/cookbook/multi-node-postgres/"),
+    linkLabel: "Multi-node recipe",
+  },
+] as const
+
+const pipesOwns = [
+  { term: "Durable replay", detail: "Memoized steps driven by a deterministic reducer" },
+  { term: "Frozen state", detail: "Immer + Standard Schema validation with RFC-6902 diffs" },
+  { term: "Bounded loops", detail: "Enforced maxAttempts, maxVisits, maxTransitions, onExhausted" },
+  { term: "Signals & locks", detail: "Buffered signals and cross-node concurrencyKey locks" },
+  { term: "Stateless /v1 API", detail: "Fail-closed auth with createHttpPipeClient parity" },
+] as const
+
+const youKeep = [
+  { term: "Any AI or SDK", detail: "Inject AML, Vercel AI, or provider clients via ctx()" },
+  { term: "Prompts & tools", detail: "Plain TypeScript modules with zero vendor lock-in" },
+  { term: "Auth & tenancy", detail: "Bearer tokens, JWTs, or custom verify(req) checks" },
+  { term: "Your database", detail: "Keep your ORM and tables; Pipes uses its own schema" },
+  { term: "Frontend & ops UI", detail: "Render runs, diffs, and WaitInfo from /v1" },
+] as const
+---
+
+<section class="mx-auto max-w-6xl px-4 pb-12 sm:px-6 sm:pb-16" aria-labelledby="scale-heading">
+  <!-- Part A: Start small, scale without rewriting -->
+  <h2
+    id="scale-heading"
+    class="home-display text-[1.5rem] font-extrabold tracking-[-0.02em] text-[var(--home-ink)] sm:text-[1.75rem]"
+  >
+    Start small, scale without rewriting
+  </h2>
+
+  <div class="mt-4 grid gap-5 md:grid-cols-3">
+    {
+      topologies.map(card => (
+        <article class="ink-frame flex min-w-0 flex-col overflow-hidden rounded-xl">
+          <div class:list={["h-1.5 w-full border-b-2 border-[var(--home-border-ink)]", card.railColor]} aria-hidden="true" />
+          <div class="flex flex-1 flex-col p-5">
+            <h3 class="home-display text-[1.25rem] font-extrabold tracking-[-0.02em] text-[var(--home-ink)]">
+              {card.title}
+            </h3>
+            <p class="mt-2 flex-1 text-[0.94rem] leading-[1.5] text-[var(--home-ink-soft)]">{card.body}</p>
+
+            <div class="mt-4 overflow-x-auto rounded border border-[var(--home-rule-strong)] bg-[var(--home-surface-muted)] px-2.5 py-1.5">
+              <code class="home-mono whitespace-nowrap text-[11px] font-medium text-[var(--home-ink)]">
+                {card.snippet}
+              </code>
+            </div>
+
+            <a
+              href={card.href}
+              class="home-mono mt-3.5 inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--home-link)] no-underline hover:text-[var(--home-link-hover)] hover:underline hover:underline-offset-4"
+            >
+              {card.linkLabel}
+              <span aria-hidden="true">→</span>
+            </a>
+          </div>
+        </article>
+      ))
+    }
+  </div>
+
+  <!-- Part B: What Pipes owns vs. What you keep -->
+  <div class="ink-frame mt-8 overflow-hidden rounded-xl">
+    <div
+      class="flex items-center justify-between gap-2 border-b-2 border-[var(--home-border-ink)] bg-[var(--home-band-bg)] px-5 py-3 text-[var(--home-band-text)]"
+    >
+      <h2 class="home-display text-[1.05rem] font-bold tracking-[-0.01em] text-[var(--home-band-text)] sm:text-[1.15rem]">
+        What Pipes owns vs. What you keep
+      </h2>
+    </div>
+
+    <div class="grid divide-y-2 divide-[var(--home-border-ink)] md:grid-cols-2 md:divide-x-2 md:divide-y-0">
+      <div class="min-w-0 bg-[var(--home-surface)] p-5 sm:p-6">
+        <div class="flex items-center gap-2">
+          <span
+            class="size-2.5 rounded-[2px] border border-[var(--home-border-ink)] bg-[var(--home-emerald)]"
+            aria-hidden="true"></span>
+          <h3 class="home-mono text-[11.5px] font-bold uppercase tracking-[0.1em] text-[var(--home-ink)]">
+            Pipes owns
+          </h3>
+        </div>
+        <ul class="mt-4 space-y-2.5">
+          {
+            pipesOwns.map(item => (
+              <li class="flex items-start gap-2.5 text-[0.9375rem] leading-[1.45] text-[var(--home-ink-soft)]">
+                <span class="home-mono mt-0.5 text-[12px] font-bold text-[var(--home-emerald)]" aria-hidden="true">
+                  +
+                </span>
+                <span>
+                  <strong class="font-semibold text-[var(--home-ink)]">{item.term}</strong> — {item.detail}
+                </span>
+              </li>
+            ))
+          }
+        </ul>
+      </div>
+
+      <div class="min-w-0 bg-[var(--home-panel-alt)] p-5 sm:p-6">
+        <div class="flex items-center gap-2">
+          <span
+            class="size-2.5 rounded-[2px] border border-[var(--home-border-ink)] bg-[var(--home-blue)]"
+            aria-hidden="true"></span>
+          <h3 class="home-mono text-[11.5px] font-bold uppercase tracking-[0.1em] text-[var(--home-ink)]">You keep</h3>
+        </div>
+        <ul class="mt-4 space-y-2.5">
+          {
+            youKeep.map(item => (
+              <li class="flex items-start gap-2.5 text-[0.9375rem] leading-[1.45] text-[var(--home-ink-soft)]">
+                <span class="home-mono mt-0.5 text-[12px] font-bold text-[var(--home-blue)]" aria-hidden="true">
+                  →
+                </span>
+                <span>
+                  <strong class="font-semibold text-[var(--home-ink)]">{item.term}</strong> — {item.detail}
+                </span>
+              </li>
+            ))
+          }
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>

@@ -1,0 +1,146 @@
+---
+title: HTTP control plane
+description: Serve Pipes' fail-closed stateless Web Standard /v1 API from PipeServer, standalone PipeApi.open(), or Node, Fastify v5, Express, and Hono adapters.
+---
+
+import { Aside, CardGrid, LinkCard, TabItem, Tabs } from "@astrojs/starlight/components"
+import RequestGuardFlow from "../../../components/docs/RequestGuardFlow.astro"
+
+[`PipeApi`](/docs/reference/pipe-api/) is a stateless Web Standard (`Request -> Response`) HTTP control plane built on Hono. Every route delegates directly to [`PipeClient`](/docs/reference/pipe-client/), holds no worker state or step code, and returns predictable JSON envelopes.
+
+## Ways to create and serve `PipeApi`
+
+<Tabs>
+  <TabItem label="Built into PipeServer">
+
+Pass `http` to [`PipeServer`](/docs/reference/pipe-server/) to bind automatically at the end of `server.start()` and close first during `server.stop()`.
+
+```ts
+const server = new pipes.PipeServer({
+  workflows: [orderWorkflow],
+  database: { sqlite: "./pipes.db" },
+  ctx: () => ({ /* ... */ }),
+  http: {
+    host: "127.0.0.1",
+    port: 3000,
+    auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
+  },
+})
+
+await server.start()
+console.log("API listening at", server.address!.url) // http://127.0.0.1:3000/v1
+```
+
+  </TabItem>
+  <TabItem label="From a running PipeServer">
+
+Call `server.api(options)` on a started server to mount `PipeApi` into Fastify, Express, Hono, or `node:http`, or call `api.listen()` directly. Throws [`server_not_started`](/docs/reference/errors/) before `start()` or after `stop()`. Calling `api.listen()` populates `api.address` (not `server.address`), and `server.stop()` closes every API created via `server.api()`.
+
+```ts
+await server.start()
+
+const api = server.api({
+  auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
+})
+
+await api.listen({ host: "127.0.0.1", port: 3000 })
+console.log("API listening at", api.address!.url)
+```
+
+  </TabItem>
+  <TabItem label="Standalone stateless API">
+
+Use [`PipeApi.open()`](/docs/reference/pipe-api/) in an API-only process importing only [`WorkflowSpec`](/docs/reference/workflows-and-steps/) (zero step handlers or worker SDKs). It owns its database pool and publishes cancel notifications over PostgreSQL `LISTEN`/`NOTIFY`. Always pass `database`—omitting it opens an isolated `:memory:` SQLite database with no worker.
+
+```ts
+import { PipeApi } from "@we-are-singular/pipes"
+import { orderSpec } from "./workflows/spec.js"
+
+const api = await PipeApi.open({
+  workflows: [orderSpec],
+  database: { postgresUrl: process.env.DATABASE_URL! },
+  auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
+})
+
+await api.listen({ host: "0.0.0.0", port: 3000 })
+
+// On shutdown:
+await api.close()
+```
+
+  </TabItem>
+</Tabs>
+
+You can also wrap an existing `PipeClient` with `new PipeApi({ client, auth, ready? })`; `api.close()` closes the listener without closing the externally owned `client`.
+
+## Fail-closed authentication & request pipeline
+
+<RequestGuardFlow />
+
+`PipeApi` refuses to construct without explicit [`PipeAuth`](/docs/reference/pipe-api/) or an explicit opt-out:
+
+- **Bearer token (`{ type: "bearer", token }`):** Constant-time comparison against `Authorization: Bearer <token>` (rejects empty tokens with [`invalid_config`](/docs/reference/errors/)). `BearerAuth` is a single shared admin secret with no per-tenant RBAC—use `auth.verify(request)` or a BFF for multi-tenant rules.
+- **Custom verifier (`{ verify(request) }`):** Sync or async predicate on the Web Standard `Request`; allows only when it returns `true` (thrown errors deny with `401`). Call `request.clone()` before reading the body (for HMAC checks) so the route handler can still parse JSON.
+- **Explicit opt-out (`allowUnauthenticated: true`):** Local development or deployments behind an authenticating gateway only (never pair `host: "0.0.0.0"` with `allowUnauthenticated: true`). Combining `auth` and `allowUnauthenticated: true` throws [`invalid_config`](/docs/reference/errors/).
+
+```ts
+const api = server.api({
+  auth: {
+    verify: async request => {
+      const apiKey = request.headers.get("x-api-key")
+      return apiKey !== null && (await keyStore.isValid(apiKey))
+    },
+  },
+})
+```
+
+Rejected requests return `401` with `WWW-Authenticate: Bearer realm="pipes"` and `{ "error": { "code": "unauthorized", "message": "This request carries no valid credentials." } }`.
+
+### Auth ordering, probes, and guards
+
+- **Auth runs before routing:** Unauthenticated unknown paths and browser `OPTIONS` preflights return `401` (not `404` or `204`). `PipeApi` emits no CORS headers; call it from server-side BFFs, services, or CLIs.
+- **Health/readiness exemptions:** Only exact `GET`/`HEAD` requests to `<basePath>/health` (`200 { "status": "ok" }`) and `<basePath>/ready` (`200` with DB + worker status, or `503`) bypass auth.
+- **Plain HTTP & proxies:** `api.listen()` binds `127.0.0.1:3000` over plain HTTP (terminate TLS at your load balancer or mount on `node:https` via [`toNodeHandler`](/docs/adapters/node/)). `PipeApi` ignores `X-Forwarded-*` headers.
+- **Request guards:** Non-empty bodies require `application/json` (`415`), enforce `maxBodyBytes` (default 1 MiB, `413`), require a JSON object root (`400`), and mask unexpected exceptions (`500`). Outer Express/Fastify body parsers (like `express.json()`'s 100 KiB default) run before `PipeApi`'s `maxBodyBytes`.
+
+## Standard envelopes and routes
+
+Responses use `{ "data": ... }`, `{ "data": [...], "pagination": { "next": "<cursor>" | null } }`, or `{ "error": { "code", "message", "details"? } }`:
+
+| Method | Path (under `basePath`, default `/v1`) | Success status | Delegates to |
+| --- | --- | --- | --- |
+| `GET` | `/health` | `200` | Liveness probe (auth-exempt) |
+| `GET` | `/ready` | `200` (`503` if unhealthy) | Database + worker readiness probe (auth-exempt) |
+| `GET` | `/workflows` | `200` | `client.listWorkflows()` |
+| `GET` | `/workflows/:workflowId` | `200` | `client.getWorkflow(id)` |
+| `POST` | `/workflows/:workflowId/runs` | `201` (`200` on replay) | `client.trigger(id, body)` |
+| `GET` | `/runs` | `200` | `client.listRuns(filter, page)` |
+| `GET` | `/runs/:runId` | `200` | `client.getRun(runId)` |
+| `GET` | `/runs/:runId/steps` | `200` | `client.listSteps(runId, page)` |
+| `GET` | `/runs/:runId/history` | `200` | `client.listHistory(runId, page)` |
+| `POST` | `/runs/:runId/signal` | `200` | `client.signal(runId, ...)` |
+| `POST` | `/runs/:runId/cancel` | `200` | `client.cancel(runId)` |
+| `POST` | `/runs/:runId/retry` | `201` | `client.retry(runId, body)` |
+
+See [HTTP /v1 endpoints reference](/docs/reference/http-endpoints/) for exact headers, query parameters, JSON schemas, and status codes, and [PipeApi & adapters reference](/docs/reference/pipe-api/) for class options.
+
+## Mounting into your web framework
+
+Mount `PipeApi` into Node `http`/`https`, Fastify v5, Express, or Hono via its framework adapters. Any mount `prefix` (for example, `"/pipes"`) prepends `PipeApi`'s `basePath` (default `"/v1"`), yielding `/pipes/v1/...` (set `basePath: "/"` for `/pipes/...`). See [Adapters overview](/docs/adapters/).
+
+<Aside type="tip" title="In-process testing without ports">
+  Use `api.request("/v1/workflows", { headers: { Authorization: "Bearer ..." } })` to test auth, routing, content-type guards, and error envelopes in memory with no TCP port.
+</Aside>
+
+<CardGrid>
+  <LinkCard
+    title="Adapters overview"
+    href="/docs/adapters/"
+    description="Node, Fastify v5, Express, Hono, and Web Standard mounting guides."
+  />
+  <LinkCard
+    title="Remote client & parity"
+    href="/docs/remote-client/"
+    description="Call PipeApi over HTTP from server-side services using createHttpPipeClient."
+  />
+</CardGrid>

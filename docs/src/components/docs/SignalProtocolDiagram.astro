@@ -1,0 +1,344 @@
+<figure class="sig-seq not-content" aria-labelledby="sig-seq-title">
+  <figcaption>
+    <span class="sig-seq__pip" aria-hidden="true" />
+    <strong id="sig-seq-title">Early signal vs. normal wait</strong>
+  </figcaption>
+
+  <div class="sig-seq__grid">
+    <section class="sig-scenario sig-scenario--gold" aria-labelledby="sig-scen-a">
+      <header class="sig-scenario__head">
+        <span class="sig-pill sig-pill--gold">Early signal</span>
+        <h4 id="sig-scen-a">Arrives before <code>waitFor()</code></h4>
+      </header>
+
+      <ol class="sig-steps">
+        <li class="sig-step">
+          <div class="sig-step__route">
+            <span class="sig-num">1</span>
+            <span class="sig-tag sig-tag--blue">Caller</span>
+            <svg viewBox="0 0 28 12" fill="none" class="sig-arrow" aria-hidden="true">
+              <path d="M1 6 H25 M20 2 L26 6 L20 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sig-tag sig-tag--gold">Store</span>
+          </div>
+          <p><code>client.signal()</code> buffers <code>"pending"</code> (deduped by key).</p>
+        </li>
+
+        <li class="sig-step">
+          <div class="sig-step__route">
+            <span class="sig-num">2</span>
+            <span class="sig-tag sig-tag--gold">Store</span>
+            <svg viewBox="0 0 28 12" fill="none" class="sig-arrow" aria-hidden="true">
+              <path d="M1 6 H25 M20 2 L26 6 L20 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sig-tag sig-tag--blue">Caller</span>
+          </div>
+          <p>Returns <code>&#123; status: "pending", delivered: false &#125;</code>.</p>
+        </li>
+
+        <li class="sig-step">
+          <div class="sig-step__route">
+            <span class="sig-num">3</span>
+            <span class="sig-tag sig-tag--emerald">Worker</span>
+            <svg viewBox="0 0 28 12" fill="none" class="sig-arrow" aria-hidden="true">
+              <path d="M1 6 H25 M20 2 L26 6 L20 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sig-tag sig-tag--gold">Store</span>
+          </div>
+          <p>Step returns <code>waitFor(name)</code> and checks buffer first.</p>
+        </li>
+
+        <li class="sig-step sig-step--highlight-emerald">
+          <div class="sig-step__route">
+            <span class="sig-num">4</span>
+            <span class="sig-tag sig-tag--gold">Store</span>
+            <svg viewBox="0 0 28 12" fill="none" class="sig-arrow" aria-hidden="true">
+              <path d="M1 6 H25 M20 2 L26 6 L20 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sig-tag sig-tag--emerald">Worker</span>
+          </div>
+          <p>Consumes immediately, validates schema, re-runs step.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="sig-scenario sig-scenario--emerald" aria-labelledby="sig-scen-b">
+      <header class="sig-scenario__head">
+        <span class="sig-pill sig-pill--emerald">Normal wait</span>
+        <h4 id="sig-scen-b">Step parks before signal</h4>
+      </header>
+
+      <ol class="sig-steps">
+        <li class="sig-step">
+          <div class="sig-step__route">
+            <span class="sig-num">1</span>
+            <span class="sig-tag sig-tag--emerald">Worker</span>
+            <svg viewBox="0 0 28 12" fill="none" class="sig-arrow" aria-hidden="true">
+              <path d="M1 6 H25 M20 2 L26 6 L20 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sig-tag sig-tag--gold">Store</span>
+          </div>
+          <p><code>waitFor()</code> parks at <strong>0 slots</strong> and releases lock.</p>
+        </li>
+
+        <li class="sig-step">
+          <div class="sig-step__route">
+            <span class="sig-num">2</span>
+            <span class="sig-tag sig-tag--blue">Caller</span>
+            <svg viewBox="0 0 28 12" fill="none" class="sig-arrow" aria-hidden="true">
+              <path d="M1 6 H25 M20 2 L26 6 L20 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sig-tag sig-tag--gold">Store</span>
+          </div>
+          <p><code>client.signal()</code> persists payload and wakes the run.</p>
+        </li>
+
+        <li class="sig-step">
+          <div class="sig-step__route">
+            <span class="sig-num">3</span>
+            <span class="sig-tag sig-tag--gold">Store</span>
+            <svg viewBox="0 0 28 12" fill="none" class="sig-arrow" aria-hidden="true">
+              <path d="M1 6 H25 M20 2 L26 6 L20 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sig-tag sig-tag--blue">Caller</span>
+          </div>
+          <p>Returns <code>&#123; status: "delivered", delivered: true &#125;</code>.</p>
+        </li>
+
+        <li class="sig-step sig-step--highlight-blue">
+          <div class="sig-step__route">
+            <span class="sig-num">4</span>
+            <span class="sig-tag sig-tag--gold">Store</span>
+            <svg viewBox="0 0 28 12" fill="none" class="sig-arrow" aria-hidden="true">
+              <path d="M1 6 H25 M20 2 L26 6 L20 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="sig-tag sig-tag--emerald">Worker</span>
+          </div>
+          <p>Validates schema and re-runs step (or runs <code>onTimeout</code>).</p>
+        </li>
+      </ol>
+    </section>
+  </div>
+</figure>
+
+<style>
+  .sig-seq {
+    --diag-pad: clamp(1.1rem, 2.6vw, 1.55rem);
+    background-color: var(--pipes-surface);
+    background-image:
+      linear-gradient(to right, var(--pipes-grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--pipes-grid-line) 1px, transparent 1px);
+    background-size: 24px 24px;
+    border: 2px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-lg);
+    box-shadow: var(--pipes-shadow-sm);
+    margin: 2rem 0 2.5rem;
+    overflow: hidden;
+    padding: var(--diag-pad);
+  }
+
+  figcaption {
+    align-items: center;
+    background: var(--pipes-surface-subtle);
+    border-bottom: 2px solid var(--pipes-ink);
+    display: flex;
+    gap: 0.55rem;
+    margin: calc(var(--diag-pad) * -1) calc(var(--diag-pad) * -1) var(--diag-pad);
+    padding: 0.8rem var(--diag-pad);
+  }
+
+  .sig-seq__pip {
+    background: var(--pipes-rail-gold);
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: 2px;
+    flex: none;
+    height: 0.62rem;
+    width: 0.62rem;
+  }
+
+  figcaption strong {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: clamp(1.05rem, 2.2vw, 1.28rem);
+    font-weight: 800;
+    letter-spacing: -0.022em;
+    line-height: 1.2;
+  }
+
+  .sig-seq code {
+    background: var(--pipes-code-bg);
+    border: 1px solid var(--pipes-code-border);
+    border-radius: 0.28rem;
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-mono);
+    font-size: 0.71rem;
+    padding: 0.04rem 0.25rem;
+  }
+
+  .sig-seq__grid {
+    display: grid;
+    gap: 0.9rem;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sig-scenario {
+    background: var(--pipes-surface);
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-md);
+    display: flex;
+    flex-direction: column;
+    gap: 0.7rem;
+    overflow: hidden;
+    padding: 0.95rem 0.9rem 0.9rem;
+    position: relative;
+  }
+
+  .sig-scenario::before {
+    content: "";
+    height: 3px;
+    inset: 0 0 auto 0;
+    position: absolute;
+  }
+
+  .sig-scenario--gold::before {
+    background: var(--pipes-rail-gold);
+  }
+
+  .sig-scenario--emerald::before {
+    background: var(--pipes-rail-emerald);
+  }
+
+  .sig-scenario__head {
+    display: grid;
+    gap: 0.3rem;
+    justify-items: start;
+  }
+
+  .sig-scenario__head h4 {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: 0.96rem;
+    font-weight: 800;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+    margin: 0;
+  }
+
+  .sig-pill {
+    border: 1px solid transparent;
+    border-radius: 0.3rem;
+    font-family: var(--pipes-font-mono);
+    font-size: 0.62rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 0.14rem 0.45rem;
+    text-transform: uppercase;
+  }
+
+  .sig-pill--gold {
+    background: var(--pipes-gold-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-gold) 65%, var(--pipes-border));
+    color: var(--pipes-gold);
+  }
+
+  .sig-pill--emerald {
+    background: var(--pipes-accent-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-emerald) 45%, var(--pipes-border));
+    color: var(--pipes-accent-ink);
+  }
+
+  .sig-steps {
+    display: grid;
+    gap: 0.5rem;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .sig-step {
+    background: var(--pipes-surface-subtle);
+    border: 1px solid var(--pipes-border);
+    border-radius: 0.48rem;
+    display: grid;
+    gap: 0.32rem;
+    padding: 0.58rem 0.7rem;
+  }
+
+  .sig-step--highlight-emerald {
+    background: color-mix(in srgb, var(--pipes-accent-soft) 36%, var(--pipes-surface));
+    border: 1.5px solid color-mix(in srgb, var(--pipes-rail-emerald) 55%, var(--pipes-border));
+  }
+
+  .sig-step--highlight-blue {
+    background: color-mix(in srgb, var(--pipes-blue-soft) 36%, var(--pipes-surface));
+    border: 1.5px solid color-mix(in srgb, var(--pipes-rail-blue) 55%, var(--pipes-border));
+  }
+
+  .sig-step__route {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.32rem;
+  }
+
+  .sig-num {
+    align-items: center;
+    background: var(--pipes-surface);
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: 0.28rem;
+    color: var(--pipes-text);
+    display: inline-flex;
+    font-family: var(--pipes-font-mono);
+    font-size: 0.62rem;
+    font-weight: 700;
+    height: 1.2rem;
+    justify-content: center;
+    width: 1.2rem;
+  }
+
+  .sig-tag {
+    border-radius: 0.3rem;
+    font-family: var(--pipes-font-mono);
+    font-size: 0.65rem;
+    font-weight: 700;
+    padding: 0.08rem 0.4rem;
+  }
+
+  .sig-tag--blue {
+    background: var(--pipes-blue-soft);
+    color: var(--pipes-blue);
+  }
+
+  .sig-tag--gold {
+    background: var(--pipes-gold-soft);
+    color: var(--pipes-gold);
+  }
+
+  .sig-tag--emerald {
+    background: var(--pipes-accent-soft);
+    color: var(--pipes-accent-ink);
+  }
+
+  .sig-arrow {
+    color: var(--pipes-text-muted);
+    height: 12px;
+    width: 24px;
+  }
+
+  .sig-step p {
+    color: var(--pipes-text-muted);
+    font-size: 0.77rem;
+    line-height: 1.44;
+    margin: 0;
+  }
+
+  .sig-step strong {
+    color: var(--pipes-text);
+  }
+
+  @media (max-width: 52rem) {
+    .sig-seq__grid {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

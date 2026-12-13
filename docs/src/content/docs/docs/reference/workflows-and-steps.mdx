@@ -1,0 +1,514 @@
+---
+title: Workflows & steps
+description: Reference for createPipes, definePipeWorkflowSpec, defineWorkflow, defineStep, WorkflowBuilder, StepDefinition, StepRunContext, WorkflowGraph, defaults, and JSON state rules.
+---
+
+import { Aside } from "@astrojs/starlight/components"
+import StepLifecycleFlow from "../../../../components/docs/StepLifecycleFlow.astro"
+
+Authoring APIs declare pure-TypeScript workflow contracts (`WorkflowSpec`), executable workflow definitions (`WorkflowDefinition`), step handlers (`StepDefinition`), static graph snapshots (`WorkflowGraph`), and JSON state rules. All symbols on this page are exported from `@we-are-singular/pipes`.
+
+## `createPipes`
+
+Creates a project-scoped builder pre-bound to your application context type `TAppCtx` (defaults to `Record<string, never>`). Declare it once (for example, in `src/pipes.ts`) so every workflow spec, step handler, and [`PipeServer`](/docs/reference/pipe-server/) shares `TAppCtx` without repeating type parameters.
+
+```ts
+export function createPipes<TAppCtx = Record<string, never>>(): {
+  workflow<
+    TState extends Record<string, unknown>,
+    const TStepIds extends readonly [string, ...string[]],
+  >(
+    options: WorkflowSpecOptions<TState, TStepIds>
+  ): WorkflowBuilder<TState, TAppCtx, TStepIds>
+
+  defineStep: typeof defineStep // pre-bound so ctx has type TAppCtx
+
+  defineWorkflow<
+    TState extends Record<string, unknown>,
+    const TSteps extends readonly [
+      StepDefinition<TState, TAppCtx, string, unknown, string>,
+      ...StepDefinition<TState, TAppCtx, string, unknown, string>[],
+    ],
+  >(
+    options: InlineWorkflowOptions<TState, TAppCtx, TSteps>
+  ): WorkflowDefinition<TState, TAppCtx, readonly [TSteps[number]["id"], ...TSteps[number]["id"][]]>
+
+  PipeServer: new (
+    options: [Record<string, never>] extends [TAppCtx]
+      ? PipeServerOptions<TAppCtx>
+      : Omit<PipeServerOptions<TAppCtx>, "ctx"> & { readonly ctx: PipeCtxFactory<TAppCtx> }
+  ) => PipeServer<TAppCtx>
+}
+```
+
+Compile-time `ctx` enforcement on `pipes.PipeServer`:
+
+- `createPipes()` with no type argument leaves [`PipeServerOptions.ctx`](/docs/reference/pipe-server/#pipeserveroptions) optional.
+- `createPipes<MyAppCtx>()` with a non-empty context type requires [`ctx: PipeCtxFactory<MyAppCtx>`](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo) on `new pipes.PipeServer(...)`.
+
+<Aside type="note" title="Pure-TS spec sharing">
+  Stateless API processes ([`PipeApi.open()`](/docs/reference/pipe-api/#pipeapi) or [`openPipeClient()`](/docs/reference/pipe-client/#openpipeclient)) only need pure specs declared with `definePipeWorkflowSpec`, keeping step handlers and AI SDK dependencies isolated to worker processes. See [Recommended project layout](/docs/project-layout/).
+</Aside>
+
+## Utility types
+
+```ts
+import type { StandardSchemaV1 } from "@standard-schema/spec"
+
+/** Declarative Standard Schema v1 validators for waitFor() signals, keyed by signal name. */
+export type SignalSchemas = Readonly<Record<string, StandardSchemaV1>>
+
+/** Compile-time deep readonly view of workflow state (frozen at runtime by Immer). */
+export type DeepReadonly<T> = T extends (...args: unknown[]) => unknown
+  ? T
+  : T extends readonly (infer U)[]
+    ? readonly DeepReadonly<U>[]
+    : T extends object
+      ? { readonly [K in keyof T]: DeepReadonly<T[K]> }
+      : T
+```
+
+## `definePipeWorkflowSpec`
+
+Declares a pure-TypeScript [`WorkflowSpec`](#workflowspec-and-anyworkflowspec) extended with typed `.step()` and `.build()` methods ([`WorkflowBuilder`](#workflowbuilder)). Validates static invariants eagerly and throws [`PipeError`](/docs/reference/errors/#pipeerror) (`code: "definition_error"`) on invalid input.
+
+```ts
+export function definePipeWorkflowSpec<
+  TState extends Record<string, unknown>,
+  const TStepIds extends readonly [string, ...string[]],
+  TAppCtx = Record<string, never>,
+>(
+  options: WorkflowSpecOptions<TState, TStepIds>
+): WorkflowBuilder<TState, TAppCtx, TStepIds>
+```
+
+### `WorkflowSpecOptions` and `WorkflowDefaults`
+
+```ts
+export interface WorkflowDefaults<TStepId extends string = string> {
+  readonly maxAttempts: number
+  readonly maxVisits: number
+  readonly onExhausted: ExhaustedPolicy<TStepId>
+}
+
+export interface WorkflowSpecOptions<
+  TState extends Record<string, unknown>,
+  TStepIds extends readonly [string, ...string[]],
+> {
+  readonly id: string
+  /** Workflow schema/logic version (default: "1"). */
+  readonly version?: string
+  readonly state: StandardSchemaV1<unknown, TState>
+  readonly steps: TStepIds
+  /** Hard safety cap on total transitions across one run (default: 25). */
+  readonly maxTransitions?: number
+  /** Optional entity lock key derived from initial state to serialize concurrent runs per entity. */
+  readonly concurrencyKey?: (state: DeepReadonly<TState>) => string | null
+  /** Declarative signal payload schemas keyed by signal name. */
+  readonly signals?: SignalSchemas
+  readonly defaults?: Partial<WorkflowDefaults<TStepIds[number]>>
+  readonly meta?: Readonly<Record<string, unknown>>
+}
+```
+
+| Property | Required | Default | Validation & behavior |
+| --- | --- | --- | --- |
+| `id` | Yes | — | Unique workflow identifier matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
+| `version` | No | `"1"` | Trimmed; must be non-empty. |
+| `state` | Yes | — | Standard Schema v1 validator for initial state and every patched state transition. |
+| `steps` | Yes | — | Ordered non-empty tuple of unique step IDs matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
+| `maxTransitions` | No | `25` | Positive integer hard cap on total transitions per run. [`PipeServer`](/docs/reference/pipe-server/) rejects values above `300` at startup (`invalid_config`). |
+| `concurrencyKey` | No | `undefined` | Derives an entity lock key from initial state to serialize concurrent active runs on the same entity. |
+| `signals` | No | `undefined` | Declarative `SignalSchemas` map validated on resume on any worker node. Keys must be non-empty with no leading or trailing whitespace. |
+| `defaults` | No | `{ maxAttempts: 3, maxVisits: 5, onExhausted: "fail" }` | Default step bounds inherited by steps that omit them. `maxAttempts` and `maxVisits` must be positive integers; [`onExhausted`](/docs/reference/directives/#exhaustedpolicy) `{ goto }` must name a declared step and `{ waitFor }` must be non-empty after trimming. |
+| `meta` | No | `undefined` | Arbitrary workflow metadata exposed via [`toGraph()`](#workflowgraph) and [`GET /v1/workflows`](/docs/reference/http-endpoints/#3-get-workflows). |
+
+**`concurrencyKey` rules:**
+
+- Returning `null` disables entity locking for that run.
+- Returning `""` (empty string) **does** acquire a lock under key `""` — only `null` disables locking.
+- Throwing inside `concurrencyKey(state)` aborts [`trigger()`](/docs/reference/pipe-client/#method-semantics) or [`retry()`](/docs/reference/pipe-client/#method-semantics) before creating a run.
+
+### `WorkflowSpec` and `AnyWorkflowSpec`
+
+`WorkflowSpec` is the pure-TS contract accepted by [`openPipeClient()`](/docs/reference/pipe-client/#openpipeclient) and [`PipeApi.open()`](/docs/reference/pipe-api/#pipeapi).
+
+```ts
+export interface WorkflowSpec<
+  TState extends Record<string, unknown> = Record<string, unknown>,
+  TStepIds extends readonly string[] = readonly string[],
+> {
+  readonly id: string
+  readonly version: string
+  readonly state: StandardSchemaV1<unknown, TState>
+  readonly steps: TStepIds
+  readonly maxTransitions: number
+  readonly concurrencyKey?: (state: DeepReadonly<TState>) => string | null
+  readonly signals?: SignalSchemas
+  readonly defaults: WorkflowDefaults<TStepIds[number]>
+  readonly meta?: Readonly<Record<string, unknown>>
+  toGraph(): WorkflowGraph
+}
+
+/** Erased spec type for heterogeneous arrays passed to openPipeClient or PipeApi.open. */
+export type AnyWorkflowSpec = WorkflowSpec<any, any>
+```
+
+### `WorkflowBuilder`
+
+Extends `WorkflowSpec<TState, TStepIds>` with three typed `step()` overloads (schema-decided, decided, and direct) and a compile-time-complete `build()` method.
+
+```ts
+export interface WorkflowBuilder<
+  TState extends Record<string, unknown>,
+  TAppCtx,
+  TStepIds extends readonly [string, ...string[]],
+> extends WorkflowSpec<TState, TStepIds> {
+  /** Schema-decided step: run() output is validated against `output` before decide(). */
+  step<const TId extends TStepIds[number], TOutputSchema extends StandardSchemaV1>(
+    id: TId,
+    config: {
+      readonly label?: string
+      readonly meta?: Readonly<Record<string, unknown>>
+      readonly maxAttempts?: number
+      readonly maxVisits?: number
+      readonly onExhausted?: ExhaustedPolicy<TStepIds[number]>
+      readonly retryPolicy?: StepRetryPolicy
+      readonly timeoutMs?: number
+      readonly signals?: SignalSchemas
+      readonly output: TOutputSchema
+      readonly run: (
+        args: StepRunContext<TState, TAppCtx, TStepIds[number]>
+      ) =>
+        | Promise<StandardSchemaV1.InferInput<TOutputSchema> | StepDirective<TState, TStepIds[number]>>
+        | StandardSchemaV1.InferInput<TOutputSchema>
+        | StepDirective<TState, TStepIds[number]>
+      readonly decide: (
+        args: StepDecideContext<TState, TAppCtx, StandardSchemaV1.InferOutput<TOutputSchema>, TStepIds[number]>
+      ) => Promise<StepDirective<TState, TStepIds[number]>> | StepDirective<TState, TStepIds[number]>
+    }
+  ): StepDefinition<TState, TAppCtx, TStepIds[number], StandardSchemaV1.InferOutput<TOutputSchema>, TId>
+
+  /** Decided step: non-directive run() result flows straight into decide(). */
+  step<const TId extends TStepIds[number], TRunResult>(
+    id: TId,
+    config: {
+      readonly label?: string
+      readonly meta?: Readonly<Record<string, unknown>>
+      readonly maxAttempts?: number
+      readonly maxVisits?: number
+      readonly onExhausted?: ExhaustedPolicy<TStepIds[number]>
+      readonly retryPolicy?: StepRetryPolicy
+      readonly timeoutMs?: number
+      readonly signals?: SignalSchemas
+      readonly output?: undefined
+      readonly run: (args: StepRunContext<TState, TAppCtx, TStepIds[number]>) => TRunResult
+      readonly decide: (
+        args: StepDecideContext<
+          TState,
+          TAppCtx,
+          Exclude<Awaited<NoInfer<TRunResult>>, StepDirective<TState, TStepIds[number]>>,
+          TStepIds[number]
+        >
+      ) => Promise<StepDirective<TState, TStepIds[number]>> | StepDirective<TState, TStepIds[number]>
+    }
+  ): StepDefinition<
+    TState,
+    TAppCtx,
+    TStepIds[number],
+    Exclude<Awaited<TRunResult>, StepDirective<TState, TStepIds[number]>>,
+    TId
+  >
+
+  /** Direct step: run() returns a StepDirective, a StatePatch, or void. */
+  step<const TId extends TStepIds[number]>(
+    id: TId,
+    config: {
+      readonly label?: string
+      readonly meta?: Readonly<Record<string, unknown>>
+      readonly maxAttempts?: number
+      readonly maxVisits?: number
+      readonly onExhausted?: ExhaustedPolicy<TStepIds[number]>
+      readonly retryPolicy?: StepRetryPolicy
+      readonly timeoutMs?: number
+      readonly signals?: SignalSchemas
+      readonly output?: undefined
+      readonly decide?: undefined
+      readonly run: (
+        args: StepRunContext<TState, TAppCtx, TStepIds[number]>
+      ) =>
+        | Promise<StepDirective<TState, TStepIds[number]> | StatePatch<TState> | void>
+        | StepDirective<TState, TStepIds[number]>
+        | StatePatch<TState>
+        | void
+    }
+  ): StepDefinition<TState, TAppCtx, TStepIds[number], void, TId>
+
+  /**
+   * Assemble an executable WorkflowDefinition.
+   * Omitting any declared step ID produces a compile-time tuple error:
+   * `readonly ["Missing workflow step(s):", MissingId]`
+   */
+  build<
+    const TProvided extends readonly StepDefinition<
+      TState,
+      TAppCtx,
+      TStepIds[number],
+      unknown,
+      TStepIds[number]
+    >[],
+  >(
+    steps: Exclude<TStepIds[number], TProvided[number]["id"]> extends never
+      ? TProvided
+      : readonly ["Missing workflow step(s):", Exclude<TStepIds[number], TProvided[number]["id"]>]
+  ): WorkflowDefinition<TState, TAppCtx, TStepIds>
+}
+```
+
+At runtime, `step()` throws [`definition_error`](/docs/reference/errors/#authoring-config-and-lifecycle-errors) if `id` is not declared in `steps` or fails static validation, and `build()` rejects unknown, duplicate, or missing steps with `definition_error`.
+
+### `WorkflowDefinition` and `AnyWorkflowDefinition`
+
+Executable workflow returned by `builder.build(...)` or [`defineWorkflow(...)`](#defineworkflow-and-definestep) and registered on [`PipeServer`](/docs/reference/pipe-server/).
+
+```ts
+export interface WorkflowDefinition<
+  TState extends Record<string, unknown> = Record<string, unknown>,
+  TAppCtx = unknown,
+  TStepIds extends readonly string[] = readonly string[],
+> extends WorkflowSpec<TState, TStepIds> {
+  readonly stepMap: Readonly<
+    Record<TStepIds[number], StepDefinition<TState, TAppCtx, TStepIds[number], unknown>>
+  >
+}
+
+/** Erased executable workflow type accepted by PipeServerOptions.workflows. */
+export type AnyWorkflowDefinition<TAppCtx> = WorkflowDefinition<any, TAppCtx, any>
+```
+
+## `defineWorkflow` and `defineStep`
+
+Use `defineStep()` and `defineWorkflow()` for single-file scripts or compact workflows without a separate spec module.
+
+```ts
+export interface InlineWorkflowOptions<
+  TState extends Record<string, unknown>,
+  TAppCtx,
+  TSteps extends readonly [
+    StepDefinition<TState, TAppCtx, string, unknown, string>,
+    ...StepDefinition<TState, TAppCtx, string, unknown, string>[],
+  ],
+> {
+  readonly id: string
+  readonly version?: string
+  readonly state: StandardSchemaV1<unknown, TState>
+  readonly steps: TSteps
+  readonly maxTransitions?: number
+  readonly concurrencyKey?: (state: DeepReadonly<TState>) => string | null
+  readonly signals?: SignalSchemas
+  readonly defaults?: Partial<WorkflowDefaults<TSteps[number]["id"]>>
+  readonly meta?: Readonly<Record<string, unknown>>
+}
+
+export function defineWorkflow<
+  TState extends Record<string, unknown>,
+  TAppCtx = Record<string, never>,
+  const TSteps extends readonly [
+    StepDefinition<TState, TAppCtx, string, unknown, string>,
+    ...StepDefinition<TState, TAppCtx, string, unknown, string>[],
+  ] = readonly [StepDefinition<TState, TAppCtx, string, unknown, string>],
+>(
+  options: InlineWorkflowOptions<TState, TAppCtx, TSteps>
+): WorkflowDefinition<TState, TAppCtx, readonly [TSteps[number]["id"], ...TSteps[number]["id"][]]>
+```
+
+`defineStep(config)` accepts the same three execution shapes as `workflow.step(id, config)` plus an inline `id` field and an optional `state: StateSchema` property (pass `state` to infer `state` and [`StatePatch`](/docs/reference/directives/#statepatch) without angle brackets). Prefer `workflow.step(id, config)` when you want compile-time [`goto()`](/docs/reference/directives/#stephelpers) target checking against declared step IDs.
+
+## `StepDefinition`
+
+```ts
+export interface StepDefinition<
+  TState extends Record<string, unknown> = Record<string, unknown>,
+  TAppCtx = unknown,
+  TStepId extends string = string,
+  TOutput = unknown,
+  TId extends TStepId = TStepId,
+> {
+  readonly id: TId
+  readonly label?: string
+  readonly meta?: Readonly<Record<string, unknown>>
+  readonly maxAttempts?: number
+  readonly maxVisits?: number
+  readonly onExhausted?: ExhaustedPolicy<TStepId>
+  readonly retryPolicy?: StepRetryPolicy
+  readonly timeoutMs?: number
+  readonly signals?: SignalSchemas
+  readonly output?: StandardSchemaV1<unknown, TOutput>
+  run(args: StepRunContext<TState, TAppCtx, TStepId>): unknown
+  decide?(
+    args: StepDecideContext<TState, TAppCtx, TOutput, TStepId>
+  ): Promise<StepDirective<TState, TStepId>> | StepDirective<TState, TStepId>
+}
+```
+
+### Step options
+
+| Property | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `id` | `TStepId` | Yes (positional in `workflow.step`) | — | Step ID matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
+| `label` | `string` | No | `undefined` | Human-readable label exposed in [`WorkflowGraphNode`](#workflowgraph). |
+| `meta` | `Readonly<Record<string, unknown>>` | No | `undefined` | Arbitrary step metadata exposed in `WorkflowGraphNode`. |
+| `maxAttempts` | `number` | No | workflow `defaults.maxAttempts` (`3`) | Maximum semantic attempts per visit (including the initial run). Positive integer. |
+| `maxVisits` | `number` | No | workflow `defaults.maxVisits` (`5`) | Maximum visits to this step across a run. Positive integer. |
+| `onExhausted` | [`ExhaustedPolicy<TStepId>`](/docs/reference/directives/#exhaustedpolicy) | No | workflow `defaults.onExhausted` (`"fail"`) | Policy applied when `maxAttempts` or `maxVisits` is exceeded. |
+| `retryPolicy` | [`StepRetryPolicy`](#stepretrypolicy) | No | `DEFAULT_STEP_RETRY_POLICY` | Infrastructure retry policy for uncaught errors and `step_timeout`. |
+| `timeoutMs` | `number` | No | [`PipeServer`](/docs/reference/pipe-server/#pipeserveroptions) `worker.stepTimeoutMs` (`300_000`) | Per-step attempt timeout in milliseconds. Positive finite number. |
+| `signals` | [`SignalSchemas`](#utility-types) | No | `undefined` | Step-scoped declarative signal schemas. Overrides workflow-level `signals[name]` when a wait is parked on this step. |
+
+### Step execution shapes
+
+<StepLifecycleFlow />
+
+1. **Direct step** (`run` only, no `decide` or `output`):
+   - `run(ctx)` returns [`StepDirective`](/docs/reference/directives/#stepdirective-and-stepdirectivekind) | [`StatePatch`](/docs/reference/directives/#statepatch) | `void` (sync or async). `null` is not assignable under strict TypeScript; return `undefined` or `void`.
+   - Returning `void` / `undefined` is shorthand for `next()`.
+   - Returning a plain object or Immer draft function is shorthand for `next(patch)`.
+   - Returning any other value at runtime fails with [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) (`code: "invalid_directive"`).
+2. **Decided step** (`run` + `decide`, no `output`):
+   - Only a branded `StepDirective` returned from `run(ctx)` bypasses `decide()` and executes immediately.
+   - Any other awaited return value — including `undefined` / `void` — passes into `decide({ ...runCtx, output })`.
+   - `decide()` must return a `StepDirective`; any other value fails with `NonRetriableError` (`code: "invalid_directive"`).
+3. **Schema-decided step** (`output` + `run` + `decide`):
+   - Returning a branded `StepDirective` from `run(ctx)` bypasses `output` validation and `decide()`.
+   - Otherwise, `run(ctx)` output is validated against `output: StandardSchemaV1`. Failures throw `NonRetriableError` (`code: "output_validation_failed"`, `details: issues`).
+   - `decide({ ...runCtx, output })` receives `StandardSchemaV1.InferOutput<TOutputSchema>` and returns a `StepDirective`.
+
+### `StepRetryPolicy`
+
+```ts
+export interface StepRetryPolicy {
+  /** Total attempts including the initial run (1 disables automatic retries). */
+  readonly maximumAttempts: number
+  /** Initial backoff delay in milliseconds (default: 1_000). */
+  readonly initialIntervalMs?: number
+  /** Exponential multiplier between retries (default: 2). */
+  readonly backoffCoefficient?: number
+  /** Cap on backoff delay in milliseconds (default: 60_000). */
+  readonly maximumIntervalMs?: number
+}
+```
+
+Backoff delay for 1-based infrastructure attempt `infraAttempt`:
+
+```text
+Math.max(0, Math.min(maximumIntervalMs, Math.round(initialIntervalMs * backoffCoefficient ** (infraAttempt - 1))))
+```
+
+## `StepRunContext` and `StepDecideContext`
+
+`StepRunContext` extends [`StepHelpers<TState, TStepId>`](/docs/reference/directives/#stephelpers).
+
+```ts
+export interface StepRunContext<
+  TState extends Record<string, unknown>,
+  TAppCtx,
+  TStepId extends string,
+> extends StepHelpers<TState, TStepId> {
+  readonly runId: string
+  readonly workflowId: string
+  readonly externalKey: string | null
+  readonly stepId: TStepId
+  readonly state: DeepReadonly<TState>
+  readonly ctx: TAppCtx
+  readonly logger: LoggerClass
+  readonly attempt: number
+  readonly infraAttempt: number
+  readonly visit: number
+  readonly signalData: unknown
+  readonly signalName: string | null
+  readonly signal: AbortSignal
+  recordMetrics(metrics: StepMetrics): void
+}
+
+export interface StepDecideContext<
+  TState extends Record<string, unknown>,
+  TAppCtx,
+  TOutput,
+  TStepId extends string,
+> extends StepRunContext<TState, TAppCtx, TStepId> {
+  readonly output: TOutput
+}
+```
+
+| Property / Method | Description |
+| --- | --- |
+| `runId`, `workflowId`, `externalKey`, `stepId` | Identifiers for the active run and current step. |
+| `state` | Immer-frozen, deeply readonly workflow state. |
+| `ctx` | Per-step application context returned by [`PipeServer`'s `ctx()` factory](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo). |
+| `logger` | Scoped `@we-are-singular/logger` child bound with `workflowId` (module), `stepId` (context), and `{ runId, externalKey, attempt, visit }`. Never logs `state`. |
+| `attempt` | 1-based semantic retry attempt within the current visit. |
+| `infraAttempt` | 1-based infrastructure retry attempt for this execution. |
+| `visit` | 1-based total visits to this step across the run. |
+| `signalData` / `signalName` | Payload and name of the signal that woke this step from [`waitFor()`](/docs/reference/directives/#stephelpers), or `undefined` / `null`. Cleared on subsequent hops. |
+| `signal` | Standard Web `AbortSignal` fired on cancel, step timeout, graceful shutdown, or lease loss (reason carries [`run_aborted`](/docs/reference/errors/#step-and-run-execution-errors)). |
+| `recordMetrics(metrics)` | Merges [`StepMetrics`](/docs/reference/models/#stepmetrics-runmetrics-and-stepspan) into the current attempt. Sums counters, appends `spans`, shallow-merges `meta`, and overrides elapsed duration when `durationMs` is provided. |
+| `output` *(on `StepDecideContext`)* | Return value of `run()` (validated through `step.output` when configured). |
+
+## `WorkflowGraph`
+
+`WorkflowSpec.toGraph()` and `WorkflowDefinition.toGraph()` return a JSON-serializable static graph snapshot. Calling `toGraph()` on a `WorkflowDefinition` adds step-level `label`, `meta`, `maxAttempts`, `maxVisits`, `timeoutMs`, and `{ kind: "exhausted" }` edges for steps with `onExhausted: { goto }`.
+
+```ts
+export interface WorkflowGraphNode {
+  readonly id: string
+  readonly index: number
+  readonly label?: string
+  readonly meta?: Readonly<Record<string, unknown>>
+  readonly maxAttempts?: number
+  readonly maxVisits?: number
+  readonly timeoutMs?: number
+}
+
+export interface WorkflowGraphEdge {
+  readonly from: string
+  readonly to: string
+  readonly kind: "next" | "exhausted"
+}
+
+export interface WorkflowGraph {
+  readonly id: string
+  readonly version: string
+  readonly maxTransitions: number
+  readonly steps: readonly WorkflowGraphNode[]
+  readonly edges: readonly WorkflowGraphEdge[]
+  readonly meta?: Readonly<Record<string, unknown>>
+}
+```
+
+## Exported default constants
+
+| Constant | Value | Purpose |
+| --- | --- | --- |
+| `DEFAULT_MAX_ATTEMPTS` | `3` | Default semantic attempts per step visit. |
+| `DEFAULT_MAX_VISITS` | `5` | Default visits per step across a run. |
+| `DEFAULT_MAX_TRANSITIONS` | `25` | Default hard cap on total transitions per run. |
+| `DEFAULT_STEP_RETRY_POLICY` | `{ maximumAttempts: 1, initialIntervalMs: 1_000, backoffCoefficient: 2, maximumIntervalMs: 60_000 }` | Default uncaught-error retry policy (`1` prevents silent double-billing on LLM or API steps). |
+| `DEFAULT_WAIT_TIMEOUT_MS` | `1_209_600_000` (14 days) | Default [`waitFor()`](/docs/reference/directives/#stephelpers) timeout when `timeoutMs` is omitted. |
+
+## JSON state rules
+
+Workflow state, patches, `waitFor({ meta })`, `onExhausted.meta`, and [`StepMetrics`](/docs/reference/models/#stepmetrics-runmetrics-and-stepspan) must survive lossless JSON/JSONB round-trips. Pipes validates candidate state before and after Standard Schema validation and throws [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) (`code: "state_not_serializable"`, `details: { path }`) on any violation:
+
+| Value or shape | Behavior |
+| --- | --- |
+| Plain objects (`{}` or `Object.create(null)`), arrays, `string`, `boolean`, finite `number`, `null` | Accepted. Non-circular DAG aliases to the same object are accepted. |
+| `undefined` object property values | Stripped during normalization (in partial patches, `{ key: undefined }` deletes `key` from the draft). |
+| `undefined` array elements or sparse array holes | Rejected (`state_not_serializable`). |
+| `NaN`, `Infinity`, `-Infinity` | Rejected (`state_not_serializable`). |
+| `bigint`, `function`, `symbol` values or Symbol property keys | Rejected (`state_not_serializable`). |
+| Class instances (`Date`, `Map`, `Set`, `RegExp`, `URL`, `Error`, custom classes) | Rejected (`state_not_serializable`). Store ISO strings or plain objects instead. |
+| Circular object or array references | Rejected (`state_not_serializable`). |
+| Non-plain root state | Rejected (`state_not_serializable`). Root state must be a plain object. |
+| Own `"__proto__"` keys | Preserved via `Object.defineProperty` without mutating prototypes. |
+
+When a Standard Schema `.default()` or `.transform()` modifies state after a patch, Pipes reconciles the Immer diff against the validated state so replaying recorded [`TransitionRecord.patches`](/docs/reference/models/#transitionrecord) reproduces the committed state. Schema failures throw `NonRetriableError` (`code: "state_validation_failed"`, `details: issues`). For how the deterministic reducer and replay loop work internally, see [How Pipes works internally](/docs/extending/architecture/).

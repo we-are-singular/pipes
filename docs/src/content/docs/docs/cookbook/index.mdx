@@ -1,0 +1,50 @@
+---
+title: Durable workflow recipes in TypeScript
+description: Build durable Pipes workflows with runnable recipes for webhooks and SLA timeouts, AML agents, Vercel AI and OpenCode SDKs, single-process Fastify with SQLite, multi-node PostgreSQL workers, and deterministic Vitest tests.
+sidebar:
+  label: Recipe index
+---
+
+import { Aside, Badge } from "@astrojs/starlight/components"
+
+<div class="cookbook-intro">
+  <p>Build durable workflows one production pattern at a time: start from a single-process service, an inbound webhook pipeline, or an offline agent workflow, then scale out to multi-node PostgreSQL workers and deterministic Vitest suites.</p>
+  <div class="cookbook-intro__badges">
+    <Badge text="Node 26+ ESM" variant="note" />
+    <Badge text="Verified against examples/ & runtime" variant="success" />
+  </div>
+</div>
+
+<Aside type="tip" title="Where to start">
+  Pick [Webhooks, delays & SLA timeouts](/docs/cookbook/webhooks-and-timeouts/) for a single-file, copy-pasteable recipe covering HMAC callbacks, [`waitFor()`](/docs/reference/directives/) timeouts, [`sleep()`](/docs/reference/directives/), fan-out, and [`PipeHooks`](/docs/reference/hooks/). Pick [Single-process Fastify + SQLite](/docs/cookbook/fastify-sqlite/) for an HTTP service and embedded worker in one Node process.
+</Aside>
+
+## Prerequisites
+
+See [Quick Start](/docs/getting-started/) for basic authoring and [Recommended project layout](/docs/project-layout/) for the `spec.ts` / `steps.ts` split used across the examples.
+
+- **Runtime:** Node.js 26+ with `"type": "module"` in `package.json`.
+- **Schemas:** Recipes use `zod` (v4); any [Standard Schema v1](/docs/workflows-and-state/) validator (Valibot, ArkType) works identically.
+- **Testing subpath:** [`@we-are-singular/pipes/testing`](/docs/reference/testing/) ships inside `@we-are-singular/pipes`.
+- **Local `examples/`:** Example packages link to the root package via `"file:../.."`. Build the root library first.
+
+## Recipes
+
+| Recipe | Badges | Prerequisites | Key patterns covered |
+| --- | --- | --- | --- |
+| [Webhooks, delays & SLA timeouts](/docs/cookbook/webhooks-and-timeouts/) | <Badge text="No credentials needed" variant="success" /> <Badge text="Standalone" variant="note" /> | Node 26+, `@we-are-singular/pipes`, `zod` | Raw-body HMAC verification, edge `400` validation, idempotent [`client.signal()`](/docs/reference/pipe-client/), [`waitFor()`](/docs/reference/directives/) `onTimeout: "retry"` + `{ goto }`, [`sleep()`](/docs/reference/directives/), `Promise.all` fan-out, non-blocking [`PipeHooks`](/docs/reference/hooks/) |
+| [Single-process Fastify + SQLite](/docs/cookbook/fastify-sqlite/) | <Badge text="No credentials needed" variant="success" /> | Node 26+, `@we-are-singular/pipes`, `fastify@^5`, `zod` | Domain routes + [`pipesFastifyPlugin`](/docs/adapters/fastify/), embedded [`PipeServer`](/docs/reference/pipe-server/) over WAL SQLite, [`concurrencyKey`](/docs/reference/workflows-and-steps/), early-signal buffering, state-spoofing defense |
+| [Agent workflows with AML](/docs/cookbook/support-triage-aml/) | <Badge text="No credentials needed" variant="success" /> <Badge text="Optional live LLM" variant="caution" /> | Node 26+, `@we-are-singular/pipes`, `@aml-jsx/sdk`, `zod` | Multi-stage AML JSX agents behind [`ctx()`](/docs/reference/pipe-server/), `[Symbol.asyncDispose]`, [`retry()`](/docs/reference/directives/) + `onExhausted: { waitFor }`, QA [`goto()`](/docs/reference/directives/) loops |
+| [Vercel AI & OpenCode steps](/docs/cookbook/vercel-ai-and-opencode/) | <Badge text="No credentials needed" variant="success" /> <Badge text="Optional live LLM" variant="caution" /> | Node 26+, `@we-are-singular/pipes`, `ai`, `@opencode-ai/sdk`, `zod` | `generateText` (`maxRetries: 0`) + `createOpencodeClient`, [`NonRetriableError`](/docs/reference/errors/) vs [`retryPolicy`](/docs/reference/workflows-and-steps/), `step.timeoutMs`, `AbortSignal` session cancel, shared [`StepMetrics`](/docs/reference/models/) |
+| [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/) | <Badge text="PostgreSQL required" variant="note" /> | Node 26+, `@we-are-singular/pipes`, `postgres`, `zod`, PostgreSQL 15+ | Stateless [`PipeApi.open()`](/docs/reference/pipe-api/) (`spec.ts` only) + N [`PipeServer`](/docs/reference/pipe-server/) workers, cross-node `concurrencyKey` locks, instant cancel, crash takeover, [connection sizing](/docs/reference/database-operations/) |
+| [Testing durable workflows](/docs/cookbook/testing-workflows/) | <Badge text="No credentials needed" variant="success" /> | Node 26+, `@we-are-singular/pipes`, `zod`, `vitest` | [`createTestServer()`](/docs/reference/testing/), hook ordering, `AbortSignal` cancel + disposal, wait timeouts, pure [`toGraph()`](/docs/reference/workflows-and-steps/) tests, in-memory [`PipeApi.request()`](/docs/reference/pipe-api/), SQLite restart recovery |
+
+## Verify any repository example
+
+Build the root library once, then run `npm run smoke` inside any directory under [`examples/`](https://github.com/we-are-singular/pipes/tree/main/examples):
+
+```sh
+npm install && npm run build
+cd examples/fastify-sqlite
+npm install && npm run smoke
+```

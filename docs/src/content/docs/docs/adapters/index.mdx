@@ -1,0 +1,99 @@
+---
+title: Adapters overview
+description: Compare HTTP framework adapters and storage backends for Pipes deployments.
+---
+
+import { Aside, Card, CardGrid } from "@astrojs/starlight/components"
+
+Pipes separates its [pure functional core](/docs/concepts/) from two pluggable boundaries: the **HTTP host** serving [`PipeApi`](/docs/reference/pipe-api/) and the **storage backend** configured via [`DatabaseConfig`](/docs/reference/pipe-server/).
+
+## HTTP framework adapters
+
+[`PipeApi`](/docs/reference/pipe-api/) is a stateless Web Standard Fetch handler (`fetch(request: Request): Promise<Response>`). Every adapter forwards to `PipeApi`, keeping [`PipeAuth`](/docs/reference/pipe-api/), `basePath` routing (default [`/v1`](/docs/reference/http-endpoints/)), payload limits, and `{ data }` / `{ error }` JSON envelopes identical across hosts. See [HTTP control plane](/docs/http-api/) and [HTTP endpoints](/docs/reference/http-endpoints/).
+
+| Adapter | Import path | Extra dependency | Best for | Body handling |
+| --- | --- | --- | --- | --- |
+| **Built-in TCP server** | `@we-are-singular/pipes` (`api.listen()`, `PipeServer({ http })`) | None | Standalone control planes or worker+API processes | Streams request bodies over `node:http` (`duplex: "half"`) |
+| **[Node.js HTTP](/docs/adapters/node/)** | `@we-are-singular/pipes/http/node` (`toNodeHandler`) | None | Existing `node:http` or `node:https` servers | Streams request bodies directly without pre-buffering |
+| **[Fastify v5](/docs/adapters/fastify/)** | `@we-are-singular/pipes/http/fastify` (`pipesFastifyPlugin`) | Optional peer `fastify@^5.0.0` | Co-hosting domain routes and `/pipes` in Fastify v5 | Scoped raw buffer parser up to `bodyLimit` (default 1 MiB) |
+| **[Express](/docs/adapters/express/)** | `@we-are-singular/pipes/http/express` (`pipesExpressMiddleware`, `pipesExpressErrorHandler`) | Optional peer `express@^4.18.0 \|\| ^5.0.0` | Mounting `/pipes` in Express 4 or Express 5 apps | Streams raw bodies before `express.json()`, or re-serializes `req.body` |
+| **[Hono](/docs/adapters/hono/)** | `@we-are-singular/pipes/http/hono` (`pipesHonoApp`, `mountPipeApi`) | `hono@^4.7.0` (bundled; add directly under `pnpm` when importing `hono`) | Composing inside a Hono app with static or parameterized prefixes | Zero-buffering streaming prefix strip (`duplex: "half"`) |
+| **Web Standard Fetch** | `@we-are-singular/pipes` (`api.fetch()`, `api.request()`) | None | Custom Fetch hosts, middleware wrappers, and in-process tests | Direct Web Standard `Request` / `Response` |
+
+Need another HTTP framework adapter (such as H3, Koa, or Elysia)? Adapter PRs are welcome—follow the adapter contract and submission checklist in [Contributing & extending Pipes](/docs/extending/contributing/).
+
+## Shared embedded lifecycle pattern
+
+Mount a [`PipeApi`](/docs/reference/pipe-api/) from a running [`PipeServer`](/docs/reference/pipe-server/) (`server.api(...)`) or standalone (`PipeApi.open(...)`). Embedded hosts share one startup and shutdown sequence:
+
+```ts
+import { PipeServer } from "@we-are-singular/pipes"
+import { triageWorkflow } from "./workflows/steps.js"
+
+// SQLite paths must live in an existing directory (node:sqlite does not create missing folders like .pipes/).
+const server = new PipeServer({
+  workflows: [triageWorkflow],
+  database: { sqlite: "./pipes.db" },
+})
+
+// 1. Always await server.start() before server.api() (otherwise throws PipeError code: "server_not_started").
+await server.start()
+
+const api = server.api({
+  auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
+})
+
+// 2. Mount `api` on your HTTP server (Node, Fastify, Express, or Hono).
+// 3. On SIGINT/SIGTERM, close the HTTP listener FIRST, then await server.stop() so in-flight steps drain cleanly.
+```
+
+<Aside type="note" title="Check host adapter caveats">
+  Every adapter exposes the same [`/v1` endpoints](/docs/reference/http-endpoints/), but body parsing, response hooks (`reply.hijack()`), and proxy headers differ by framework. Read your adapter page before deploying.
+</Aside>
+
+## Storage backends
+
+[`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`openPipeClient()`](/docs/reference/pipe-client/) each accept one [`DatabaseConfig`](/docs/reference/pipe-server/) for both the OpenWorkflow engine and the [`pipes_*` tables](/docs/reference/database-operations/).
+
+| Backend | `DatabaseConfig` value | Extra dependency | Persistence | Multi-node workers | Cancel delivery |
+| --- | --- | --- | --- | --- | --- |
+| **SQLite `:memory:`** | Omitted, `":memory:"`, or `{ sqlite: ":memory:" }` | None (`node:sqlite`) | Process lifetime only (isolated per call) | No | Immediate in-process |
+| **SQLite WAL file** | `"./pipes.db"` or `{ sqlite: "./pipes.db" }` | None (`node:sqlite`) | Durable on local disk | No (single host only) | Immediate in-process; `worker.cancelCheckMs` poll for sibling local processes |
+| **PostgreSQL** | `"postgres://..."` or `{ postgresUrl, ... }` | Optional peer `postgres@^3.4.0 \|\| ^4.0.0` | Durable network database | Yes (exclusive row-level claiming) | Cross-node `LISTEN`/`NOTIFY` + `worker.cancelCheckMs` fallback poll |
+
+See [Storage backends (SQLite & PostgreSQL)](/docs/adapters/storage/) for [`uniqueExternalKey`](/docs/adapters/storage/#uniqueexternalkey-safety), [`concurrencyKey`](/docs/runtime-and-topologies/) serialization, PostgreSQL connection budgeting, TLS, and PgBouncer `listenUrl` setup.
+
+## Optional peer dependencies
+
+Pipes targets **Node.js 26+** (ESM only) for built-in `node:sqlite`. Framework and PostgreSQL packages are optional `peerDependencies`:
+
+| Package | Version range | Required by | How Pipes loads it |
+| --- | --- | --- | --- |
+| `fastify` | `^5.0.0` | `@we-are-singular/pipes/http/fastify` | Type-only import; unused unless you import the Fastify adapter |
+| `express` | `^4.18.0 \|\| ^5.0.0` | `@we-are-singular/pipes/http/express` | Type-only import; install `@types/express` for TypeScript |
+| `postgres` | `^3.4.0 \|\| ^4.0.0` | PostgreSQL `DatabaseConfig` | Dynamic `import("postgres")` on first PostgreSQL open; never loaded for SQLite |
+
+`hono` (`^4.7.0`) is a direct dependency of `@we-are-singular/pipes`. Under strict package managers like `pnpm`, add `hono@^4.7.0` directly to your project's `dependencies` if your own code imports from `"hono"`, and deduplicate to a single resolved version.
+
+## Choosing the right combination
+
+<CardGrid>
+  <Card title="Local development and tests" icon="approve-check">
+    Use default `sqlite: ":memory:"` with `api.request()` or [`createTestServer`](/docs/reference/testing/) ([Testing guide](/docs/testing/)). Zero external services or open ports.
+  </Card>
+  <Card title="Single-host embedded service" icon="laptop">
+    Pair SQLite WAL (`{ sqlite: "./pipes.db" }`) with [Fastify](/docs/adapters/fastify/), [Express](/docs/adapters/express/), [Hono](/docs/adapters/hono/), or [Node.js HTTP](/docs/adapters/node/). See the [Fastify + SQLite recipe](/docs/cookbook/fastify-sqlite/).
+  </Card>
+  <Card title="Multi-node production cluster" icon="rocket">
+    Use [PostgreSQL](/docs/adapters/storage/) with stateless `PipeApi.open()` replicas (importing only pure [`WorkflowSpec`](/docs/reference/workflows-and-steps/) modules) and N `PipeServer` workers. See [Multi-node PostgreSQL](/docs/cookbook/multi-node-postgres/).
+  </Card>
+  <Card title="Standalone control plane" icon="setting">
+    Run `api.listen()` or `PipeServer({ http })` for a dedicated control plane with zero web-framework dependencies. See [Node.js HTTP](/docs/adapters/node/).
+  </Card>
+</CardGrid>
+
+## Next steps
+
+- Configure your HTTP host: [Node.js HTTP](/docs/adapters/node/), [Fastify v5](/docs/adapters/fastify/), [Express](/docs/adapters/express/), or [Hono](/docs/adapters/hono/).
+- Configure persistence and scaling: [Storage backends](/docs/adapters/storage/) and [Database operations](/docs/reference/database-operations/).
+- Review control-plane APIs: [HTTP control plane](/docs/http-api/), [PipeApi reference](/docs/reference/pipe-api/), and [HTTP endpoints](/docs/reference/http-endpoints/).

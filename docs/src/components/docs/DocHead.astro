@@ -1,0 +1,86 @@
+---
+import { resolveSiteUrl, siteMeta, withBase } from "../../config/site"
+import { markdownPathForDocsRoute } from "../../lib/docs-markdown"
+import FontPreloads from "../FontPreloads.astro"
+
+const { entry, head } = Astro.locals.starlightRoute
+const site = resolveSiteUrl(Astro.site)
+const isNotFound = Astro.url.pathname.replace(/\/+$/, "").endsWith("/404")
+const canonicalUrl = new URL(Astro.url.pathname, site)
+const markdownUrl = new URL(markdownPathForDocsRoute(Astro.url.pathname), site)
+const llmsUrl = new URL(withBase("docs/llms.txt"), site)
+const imageUrl = new URL(withBase(siteMeta.image.path), site)
+const description = entry.data.description ?? siteMeta.description
+const fullTitle = `${entry.data.title} | ${siteMeta.docsTitle}`
+const modifiedAt = entry.data.lastUpdated instanceof Date ? entry.data.lastUpdated.toISOString() : undefined
+
+const renderedHead = isNotFound
+  ? head.filter(
+      item =>
+        !(item.tag === "link" && item.attrs?.rel === "canonical") &&
+        !(item.tag === "meta" && item.attrs?.property === "og:url"),
+    )
+  : head
+
+const structuredData = {
+  "@context": "https://schema.org",
+  "@type": entry.id === "docs" ? "CollectionPage" : "TechArticle",
+  headline: entry.data.title,
+  name: fullTitle,
+  description,
+  url: canonicalUrl.href,
+  mainEntityOfPage: canonicalUrl.href,
+  inLanguage: "en",
+  image: imageUrl.href,
+  ...(modifiedAt ? { dateModified: modifiedAt } : {}),
+  isPartOf: {
+    "@type": "WebSite",
+    name: siteMeta.name,
+    url: new URL(withBase(), site).href,
+  },
+  author: {
+    "@type": "Organization",
+    name: siteMeta.organization.name,
+    url: siteMeta.organization.url,
+  },
+}
+---
+
+{
+  renderedHead.map(({ tag: Tag, attrs, content }) =>
+    Tag === "title" ? <title {...attrs}>{content}</title> : <Tag {...attrs} set:html={content} />,
+  )
+}
+<meta name="application-name" content={siteMeta.docsTitle} />
+<meta
+  name="robots"
+  content={isNotFound ? "noindex, nofollow" : "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"}
+/>
+<meta name="theme-color" content="#f5f4f0" media="(prefers-color-scheme: light)" />
+<meta name="theme-color" content="#111315" media="(prefers-color-scheme: dark)" />
+{
+  !isNotFound && (
+    <link rel="alternate" type="text/markdown" href={markdownUrl} title={`${entry.data.title} as Markdown`} />
+  )
+}
+<link rel="describedby" href={llmsUrl} type="text/plain" />
+<link rel="icon" type="image/png" sizes="32x32" href={withBase("favicon-32x32.png")} />
+<link rel="icon" type="image/png" sizes="16x16" href={withBase("favicon-16x16.png")} />
+<link rel="apple-touch-icon" sizes="180x180" href={withBase("apple-touch-icon.png")} />
+<link rel="manifest" href={withBase("site.webmanifest")} />
+<FontPreloads includeBodyFont />
+
+<meta property="og:image" content={imageUrl} />
+<meta property="og:image:secure_url" content={imageUrl} />
+<meta property="og:image:type" content={siteMeta.image.type} />
+<meta property="og:image:width" content={String(siteMeta.image.width)} />
+<meta property="og:image:height" content={String(siteMeta.image.height)} />
+<meta property="og:image:alt" content={siteMeta.image.alt} />
+{modifiedAt && <meta property="article:modified_time" content={modifiedAt} />}
+
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content={fullTitle} />
+<meta name="twitter:description" content={description} />
+<meta name="twitter:image" content={imageUrl} />
+<meta name="twitter:image:alt" content={siteMeta.image.alt} />
+{!isNotFound && <script type="application/ld+json" set:html={JSON.stringify(structuredData)} />}

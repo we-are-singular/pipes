@@ -1,0 +1,316 @@
+---
+import { withBase } from "../../config/site"
+---
+
+<figure class="arch-topo not-content" aria-labelledby="arch-topo-title">
+  <figcaption>
+    <span class="arch-topo__pip" aria-hidden="true" />
+    <strong id="arch-topo-title">How Pipes splits work</strong>
+  </figcaption>
+
+  <div class="arch-topo__canvas">
+    <a class="arch-node arch-node--emerald" href={withBase("docs/workflows-and-state/")}>
+      <div class="arch-node__head">
+        <span class="arch-pill arch-pill--emerald">Contract</span>
+        <span class="arch-link-hint" aria-hidden="true">State &amp; directives ↗</span>
+      </div>
+      <strong><code>WorkflowSpec</code></strong>
+      <small>State schema, ordered steps, and signals.</small>
+    </a>
+
+    <div class="arch-connector" aria-hidden="true">
+      <svg viewBox="0 0 600 38" fill="none" preserveAspectRatio="none" class="arch-svg arch-svg--desktop">
+        <path d="M300 0 V16 H150 V34" stroke="currentColor" stroke-width="1.6" />
+        <path d="M300 16 H450 V34" stroke="currentColor" stroke-width="1.6" />
+        <path d="M144 28 L150 36 L156 28" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M444 28 L450 36 L456 28" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+      <svg viewBox="0 0 24 24" fill="none" class="arch-svg arch-svg--mobile">
+        <path d="M12 0 V20 M7 15 L12 21 L17 15" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </div>
+
+    <div class="arch-topo__processes">
+      <a class="arch-node arch-node--gold" href={withBase("docs/reference/pipe-api/")}>
+        <div class="arch-node__head">
+          <span class="arch-pill arch-pill--gold">API / Client</span>
+          <span class="arch-link-hint" aria-hidden="true">PipeApi ↗</span>
+        </div>
+        <strong><code>PipeApi</code> / <code>PipeClient</code></strong>
+        <small>Trigger, signal, cancel, and read runs.</small>
+      </a>
+
+      <a class="arch-node arch-node--blue" href={withBase("docs/reference/pipe-server/")}>
+        <div class="arch-node__head">
+          <span class="arch-pill arch-pill--blue">Worker</span>
+          <span class="arch-link-hint" aria-hidden="true">PipeServer ↗</span>
+        </div>
+        <strong><code>PipeServer</code></strong>
+        <small>Execute steps with per-step <code>ctx()</code> dependencies.</small>
+      </a>
+    </div>
+
+    <div class="arch-connector" aria-hidden="true">
+      <svg viewBox="0 0 600 38" fill="none" preserveAspectRatio="none" class="arch-svg arch-svg--desktop">
+        <path d="M150 4 V20 H300 V34" stroke="currentColor" stroke-width="1.6" />
+        <path d="M450 4 V20 H300" stroke="currentColor" stroke-width="1.6" />
+        <path d="M294 28 L300 36 L306 28" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+      <svg viewBox="0 0 24 24" fill="none" class="arch-svg arch-svg--mobile">
+        <path d="M12 0 V20 M7 15 L12 21 L17 15" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </div>
+
+    <a class="arch-node arch-node--db" href={withBase("docs/adapters/storage/")}>
+      <div class="arch-node__head">
+        <span class="arch-pill arch-pill--neutral">Storage</span>
+        <span class="arch-link-hint" aria-hidden="true">Adapters ↗</span>
+      </div>
+      <strong>SQLite / PostgreSQL</strong>
+      <small>Durable state, history, signals, and locks.</small>
+    </a>
+  </div>
+</figure>
+
+<style>
+  .arch-topo {
+    --diag-pad: clamp(1.1rem, 2.6vw, 1.55rem);
+    background-color: var(--pipes-surface);
+    background-image:
+      linear-gradient(to right, var(--pipes-grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--pipes-grid-line) 1px, transparent 1px);
+    background-size: 24px 24px;
+    border: 2px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-lg);
+    box-shadow: var(--pipes-shadow-sm);
+    margin: 2rem 0 2.5rem;
+    overflow: hidden;
+    padding: var(--diag-pad);
+  }
+
+  figcaption {
+    align-items: center;
+    background: var(--pipes-surface-subtle);
+    border-bottom: 2px solid var(--pipes-ink);
+    display: flex;
+    gap: 0.55rem;
+    margin: calc(var(--diag-pad) * -1) calc(var(--diag-pad) * -1) var(--diag-pad);
+    padding: 0.8rem var(--diag-pad);
+  }
+
+  .arch-topo__pip {
+    background: var(--pipes-rail-emerald);
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: 2px;
+    flex: none;
+    height: 0.62rem;
+    width: 0.62rem;
+  }
+
+  figcaption strong {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: clamp(1.05rem, 2.2vw, 1.28rem);
+    font-weight: 800;
+    letter-spacing: -0.022em;
+    line-height: 1.2;
+  }
+
+  .arch-topo code {
+    background: var(--pipes-code-bg);
+    border: 1px solid var(--pipes-code-border);
+    border-radius: 0.28rem;
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-mono);
+    font-size: 0.74rem;
+    padding: 0.04rem 0.28rem;
+  }
+
+  .arch-topo__canvas {
+    display: grid;
+    gap: 0.15rem;
+  }
+
+  .arch-node {
+    background: var(--pipes-surface);
+    border: 1.5px solid var(--pipes-ink);
+    border-radius: var(--pipes-radius-md);
+    color: inherit;
+    display: grid;
+    gap: 0.38rem;
+    overflow: hidden;
+    padding: 0.95rem 1rem 0.88rem;
+    position: relative;
+    text-decoration: none;
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease,
+      box-shadow 120ms ease,
+      transform 120ms ease;
+  }
+
+  .arch-node::before {
+    content: "";
+    height: 3px;
+    inset: 0 0 auto 0;
+    position: absolute;
+  }
+
+  .arch-node--emerald::before {
+    background: var(--pipes-rail-emerald);
+  }
+
+  .arch-node--gold::before {
+    background: var(--pipes-rail-gold);
+  }
+
+  .arch-node--blue::before {
+    background: var(--pipes-rail-blue);
+  }
+
+  .arch-node--db {
+    background: var(--pipes-surface-subtle);
+    border: 1.5px dashed var(--pipes-border-mid);
+    padding-top: 0.85rem;
+  }
+
+  .arch-node--db::before {
+    display: none;
+  }
+
+  .arch-node:hover {
+    background: var(--pipes-surface-raised);
+    border-color: var(--pipes-ink-hover);
+    box-shadow: var(--pipes-shadow-xs);
+    transform: translate(-1px, -1px);
+  }
+
+  .arch-node--db:hover {
+    border-style: dashed;
+  }
+
+  .arch-node:focus-visible {
+    outline: 2px solid var(--pipes-rail-blue);
+    outline-offset: 2px;
+  }
+
+  .arch-node__head {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    justify-content: space-between;
+  }
+
+  .arch-pill {
+    border: 1px solid transparent;
+    border-radius: 0.3rem;
+    font-family: var(--pipes-font-mono);
+    font-size: 0.64rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 0.14rem 0.46rem;
+    text-transform: uppercase;
+  }
+
+  .arch-pill--emerald {
+    background: var(--pipes-accent-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-emerald) 45%, var(--pipes-border));
+    color: var(--pipes-accent-ink);
+  }
+
+  .arch-pill--gold {
+    background: var(--pipes-gold-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-gold) 65%, var(--pipes-border));
+    color: var(--pipes-gold);
+  }
+
+  .arch-pill--blue {
+    background: var(--pipes-blue-soft);
+    border-color: color-mix(in srgb, var(--pipes-rail-blue) 45%, var(--pipes-border));
+    color: var(--pipes-blue);
+  }
+
+  .arch-pill--neutral {
+    background: var(--pipes-surface);
+    border-color: var(--pipes-border-mid);
+    color: var(--pipes-text-muted);
+  }
+
+  .arch-link-hint {
+    color: var(--pipes-text-faint);
+    font-family: var(--pipes-font-mono);
+    font-size: 0.67rem;
+    font-weight: 600;
+  }
+
+  .arch-node:hover .arch-link-hint {
+    color: var(--pipes-text);
+  }
+
+  .arch-node strong {
+    color: var(--pipes-text);
+    font-family: var(--pipes-font-display);
+    font-size: 1rem;
+    font-weight: 800;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+  }
+
+  .arch-node strong code {
+    font-size: 0.88rem;
+  }
+
+  .arch-node small {
+    color: var(--pipes-text-muted);
+    font-size: 0.82rem;
+    line-height: 1.45;
+  }
+
+  .arch-topo__processes {
+    display: grid;
+    gap: 0.85rem;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .arch-connector {
+    color: var(--pipes-text-muted);
+    display: grid;
+    padding: 0.08rem 0;
+  }
+
+  .arch-svg--desktop {
+    display: block;
+    height: 32px;
+    width: 100%;
+  }
+
+  .arch-svg--mobile {
+    display: none;
+    height: 22px;
+    justify-self: center;
+    width: 24px;
+  }
+
+  @media (max-width: 46rem) {
+    .arch-topo__processes {
+      grid-template-columns: 1fr;
+    }
+
+    .arch-svg--desktop {
+      display: none;
+    }
+
+    .arch-svg--mobile {
+      display: block;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .arch-node,
+    .arch-node:hover {
+      transform: none;
+      transition: none;
+    }
+  }
+</style>

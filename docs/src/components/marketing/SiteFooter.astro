@@ -1,0 +1,44 @@
+---
+import { siteMeta, withBase } from "../../config/site"
+
+interface Props {
+  homeHref?: string
+}
+
+const { homeHref = withBase() } = Astro.props
+---
+
+<footer class="border-t-2 border-[var(--home-border-ink)] bg-[var(--home-surface)]">
+  <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-4 py-5 sm:px-6">
+    <a
+      href={homeHref}
+      class="inline-flex items-center gap-2 no-underline"
+      aria-label={homeHref === "#top" ? "Back to top" : "Pipes home"}
+    >
+      <img src={withBase("pipe-mark.svg")} alt="" width="24" height="21" class="h-5 w-auto" />
+      <span class="home-mono text-[12.5px] font-semibold text-[var(--home-ink)]">{siteMeta.packageName}</span>
+    </a>
+
+    <p class="home-mono flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] text-[var(--home-muted)]">
+      <span>MIT</span>
+      <span aria-hidden="true">·</span>
+      <a
+        href={siteMeta.organization.url}
+        target="_blank"
+        rel="noreferrer"
+        class="font-semibold text-[var(--home-ink)] no-underline hover:underline hover:underline-offset-4"
+      >
+        {siteMeta.organization.name}
+      </a>
+      <span aria-hidden="true">·</span>
+      <a
+        href={siteMeta.repository}
+        target="_blank"
+        rel="noreferrer"
+        class="font-semibold text-[var(--home-ink)] no-underline hover:underline hover:underline-offset-4"
+      >
+        GitHub
+      </a>
+    </p>
+  </div>
+</footer>

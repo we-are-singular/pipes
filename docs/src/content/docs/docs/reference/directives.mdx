@@ -1,0 +1,214 @@
+---
+title: Directives & transitions
+description: Reference for StepHelpers, branded StepDirective types, isPipeDirective, StatePatch, ExhaustedPolicy, WaitTimeoutPolicy, and the counter transition table.
+---
+
+import { Aside } from "@astrojs/starlight/components"
+
+Steps control workflow execution by returning branded directives from the helpers exposed on [`StepRunContext`](/docs/reference/workflows-and-steps/#stepruncontext-and-stepdecidecontext) and `StepDecideContext`. Directives carry the runtime brand `Symbol.for("pipes/directive")` so Pipes distinguishes control directives from plain state patches and step outputs. All symbols on this page are exported from `@we-are-singular/pipes`.
+
+## `StepHelpers`
+
+```ts
+export interface StepHelpers<TState extends Record<string, unknown>, TStepId extends string> {
+  next(patch?: StatePatch<TState>): StepDirective<TState, TStepId>
+  done(patch?: StatePatch<TState>): StepDirective<TState, TStepId>
+  goto(
+    to: TStepId,
+    opts?: { readonly patch?: StatePatch<TState>; readonly note?: string }
+  ): StepDirective<TState, TStepId>
+  retry(opts?: {
+    readonly patch?: StatePatch<TState>
+    readonly note?: string
+    readonly delayMs?: number
+  }): StepDirective<TState, TStepId>
+  waitFor(
+    signal: string,
+    opts?: {
+      /** @deprecated Ignored at runtime. Declare schemas on workflow({ signals }) or step({ signals }). */
+      readonly schema?: StandardSchemaV1
+      readonly patch?: StatePatch<TState>
+      readonly meta?: Readonly<Record<string, unknown>>
+      readonly timeoutMs?: number
+      readonly onTimeout?: WaitTimeoutPolicy<TStepId>
+    }
+  ): StepDirective<TState, TStepId>
+  sleep(
+    durationMs: number,
+    opts?: { readonly patch?: StatePatch<TState> }
+  ): StepDirective<TState, TStepId>
+}
+```
+
+### Directive summary
+
+| Helper | `directive.kind` | Behavior |
+| --- | --- | --- |
+| `next(patch?)` | `"next"` | Applies optional [`StatePatch`](#statepatch) and advances to the next step in `workflow.steps`. Completes the run (`status: "completed"`) when called on the final step. |
+| `done(patch?)` | `"done"` | Applies optional `patch` and immediately completes the run (`status: "completed"`), even from an intermediate step. |
+| `goto(to, opts?)` | `"goto"` | Applies optional `patch`, records optional `note`, and jumps forward or backward to `to` (including jumping to the current step as a new visit). Enforces `maxVisits` on `to` and `maxTransitions`. |
+| `retry(opts?)` | `"retry"` | Semantic retry of the current step. Applies optional `patch`, records optional `note`, increments `attempt`, and optionally sleeps `delayMs` before re-running. Triggers [`onExhausted`](#exhaustedpolicy) when `attempt + 1 > maxAttempts`. |
+| `waitFor(signal, opts?)` | `"wait"` | Applies optional `patch`, trims `signal`, persists [`WaitInfo`](/docs/reference/models/#piperun) (`meta`, `requestedAt`, `expiresAt`), releases any `concurrencyKey` lock, and parks in `"waiting"` (0 worker slots) until [`client.signal()`](/docs/reference/pipe-client/#method-semantics) arrives or `timeoutMs` elapses. Defaults `timeoutMs` to [`DEFAULT_WAIT_TIMEOUT_MS`](/docs/reference/workflows-and-steps/#exported-default-constants) (14 days); accepts any positive finite value up to 100 years (`3_153_600_000_000` ms). |
+| `sleep(durationMs, opts?)` | `"sleep"` | Applies optional `patch`, releases any `concurrencyKey` lock, and parks durably in `"sleeping"` (0 worker slots) for `durationMs` ms. Advances to the next step (or completes after the final step) when the timer fires. |
+
+## `StepDirective` and `StepDirectiveKind`
+
+Always construct directives through `StepHelpers`, never plain object literals. Every directive carries `[Symbol.for("pipes/directive")]: true` at runtime.
+
+```ts
+export type StepDirectiveKind = "next" | "done" | "goto" | "retry" | "wait" | "sleep"
+
+// Internal runtime brand is Symbol.for("pipes/directive"); never construct object literals directly.
+declare const directiveBrand: unique symbol
+
+export type StepDirective<
+  TState extends Record<string, unknown> = Record<string, unknown>,
+  TStepId extends string = string,
+> =
+  | { readonly [directiveBrand]: true; readonly kind: "next"; readonly patch?: StatePatch<TState> }
+  | { readonly [directiveBrand]: true; readonly kind: "done"; readonly patch?: StatePatch<TState> }
+  | {
+      readonly [directiveBrand]: true
+      readonly kind: "goto"
+      readonly to: TStepId
+      readonly patch?: StatePatch<TState>
+      readonly note?: string
+    }
+  | {
+      readonly [directiveBrand]: true
+      readonly kind: "retry"
+      readonly patch?: StatePatch<TState>
+      readonly note?: string
+      readonly delayMs?: number
+    }
+  | {
+      readonly [directiveBrand]: true
+      readonly kind: "wait"
+      readonly signal: string
+      /** @deprecated Ignored at runtime. */
+      readonly schema?: StandardSchemaV1
+      readonly patch?: StatePatch<TState>
+      readonly meta?: Readonly<Record<string, unknown>>
+      readonly timeoutMs: number
+      readonly onTimeout: WaitTimeoutPolicy<TStepId>
+    }
+  | {
+      readonly [directiveBrand]: true
+      readonly kind: "sleep"
+      readonly durationMs: number
+      readonly patch?: StatePatch<TState>
+    }
+```
+
+## `isPipeDirective`
+
+```ts
+export function isPipeDirective<
+  TState extends Record<string, unknown> = Record<string, unknown>,
+  TStepId extends string = string,
+>(value: unknown): value is StepDirective<TState, TStepId>
+```
+
+Returns `true` when `value` is a non-null object with `Symbol.for("pipes/directive") === true` and a valid `StepDirectiveKind`.
+
+## `StatePatch`
+
+```ts
+export type StatePatch<TState extends Record<string, unknown>> =
+  | Partial<TState>
+  | ((draft: Draft<TState>) => void | TState)
+```
+
+- **Shallow partial object (`Partial<TState>`):** Copies own enumerable keys onto the Immer draft. Keys set to `undefined` delete the corresponding property from the draft.
+- **Immer draft recipe (`(draft) => void | TState`):** Mutates the draft in place or returns a replacement state object.
+- Both forms record RFC-6902 Immer patches in [`TransitionRecord.patches`](/docs/reference/models/#transitionrecord), enforce [JSON state rules](/docs/reference/workflows-and-steps/#json-state-rules) (`state_not_serializable`), and run `workflow.state` Standard Schema validation (`state_validation_failed`).
+
+## `ExhaustedPolicy`
+
+Configured on [`WorkflowDefaults.onExhausted`](/docs/reference/workflows-and-steps/#workflowspecoptions-and-workflowdefaults) or overridden per step on `step.onExhausted` (default: `"fail"`). Invoked when a step exceeds `maxAttempts` (via semantic `retry()`) or `maxVisits` (via `next`, `goto`, or signal `goto`). `maxTransitions` is always a hard fail cap and never escalates.
+
+```ts
+export type ExhaustedPolicy<TStepId extends string = string> =
+  | "fail"
+  | { readonly waitFor: string; readonly meta?: Readonly<Record<string, unknown>> }
+  | { readonly goto: TStepId }
+```
+
+| Policy | Behavior |
+| --- | --- |
+| `"fail"` | Fails the run with transition `outcome: "exhausted"` and [`RunError.code`](/docs/reference/models/#piperun) set to [`attempts_exhausted`](/docs/reference/errors/#step-and-run-execution-errors) (`maxAttempts` exceeded) or [`cycle_limit_exceeded`](/docs/reference/errors/#step-and-run-execution-errors) (`maxVisits` or `maxTransitions` exceeded). |
+| `{ waitFor, meta? }` | Parks the run in `"waiting"` on trimmed `waitFor` with `timeoutMs: DEFAULT_WAIT_TIMEOUT_MS` (14 days), `onTimeout: "fail"`, transition `outcome: "exhausted"`, and `waiting.meta` merged with `{ ...meta, exhausted: true, reason }`. |
+| `{ goto }` | Enters the target step with transition `outcome: "exhausted"` and re-escalation disabled so exhaustion loops terminate deterministically if the target also exceeds `maxVisits`. |
+
+<Aside type="note" title="Hook behavior for onExhausted: { waitFor }">
+  When `onExhausted: { waitFor }` parks a run in `"waiting"`, [`"step:transition"`](/docs/reference/hooks/#all-14-lifecycle-hooks) fires with `outcome: "exhausted"` and `toStatus: "waiting"`, but **`"wait:parked"` does not fire**. Only explicit `waitFor()` directives emit `"wait:parked"`.
+</Aside>
+
+## `WaitTimeoutPolicy`
+
+Configured via `waitFor(signal, { onTimeout })` (default: `"fail"`). Applied when `timeoutMs` elapses without a matching signal arriving.
+
+```ts
+export type WaitTimeoutPolicy<TStepId extends string = string> =
+  | "fail"
+  | "retry"
+  | { readonly goto: TStepId }
+```
+
+| Policy | Behavior |
+| --- | --- |
+| `"fail"` | Fails the run with transition `outcome: "wait_timeout"` and `RunError` `{ code: "wait_timeout", stepId, retryable: false }`. Finalizes the parked step attempt as `"failed"`. |
+| `"retry"` | Re-runs the current step in the same visit with `attempt = 1`, `infraAttempt = 1`, `signalData = undefined`, and `totalTransitions + 1` (subject to `maxTransitions`). |
+| `{ goto }` | Enters the target step as a new visit (`visit = prev + 1`, `attempt = 1`, `infraAttempt = 1`, `totalTransitions + 1`), subject to `maxVisits` and `maxTransitions`. |
+
+## Directive validation rules
+
+Helper constructors and step execution reject malformed directives as [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) with `code: "invalid_directive"`:
+
+| Trigger | Behavior |
+| --- | --- |
+| `retry({ delayMs })` with `NaN`, infinite, or `< 0` | Throws `NonRetriableError` (`invalid_directive`) inside `retry()`. |
+| `waitFor(signal, opts)` where `signal.trim()` is empty | Throws `NonRetriableError` (`invalid_directive`) inside `waitFor()`. |
+| `waitFor(signal, { timeoutMs })` with `NaN`, `<= 0`, infinite, or `> 3_153_600_000_000` (100 years) | Throws `NonRetriableError` (`invalid_directive`) inside `waitFor()`. |
+| `sleep(durationMs)` with `NaN`, infinite, or `< 0` | Throws `NonRetriableError` (`invalid_directive`) inside `sleep()`. |
+| Step with `decide()` returns a non-directive from `decide()` | Fails the step with `NonRetriableError` (`invalid_directive`). |
+| Direct step returns a non-directive that is not `void`, plain object, or function | Fails the step with `NonRetriableError` (`invalid_directive`). |
+| `goto(target)` or signal `goto` names an undeclared step ID | Fails the run with `RunError` `{ code: "invalid_directive", retryable: false }`. |
+
+<Aside type="caution" title="Deprecated inline waitFor({ schema })">
+  The inline `waitFor(name, { schema })` option is **deprecated and ignored at runtime**. Standard Schema functions cannot be serialized across durable replay boundaries or multi-node restarts. Declare signal schemas on `workflow({ signals })` or `step({ signals })` instead (step schemas override workflow schemas for the same signal name). Passing an inline `schema` without a matching declarative schema logs a warning and skips inline validation.
+</Aside>
+
+## Counter transition table
+
+Run creation initializes `transitionSeq = 0` (`outcome: "created"`). Every subsequent committed transition increments `transitionSeq` by `+1` and appends a [`TransitionRecord`](/docs/reference/models/#transitionrecord). Waking from a `retry({ delayMs })` or `infra_retry` backoff delay, or yielding during [`PipeServer.stop()`](/docs/reference/pipe-server/#lifecycle-methods-and-properties), emits no transition record.
+
+| Transition | Resulting [`status`](/docs/reference/models/#piperun) | `visit` (target step) | `attempt` | `infraAttempt` | `totalTransitions` | `transitionSeq` | `signalData` / `signalName` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `created` (initial / `startAt`) | `pending` → `running` | `1` | `1` | `1` | `0` | `0` | `undefined` / `null` |
+| `next` (to next step) | `running` | `prev + 1` | `1` | `1` | `+1` | `+1` | cleared (`undefined` / `null`) |
+| `next` (after final step) / `done` | `completed` | unchanged | unchanged | unchanged | `+1` | `+1` | cleared |
+| `goto(target)` | `running` | `prev + 1` (on `target`) | `1` | `1` | `+1` | `+1` | cleared |
+| `retry()` (semantic, below `maxAttempts`) | `running` (or `sleeping` if `delayMs > 0`) | unchanged | `+1` | `1` | `+1` | `+1` | cleared |
+| `infra_retry` (thrown error / `step_timeout`, below `retryPolicy.maximumAttempts`) | `sleeping` → `running` | unchanged | unchanged | `+1` | unchanged | `+1` | preserved |
+| `waitFor(signal)` (entering `waiting`) | `waiting` | unchanged | unchanged | unchanged | unchanged | `+1` | cleared |
+| `signal_received` (same step, no `goto`) | `running` | unchanged | `1` | `1` | `+1` | `+1` | delivered once (`data` / `name`) |
+| `signal_received` with `goto(target)` | `running` | `prev + 1` (on `target`) | `1` | `1` | `+1` | `+1` | delivered once (`data` / `name`) |
+| `wait_timeout` with `onTimeout: "fail"` | `failed` | unchanged | unchanged | unchanged | unchanged | `+1` | cleared |
+| `wait_timeout` with `onTimeout: "retry"` | `running` | unchanged | `1` | `1` | `+1` | `+1` | cleared |
+| `wait_timeout` with `onTimeout: { goto }` | `running` | `prev + 1` (on `target`) | `1` | `1` | `+1` | `+1` | cleared |
+| `sleep(ms)` (entering `sleeping`) | `sleeping` | unchanged | unchanged | unchanged | unchanged | `+1` | cleared |
+| `sleep(ms)` → resumed (to next step) | `running` | `prev + 1` (next step) | `1` | `1` | `+1` | `+1` | cleared |
+| `sleep(ms)` → resumed (after final step) | `completed` | unchanged | unchanged | unchanged | `+1` | `+1` | cleared |
+| `onExhausted: "fail"` (or `maxTransitions` exceeded) | `failed` | unchanged | unchanged | unchanged | unchanged | `+1` | cleared |
+| `onExhausted: { waitFor }` | `waiting` | unchanged | unchanged | unchanged | unchanged | `+1` | cleared |
+| `onExhausted: { goto }` | `running` | `prev + 1` (on `target`) | `1` | `1` | `+1` | `+1` | cleared |
+| `failed` (non-retriable error, exhausted `retryPolicy`, invalid directive/signal) | `failed` | unchanged | unchanged | unchanged | unchanged | `+1` | cleared |
+| `aborted` (run canceled or worker lease lost during step) | `canceled` (cancel) or unchanged (lease loss) | unchanged | unchanged | unchanged | unchanged | no step transition (`cancel()` commits `+1`) | cleared (cancel) / preserved (resume) |
+
+### Key invariants
+
+- **Semantic vs. infrastructure retries:** Semantic `retry()` increments `attempt` and `totalTransitions`, resets `infraAttempt = 1`, and counts toward `maxAttempts`. Infrastructure errors (`infra_retry`) increment `infraAttempt`, preserve `attempt`, `totalTransitions`, and `signalData`, and count only toward [`step.retryPolicy.maximumAttempts`](/docs/reference/workflows-and-steps/#stepretrypolicy).
+- **Signal delivery scope:** `signalData` and `signalName` are available only to the step attempt immediately woken by `signal_received` (plus any `infra_retry` or graceful shutdown resume of that attempt). Any subsequent `next()`, `goto()`, semantic `retry()`, `waitFor()`, or `sleep()` clears them.
+- **Self-`goto` on signals:** Calling [`client.signal(runId, name, data, { goto: currentStep })`](/docs/reference/pipe-client/#method-semantics) enters `currentStep` as a fresh visit, incrementing `stepVisits[currentStep]` and enforcing `maxVisits`. Omitting `goto` resumes the current visit without incrementing `stepVisits`.
+- **Graceful shutdown yield:** During `PipeServer.stop()`, active steps receive an `AbortSignal` and yield cleanly without consuming `attempt`, `infraAttempt`, or `totalTransitions`, and without emitting a failure transition. Another worker resumes the step after drain.
