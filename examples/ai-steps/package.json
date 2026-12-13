@@ -1,0 +1,25 @@
+{
+  "name": "pipes-example-ai-steps",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A support inbox whose steps call the Vercel AI SDK and the OpenCode SDK through the step context",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit -p tsconfig.json",
+    "build": "tsc -p tsconfig.json",
+    "smoke": "npm run build && node dist/smoke.js"
+  },
+  "dependencies": {
+    "@opencode-ai/sdk": "^1.19.0",
+    "@we-are-singular/pipes": "file:../..",
+    "ai": "^7.1.0",
+    "zod": "^4.1.8"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=26"
+  }
+}

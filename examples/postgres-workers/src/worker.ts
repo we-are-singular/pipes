@@ -1,0 +1,73 @@
+import { PipeServer, type DatabaseConfig } from "@we-are-singular/pipes"
+import { type PublishContext } from "./workflows/spec.js"
+import { publishWorkflow } from "./workflows/steps.js"
+
+// One worker is one process. Start as many as the queue needs; they share nothing but the database.
+//   PIPE_NODE=a DATABASE_URL=... node dist/worker.js
+//   PIPE_NODE=b DATABASE_URL=... node dist/worker.js
+
+const url = process.env.DATABASE_URL
+if (!url) {
+  console.error("Set DATABASE_URL to a PostgreSQL connection string.")
+  process.exit(2)
+}
+
+const node = process.env.PIPE_NODE ?? `node-${process.pid}`
+const quiet = process.env.PIPE_QUIET === "1"
+const database: DatabaseConfig = {
+  postgresUrl: url,
+  schema: process.env.PIPES_SCHEMA,
+  namespace: process.env.PIPES_NAMESPACE,
+}
+
+/** One line per event on stdout, so another process can follow this one along. */
+function emit(event: string, fields: object): void {
+  if (quiet) console.log(JSON.stringify({ event, node, ...fields }))
+}
+
+const server = new PipeServer<PublishContext>({
+  workflows: [publishWorkflow],
+  database,
+  // Built once per step attempt. This is where a node's own things belong: its name, a client for a
+  // service only it can reach, a connection a step has to close again.
+  ctx: () => ({
+    node,
+    build: ({ site, durationMs }, signal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          emit("build aborted", { site })
+          reject(signal.reason)
+          return
+        }
+        const onAbort = (): void => {
+          clearTimeout(timer)
+          emit("build aborted", { site })
+          reject(signal.reason)
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort)
+          if (signal.aborted) {
+            emit("build aborted", { site })
+            reject(signal.reason)
+            return
+          }
+          resolve()
+        }, durationMs)
+        signal.addEventListener("abort", onAbort, { once: true })
+      }),
+  }),
+  worker: {
+    concurrency: Number(process.env.PIPE_CONCURRENCY ?? 2),
+    leaseDurationMs: Number(process.env.PIPE_LEASE_MS ?? 60_000),
+  },
+  ...(quiet ? { logger: { level: "silent" as const } } : {}),
+  hooks: {
+    "step:before": event => emit("step:before", event),
+    "workflow:complete": event => emit("workflow:complete", event),
+  },
+  // SIGINT or SIGTERM stops the worker cleanly: running steps finish or park, then the process exits.
+  handleSignals: true,
+})
+
+await server.start()
+emit("ready", {})
