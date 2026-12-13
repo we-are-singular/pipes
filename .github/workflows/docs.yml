@@ -8,7 +8,7 @@ on:
       - ".github/workflows/docs.yml"
       - "package.json"
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths:
       - "docs/**"
       - ".github/workflows/docs.yml"
@@ -17,8 +17,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   # Cancel superseded PR builds, but never interrupt an active main deployment.
@@ -28,6 +26,10 @@ concurrency:
 jobs:
   build:
     name: Build and verify docs
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+        contains(github.event.pull_request.labels.*.name, 'ci:approved'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -125,6 +127,10 @@ jobs:
     name: Deploy to GitHub Pages
     needs: build
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:
