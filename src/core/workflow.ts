@@ -15,8 +15,10 @@ import {
   validateSignalSchemas,
   validateStepConfig,
   type AnyStepDefinition,
+  type ConcreteSignalMap,
   type InferStepSchemaInput,
   type InferStepSchemaOutput,
+  type MergedSignalSchemas,
   type PIPE_STEP_CAN_DONE_BRAND,
   type PIPE_STEP_CAN_NEXT_BRAND,
   type PIPE_STEP_CTX_BRAND,
@@ -41,6 +43,7 @@ import type {
   WorkflowGraph,
   WorkflowGraphEdge,
   WorkflowGraphNode,
+  WorkflowOverlap,
 } from "./types.js"
 
 export const DEFAULT_MAX_TRANSITIONS = 25
@@ -100,7 +103,10 @@ export interface WorkflowDefinition<
   readonly steps: TStepIds
   readonly stepMap: Readonly<Record<TStepIds[number], AnyStepDefinition<TAppCtx, TStepIds[number]>>>
   readonly maxTransitions: number
-  readonly concurrencyKey?: (state: DeepReadonly<TStateOut>) => string | null
+  /** Optional declarative entity key derived from validated entry `input` and initial `state`. */
+  readonly key?: (args: { readonly input: TInputOut; readonly state: DeepReadonly<TStateOut> }) => string | null
+  /** Overlap policy for concurrent runs sharing `(namespaceId, workflowId, externalKey)`. */
+  readonly overlap: WorkflowOverlap
   readonly signals?: TSignals
   readonly defaults: WorkflowDefaults<TStepIds[number]>
   readonly meta?: RegisteredWorkflowMeta
@@ -190,7 +196,11 @@ export type InferWorkflowOutput<
       : unknown
 
 /** Inline `step(id, config)` helper passed to `defineWorkflow({ steps: ({ step }) => [...] })`. */
-export interface WorkflowInlineStep<TState extends object, TAppCtx = RegisteredAppCtx> {
+export interface WorkflowInlineStep<
+  TState extends object,
+  TAppCtx = RegisteredAppCtx,
+  TWorkflowSignals extends SignalSchemas | undefined = undefined,
+> {
   <
     const TId extends string,
     TOutputSchema extends StandardSchemaV1,
@@ -209,7 +219,8 @@ export interface WorkflowInlineStep<TState extends object, TAppCtx = RegisteredA
       TPipeResult,
       TExhaustedGoto,
       TId,
-      TSignals
+      TSignals,
+      MergedSignalSchemas<TWorkflowSignals, TSignals>
     >
   ): StepDefinition<
     TState,
@@ -235,7 +246,18 @@ export interface WorkflowInlineStep<TState extends object, TAppCtx = RegisteredA
     TSignals extends SignalSchemas | undefined = undefined,
   >(
     id: TId,
-    config: RunStepConfig<TState, TAppCtx, string, TInputSchema, TRunResult, TPipeResult, TExhaustedGoto, TId, TSignals>
+    config: RunStepConfig<
+      TState,
+      TAppCtx,
+      string,
+      TInputSchema,
+      TRunResult,
+      TPipeResult,
+      TExhaustedGoto,
+      TId,
+      TSignals,
+      MergedSignalSchemas<TWorkflowSignals, TSignals>
+    >
   ): StepDefinition<
     TState,
     TAppCtx,
@@ -259,7 +281,17 @@ export interface WorkflowInlineStep<TState extends object, TAppCtx = RegisteredA
     TSignals extends SignalSchemas | undefined = undefined,
   >(
     id: TId,
-    config: PipeOnlyStepConfig<TState, TAppCtx, string, TInputSchema, TPipeResult, TExhaustedGoto, TId, TSignals>
+    config: PipeOnlyStepConfig<
+      TState,
+      TAppCtx,
+      string,
+      TInputSchema,
+      TPipeResult,
+      TExhaustedGoto,
+      TId,
+      TSignals,
+      MergedSignalSchemas<TWorkflowSignals, TSignals>
+    >
   ): StepDefinition<
     TState,
     TAppCtx,
@@ -276,8 +308,12 @@ export interface WorkflowInlineStep<TState extends object, TAppCtx = RegisteredA
   >
 }
 
-export interface WorkflowInlineHelpers<TState extends object, TAppCtx = RegisteredAppCtx> {
-  readonly step: WorkflowInlineStep<TState, TAppCtx>
+export interface WorkflowInlineHelpers<
+  TState extends object,
+  TAppCtx = RegisteredAppCtx,
+  TWorkflowSignals extends SignalSchemas | undefined = undefined,
+> {
+  readonly step: WorkflowInlineStep<TState, TAppCtx, TWorkflowSignals>
 }
 
 type StepIdsOfTuple<TSteps extends readonly { readonly id: string }[]> = {
@@ -326,9 +362,6 @@ type StepGotoInputsOfDef<TStep> = TStep extends { readonly [PIPE_STEP_GOTO_INPUT
   : never
 
 type CollectStepsGotoInputs<TSteps extends readonly unknown[]> = StepGotoInputsOfDef<TSteps[number]>
-
-type ConcreteSignalMap<T> =
-  T extends Readonly<Record<string, StandardSchemaV1>> ? (string extends keyof T ? never : T) : never
 
 /** Extracts concrete step-scoped `signals` maps so they flow into `PipeClient.signal` and `InferSignalPayload`. */
 type StepSignalsOf<TStep> = TStep extends { readonly [PIPE_STEP_SIGNALS_BRAND]?: readonly [SignalSchemas | undefined] }
@@ -476,6 +509,19 @@ type ValidateWorkflowState<TStateOut extends object> = 0 extends 1 & NoInfer<TSt
     ? unknown
     : Readonly<Record<"Workflow state must be a plain JSON object, not an array", never>>
 
+/** Structural carrier capturing `steps[0]`'s validated input type while preserving tuple inference and empty-array checks. */
+type EntryStepInputCarrier<TInputOut> = readonly [
+  { readonly [PIPE_STEP_INPUT_BRAND]?: readonly [TInputOut] }?,
+  ...unknown[],
+]
+
+type IsUninferredFlatSteps<T> = [readonly AnyStepDefinition[]] extends [T] ? true : false
+
+type ResolvedWorkflowSteps<
+  TFlatSteps extends readonly AnyStepDefinition[],
+  TInlineSteps extends readonly AnyStepDefinition[],
+> = IsUninferredFlatSteps<TFlatSteps> extends true ? TInlineSteps : TFlatSteps
+
 export interface WorkflowOptions<
   TStateOut extends object,
   TStateIn,
@@ -483,6 +529,8 @@ export interface WorkflowOptions<
   TSignals extends SignalSchemas | undefined,
   TSteps extends readonly AnyStepDefinition[],
   TDefaultExhaustedGoto extends string = never,
+  TInlineSteps extends readonly AnyStepDefinition[] = TSteps,
+  TKeyInput = InferStepsWorkflowInputOutput<NoInfer<TSteps>>,
 > {
   readonly id: TId
   /** Workflow schema/logic version passed to OpenWorkflow (default: `"1"`). */
@@ -492,16 +540,35 @@ export interface WorkflowOptions<
    * Ordered steps as an array (`[intake, draft, review]`) or an inline callback
    * (`({ step }) => [step("draft", ...), step("review", ...)]`).
    */
-  readonly steps: TSteps | ((helpers: WorkflowInlineHelpers<NoInfer<TStateOut>, RegisteredAppCtx>) => TSteps)
+  readonly steps:
+    | TSteps
+    | ((
+        helpers: WorkflowInlineHelpers<NoInfer<TStateOut>, RegisteredAppCtx, NoInfer<TSignals>>
+      ) => TInlineSteps & EntryStepInputCarrier<TKeyInput>)
   /** Hard safety cap on total transitions across one run (default: `25`). */
   readonly maxTransitions?: number
-  /** Optional entity lock key derived from initial state to serialize concurrent runs per entity. */
-  readonly concurrencyKey?: (state: DeepReadonly<NoInfer<TStateOut>>) => string | null
+  /**
+   * Optional declarative entity key derived from validated entry `input` and initial `state`.
+   * Defaults `overlap` to `"reject"` when defined (otherwise `"allow"`).
+   */
+  readonly key?: (args: {
+    readonly input: IsUninferredFlatSteps<NoInfer<TSteps>> extends true
+      ? NoInfer<TKeyInput>
+      : InferStepsWorkflowInputOutput<NoInfer<TSteps>>
+    readonly state: DeepReadonly<NoInfer<TStateOut>>
+  }) => string | null
+  /**
+   * Overlap policy for runs sharing `(namespaceId, workflowId, externalKey)`.
+   * Defaults to `"reject"` when `key` is defined, or `"allow"` when `key` is omitted.
+   */
+  readonly overlap?: WorkflowOverlap
   /** Declarative signal payload schemas keyed by signal name, validated deterministically on any worker node. */
   readonly signals?: TSignals
   readonly defaults?: Partial<WorkflowDefaults<TDefaultExhaustedGoto>>
   readonly meta?: RegisteredWorkflowMeta
 }
+
+const VALID_OVERLAPS: ReadonlySet<string> = new Set<WorkflowOverlap>(["reject", "queue", "allow"])
 
 function defError(message: string): PipeError {
   return new PipeError(message, { code: "definition_error" })
@@ -526,6 +593,7 @@ function buildWorkflowGraph(
     readonly id: string
     readonly version: string
     readonly maxTransitions: number
+    readonly overlap: WorkflowOverlap
     readonly steps: readonly string[]
     readonly meta?: RegisteredWorkflowMeta
   },
@@ -559,6 +627,7 @@ function buildWorkflowGraph(
     id: spec.id,
     version: spec.version,
     maxTransitions: spec.maxTransitions,
+    overlap: spec.overlap,
     steps,
     edges,
     ...(spec.meta ? { meta: spec.meta } : {}),
@@ -574,31 +643,42 @@ export function defineWorkflow<
   TStateIn = TStateOut,
   const TId extends string = string,
   TSignals extends SignalSchemas | undefined = undefined,
-  const TSteps extends readonly AnyStepDefinition[] = readonly AnyStepDefinition[],
+  TKeyInput = unknown,
+  const TFlatSteps extends readonly AnyStepDefinition[] = readonly AnyStepDefinition[],
+  const TInlineSteps extends readonly AnyStepDefinition[] = readonly AnyStepDefinition[],
   const TDefaultExhaustedGoto extends string = never,
 >(
-  options: WorkflowOptions<TStateOut, TStateIn, TId, TSignals, TSteps, TDefaultExhaustedGoto> &
+  options: WorkflowOptions<
+    TStateOut,
+    TStateIn,
+    TId,
+    TSignals,
+    TFlatSteps,
+    TDefaultExhaustedGoto,
+    TInlineSteps,
+    TKeyInput
+  > &
     ValidateWorkflowState<TStateOut> &
-    ValidateNonEmptySteps<TSteps> &
-    ValidateStepStates<TStateOut, TSteps> &
-    ValidateLinearHandoffs<TSteps> &
+    ValidateNonEmptySteps<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>> &
+    ValidateStepStates<TStateOut, ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>> &
+    ValidateLinearHandoffs<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>> &
     ValidateWorkflowGoto<
-      StepIdsOfTuple<TSteps>[number],
-      CollectStepsGoto<TSteps> | LiteralOnly<TDefaultExhaustedGoto>
+      StepIdsOfTuple<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>[number],
+      CollectStepsGoto<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>> | LiteralOnly<TDefaultExhaustedGoto>
     > &
-    ValidateGotoInputs<TSteps>
+    ValidateGotoInputs<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>
 ): WorkflowDefinition<
   TStateOut,
-  InferStepsAppCtx<TSteps>,
-  StepIdsOfTuple<TSteps>,
+  InferStepsAppCtx<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>,
+  StepIdsOfTuple<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>,
   TId,
   TStateIn,
   TSignals,
-  CollectStepSignals<TSteps>,
-  InferStepsWorkflowInput<TSteps>,
-  InferStepsWorkflowOutput<TSteps>,
-  InferStepInputsMap<TSteps>,
-  InferStepsWorkflowInputOutput<TSteps>
+  CollectStepSignals<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>,
+  InferStepsWorkflowInput<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>,
+  InferStepsWorkflowOutput<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>,
+  InferStepInputsMap<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>,
+  InferStepsWorkflowInputOutput<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>
 > {
   if (!options.id || !ID_RE.test(options.id)) throw defError(`Invalid workflow id "${options.id}".`)
   const version = (options.version ?? "1").trim()
@@ -609,7 +689,7 @@ export function defineWorkflow<
 
   const resolvedSteps =
     typeof options.steps === "function"
-      ? options.steps({ step: inlineStep as unknown as WorkflowInlineStep<TStateOut, RegisteredAppCtx> })
+      ? options.steps({ step: inlineStep as unknown as WorkflowInlineStep<TStateOut, RegisteredAppCtx, TSignals> })
       : options.steps
 
   if (!Array.isArray(resolvedSteps) || resolvedSteps.length === 0) {
@@ -618,7 +698,11 @@ export function defineWorkflow<
 
   const stepIds: string[] = []
   const stepSet = new Set<string>()
-  const normalizedSteps = new Map<string, AnyStepDefinition<InferStepsAppCtx<TSteps>, StepIdsOfTuple<TSteps>[number]>>()
+  type TResolvedSteps = ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>
+  const normalizedSteps = new Map<
+    string,
+    AnyStepDefinition<InferStepsAppCtx<TResolvedSteps>, StepIdsOfTuple<TResolvedSteps>[number]>
+  >()
 
   for (const rawStep of resolvedSteps) {
     if (!rawStep || typeof rawStep !== "object") {
@@ -640,12 +724,22 @@ export function defineWorkflow<
   if (!Number.isInteger(maxTransitions) || maxTransitions < 1) {
     throw defError(`Workflow "${options.id}" maxTransitions must be a positive integer.`)
   }
+  if (options.key !== undefined && typeof options.key !== "function") {
+    throw defError(`Workflow "${options.id}" key must be a function.`)
+  }
+  const rawOverlap: unknown = options.overlap === undefined ? (options.key ? "reject" : "allow") : options.overlap
+  if (typeof rawOverlap !== "string" || !VALID_OVERLAPS.has(rawOverlap)) {
+    throw defError(
+      `Workflow "${options.id}" overlap must be one of "reject", "queue", or "allow", received "${String(rawOverlap)}".`
+    )
+  }
+  const overlap = rawOverlap as WorkflowOverlap
 
-  const defaults: WorkflowDefaults<StepIdsOfTuple<TSteps>[number]> = {
+  const defaults: WorkflowDefaults<StepIdsOfTuple<TResolvedSteps>[number]> = {
     maxAttempts: options.defaults?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
     maxVisits: options.defaults?.maxVisits ?? DEFAULT_MAX_VISITS,
     onExhausted: (normalizeExhaustedPolicy(options.defaults?.onExhausted) ?? "fail") as ExhaustedPolicy<
-      StepIdsOfTuple<TSteps>[number]
+      StepIdsOfTuple<TResolvedSteps>[number]
     >,
   }
   if (!Number.isInteger(defaults.maxAttempts) || defaults.maxAttempts < 1) {
@@ -665,9 +759,12 @@ export function defineWorkflow<
     })
   }
 
-  const steps = stepIds as unknown as StepIdsOfTuple<TSteps>
+  const steps = stepIds as unknown as StepIdsOfTuple<TResolvedSteps>
   const stepMap = Object.fromEntries(normalizedSteps.entries()) as Readonly<
-    Record<StepIdsOfTuple<TSteps>[number], AnyStepDefinition<InferStepsAppCtx<TSteps>, StepIdsOfTuple<TSteps>[number]>>
+    Record<
+      StepIdsOfTuple<TResolvedSteps>[number],
+      AnyStepDefinition<InferStepsAppCtx<TResolvedSteps>, StepIdsOfTuple<TResolvedSteps>[number]>
+    >
   >
 
   return {
@@ -677,11 +774,22 @@ export function defineWorkflow<
     steps,
     stepMap,
     maxTransitions,
-    ...(options.concurrencyKey ? { concurrencyKey: options.concurrencyKey } : {}),
+    ...(options.key
+      ? {
+          key: options.key as unknown as (args: {
+            readonly input: InferStepsWorkflowInputOutput<TResolvedSteps>
+            readonly state: DeepReadonly<TStateOut>
+          }) => string | null,
+        }
+      : {}),
+    overlap,
     ...(options.signals !== undefined ? { signals: { ...options.signals } } : {}),
     defaults,
     ...(options.meta ? { meta: { ...options.meta } } : {}),
     toGraph: () =>
-      buildWorkflowGraph({ id: options.id, version, maxTransitions, steps: stepIds, meta: options.meta }, stepMap),
+      buildWorkflowGraph(
+        { id: options.id, version, maxTransitions, overlap, steps: stepIds, meta: options.meta },
+        stepMap
+      ),
   }
 }

@@ -11,11 +11,9 @@ export interface StoreDialect {
 
 export const MIGRATIONS_TABLE = "pipes_migrations"
 /**
- * Index names as PostgreSQL reports them in a unique violation. SQLite reports the column list instead,
- * so only the external-key one is matched by name there.
+ * Index names as PostgreSQL reports them in a unique violation. SQLite reports the column list instead.
  */
-export const UNIQUE_EXTERNAL_KEY_INDEX = "pipes_runs_unique_external_key_idx"
-export const UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX = "pipes_runs_unique_active_external_key_idx"
+export const UNIQUE_ACTIVE_KEY_INDEX = "pipes_runs_unique_active_key_idx"
 export const RUN_IDEMPOTENCY_INDEX = "pipes_runs_idempotency_idx"
 export const SIGNAL_IDEMPOTENCY_INDEX = "pipes_signal_buffer_idempotency_idx"
 export const SIGNAL_CONSUMED_BY_INDEX = "pipes_signal_buffer_consumed_by_idx"
@@ -30,7 +28,7 @@ export const SIGNAL_CONSUMED_BY_INDEX = "pipes_signal_buffer_consumed_by_idx"
  *
  * `pipes_runs` is the queryable projection fenced by `transition_seq`; `pipes_step_attempts` and
  * `pipes_transitions` are per-run ledgers keyed by `step_key` and `seq`; `pipes_signal_buffer` is the
- * durable FIFO signal queue; `pipes_entity_locks` serializes runs that share a `concurrencyKey`.
+ * durable FIFO signal queue; `pipes_entity_locks` serializes runs under `overlap: "queue"`.
  */
 export function pipesMigrations(d: StoreDialect): readonly (readonly string[])[] {
   const s = d.schemaPrefix
@@ -183,29 +181,10 @@ export function pipesMigrations(d: StoreDialect): readonly (readonly string[])[]
       `ALTER TABLE ${steps} ADD COLUMN "input" ${j}`,
       `ALTER TABLE ${steps} ADD COLUMN "outcome" ${j}`,
     ],
+    [
+      // Version 4 (004_workflow_unique_key): per-workflow active overlap rejection key and partial unique index.
+      `ALTER TABLE ${runs} ADD COLUMN "unique_key" TEXT`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "${UNIQUE_ACTIVE_KEY_INDEX}" ON ${runs} ("namespace_id", "workflow_id", "unique_key") WHERE "unique_key" IS NOT NULL AND "status" IN ('pending', 'running', 'waiting', 'sleeping')`,
+    ],
   ]
-}
-
-/**
- * Deployment-wide additive switch for `(workflow_id, external_key)` uniqueness. Retried runs are excluded
- * so a lineage keeps its business key. Created only when `uniqueExternalKey: true`; never dropped implicitly
- * when a node opens with default `uniqueExternalKey: false`.
- */
-export function createUniqueExternalKeySql(d: StoreDialect): string {
-  return (
-    `CREATE UNIQUE INDEX IF NOT EXISTS "${UNIQUE_EXTERNAL_KEY_INDEX}" ON ${d.schemaPrefix}"pipes_runs" ("namespace_id", "workflow_id", "external_key") ` +
-    `WHERE "external_key" IS NOT NULL AND "retried_from_run_id" IS NULL`
-  )
-}
-
-/**
- * Deployment-wide additive switch for active-only `(workflow_id, external_key)` uniqueness. Prevents
- * overlapping active runs while allowing new runs once prior runs reach a terminal status. Created only
- * when `uniqueExternalKey: "active"`; never dropped implicitly when a node opens with default `false`.
- */
-export function createUniqueActiveExternalKeySql(d: StoreDialect): string {
-  return (
-    `CREATE UNIQUE INDEX IF NOT EXISTS "${UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX}" ON ${d.schemaPrefix}"pipes_runs" ("namespace_id", "workflow_id", "external_key") ` +
-    `WHERE "external_key" IS NOT NULL AND "status" IN ('pending', 'running', 'waiting', 'sleeping')`
-  )
 }

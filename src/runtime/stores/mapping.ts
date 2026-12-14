@@ -9,7 +9,7 @@ export type JsonEncoding = StoreDialect["json"]
 /** Timestamp column value as returned by SQLite (`TEXT`) or PostgreSQL (`timestamptz` -> `Date`). */
 export type RawTimestamp = string | Date
 
-/** Canonical `SELECT` column list for `pipes_runs` (excludes internal-only `namespace_id` and `idempotency_key`). */
+/** Canonical `SELECT` column list for `pipes_runs` (excludes internal-only `namespace_id`, `idempotency_key`, and `unique_key`). */
 export const RUN_COLUMNS = `"run_id", "workflow_id", "workflow_version", "external_key", "retried_from_run_id",
   "entity_key", "idempotency_hash", "status", "current_step", "state", "input", "output", "waiting", "error", "metrics",
   "step_visits", "total_transitions", "transition_seq", "created_at", "updated_at", "started_at", "finished_at"`

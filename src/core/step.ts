@@ -91,8 +91,62 @@ export interface StepRunContext<
   recordMetrics(metrics: StepMetrics): void
 }
 
-/** Per-step routing and state-mutation context exposed to `step.pipe()`. */
-export interface StepPipeContext<
+/** Filters out `undefined` and wide `Record<string, StandardSchemaV1>` index signatures, keeping concrete signal maps. */
+export type ConcreteSignalMap<T> =
+  T extends Readonly<Record<string, StandardSchemaV1>> ? (string extends keyof T ? never : T) : never
+
+/** Merges workflow-level and step-level declarative signal schemas, with step schemas overriding workflow schemas. */
+export type MergedSignalSchemas<
+  TWorkflowSignals extends SignalSchemas | undefined,
+  TStepSignals extends SignalSchemas | undefined,
+> = [ConcreteSignalMap<TWorkflowSignals>] extends [never]
+  ? [ConcreteSignalMap<TStepSignals>] extends [never]
+    ? undefined
+    : ConcreteSignalMap<TStepSignals>
+  : [ConcreteSignalMap<TStepSignals>] extends [never]
+    ? ConcreteSignalMap<TWorkflowSignals>
+    : {
+        readonly [
+          K in keyof ConcreteSignalMap<TWorkflowSignals> | keyof ConcreteSignalMap<TStepSignals>
+        ]: K extends keyof ConcreteSignalMap<TStepSignals>
+          ? ConcreteSignalMap<TStepSignals>[K]
+          : K extends keyof ConcreteSignalMap<TWorkflowSignals>
+            ? ConcreteSignalMap<TWorkflowSignals>[K]
+            : never
+      }
+
+type SignalMapKeys<T> = [ConcreteSignalMap<T>] extends [never] ? never : keyof ConcreteSignalMap<T> & string
+
+/**
+ * Discriminated `signalName` / `signalData` fields for `StepPipeContext`.
+ * Narrows `signalData` automatically when concrete `signals` schemas are declared; otherwise falls back to `unknown`.
+ */
+export type StepPipeSignalFields<TSignals extends SignalSchemas | undefined = undefined> = [
+  SignalMapKeys<TSignals>,
+] extends [never]
+  ? {
+      /** Signal name that woke this step from `waitFor(...)`, or `undefined`. */
+      readonly signalName: string | undefined
+      /** Signal payload delivered to wake this step from `waitFor(...)`, cleared on subsequent hops. */
+      readonly signalData: unknown
+    }
+  :
+      | {
+          /** Signal name that woke this step from `waitFor(...)`, or `undefined`. */
+          readonly signalName: undefined
+          /** Signal payload delivered to wake this step from `waitFor(...)`, cleared on subsequent hops. */
+          readonly signalData: undefined
+        }
+      | {
+          [K in SignalMapKeys<TSignals>]: {
+            /** Signal name that woke this step from `waitFor(...)`, or `undefined`. */
+            readonly signalName: K
+            /** Signal payload delivered to wake this step from `waitFor(...)`, cleared on subsequent hops. */
+            readonly signalData: StandardSchemaV1.InferOutput<ConcreteSignalMap<TSignals>[K]>
+          }
+        }[SignalMapKeys<TSignals>]
+
+interface StepPipeContextBase<
   TState extends object = Record<string, unknown>,
   TAppCtx = RegisteredAppCtx,
   TInput = void,
@@ -105,13 +159,23 @@ export interface StepPipeContext<
   extends StepRunContext<TState, TAppCtx, TInput, TCurrentStepId, TSteps>, StepHelpers<TState, TStepId, TRetryInput> {
   /** Validated output returned by `step.run()` (or `undefined` when `run` is omitted). */
   readonly output: TOutput
-  /** Signal name that woke this step from `waitFor(...)`, or `undefined`. */
-  readonly signalName: string | undefined
-  /** Signal payload delivered to wake this step from `waitFor(...)`, cleared on subsequent hops. */
-  readonly signalData: unknown
   /** Signal name whose `waitFor(...)` timed out before this step resumed, or `undefined`. */
   readonly timedOutSignal: string | undefined
 }
+
+/** Per-step routing and state-mutation context exposed to `step.pipe()`. */
+export type StepPipeContext<
+  TState extends object = Record<string, unknown>,
+  TAppCtx = RegisteredAppCtx,
+  TInput = void,
+  TOutput = void,
+  TStepId extends string = string,
+  TCurrentStepId extends string = TStepId,
+  TSteps extends readonly StepRef[] = readonly StepRef[],
+  TRetryInput = TInput,
+  TSignals extends SignalSchemas | undefined = undefined,
+> = StepPipeContextBase<TState, TAppCtx, TInput, TOutput, TStepId, TCurrentStepId, TSteps, TRetryInput> &
+  StepPipeSignalFields<TSignals>
 
 /** Common configuration fields shared across all step overloads. */
 export interface StepBaseConfig<
@@ -152,6 +216,7 @@ export interface SchemaRunStepConfig<
   TExhaustedGoto extends TStepId = TStepId,
   TCurrentStepId extends string = TStepId,
   TSignals extends SignalSchemas | undefined = SignalSchemas | undefined,
+  TPipeSignals extends SignalSchemas | undefined = TSignals,
 > extends StepBaseConfig<TExhaustedGoto, TSignals> {
   readonly input?: TInputSchema
   readonly output: TOutputSchema
@@ -167,7 +232,8 @@ export interface SchemaRunStepConfig<
       TStepId,
       TCurrentStepId,
       readonly StepRef[],
-      InferStepSchemaInput<TInputSchema>
+      InferStepSchemaInput<TInputSchema>,
+      NoInfer<TPipeSignals>
     >
   ) => TPipeResult
 }
@@ -183,6 +249,7 @@ export interface RunStepConfig<
   TExhaustedGoto extends TStepId = TStepId,
   TCurrentStepId extends string = TStepId,
   TSignals extends SignalSchemas | undefined = SignalSchemas | undefined,
+  TPipeSignals extends SignalSchemas | undefined = TSignals,
 > extends StepBaseConfig<TExhaustedGoto, TSignals> {
   readonly input?: TInputSchema
   readonly output?: undefined
@@ -198,7 +265,8 @@ export interface RunStepConfig<
       TStepId,
       TCurrentStepId,
       readonly StepRef[],
-      InferStepSchemaInput<TInputSchema>
+      InferStepSchemaInput<TInputSchema>,
+      NoInfer<TPipeSignals>
     >
   ) => TPipeResult
 }
@@ -213,6 +281,7 @@ export interface PipeOnlyStepConfig<
   TExhaustedGoto extends TStepId = TStepId,
   TCurrentStepId extends string = TStepId,
   TSignals extends SignalSchemas | undefined = SignalSchemas | undefined,
+  TPipeSignals extends SignalSchemas | undefined = TSignals,
 > extends StepBaseConfig<TExhaustedGoto, TSignals> {
   readonly input?: TInputSchema
   readonly output?: undefined
@@ -226,7 +295,8 @@ export interface PipeOnlyStepConfig<
       TStepId,
       TCurrentStepId,
       readonly StepRef[],
-      InferStepSchemaInput<TInputSchema>
+      InferStepSchemaInput<TInputSchema>,
+      NoInfer<TPipeSignals>
     >
   ) => TPipeResult
 }

@@ -6,7 +6,6 @@ import { createId } from "../id.js"
 import type { Page, PageRequest } from "../pagination.js"
 import {
   ACTIVE_RUN_STATUSES_SQL,
-  duplicateExternalKey,
   externalKeyConflict,
   isTerminalRun,
   toPipeRun,
@@ -26,7 +25,6 @@ import {
   type StepFinalize,
   type StepOutcomeRecord,
   type StepStart,
-  type UniqueExternalKeyMode,
   type WorkflowRunCounts,
 } from "../store.js"
 import {
@@ -49,23 +47,13 @@ import {
   type RawStepRow,
   type RawTransitionRow,
 } from "./mapping.js"
-import {
-  MIGRATIONS_TABLE,
-  UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX,
-  UNIQUE_EXTERNAL_KEY_INDEX,
-  createUniqueActiveExternalKeySql,
-  createUniqueExternalKeySql,
-  pipesMigrations,
-  type StoreDialect,
-} from "./schema.js"
+import { MIGRATIONS_TABLE, pipesMigrations, type StoreDialect } from "./schema.js"
 import {
   ANY_SEQUENCE,
-  activeExternalKeyIndexConflict,
   aggregateRunStatusCounts,
   buildKeysetPage,
   buildSeqPage,
   classifyUniqueViolation,
-  duplicateExternalKeyIndexConflict,
   evaluateFence,
   resolveCancelOutcome,
   resolveKeysetPageRequest,
@@ -105,7 +93,6 @@ function jsonbOrNull(q: Q, value: unknown): postgres.Parameter | null {
 export interface PostgresPipeStoreOptions {
   readonly schema?: string
   readonly namespace?: string
-  readonly uniqueExternalKey?: UniqueExternalKeyMode
 }
 
 /**
@@ -118,7 +105,6 @@ export interface PostgresPipeStoreOptions {
 export class PostgresPipeStore implements PipeStore {
   readonly namespace: string
   readonly #sql: Sql
-  readonly #uniqueExternalKey: UniqueExternalKeyMode
   readonly #dialect: StoreDialect
   readonly #schema: string | null
   readonly #runs: string
@@ -131,7 +117,6 @@ export class PostgresPipeStore implements PipeStore {
   constructor(sql: Sql, options: PostgresPipeStoreOptions = {}) {
     this.namespace = options.namespace ?? DEFAULT_NAMESPACE
     this.#sql = sql
-    this.#uniqueExternalKey = options.uniqueExternalKey ?? false
     this.#schema = options.schema ?? null
     const schemaPrefix = this.#schema ? `${quoteIdentifier(this.#schema)}.` : ""
     this.#dialect = { schemaPrefix, json: JSON_ENCODING, timestamp: "timestamptz" }
@@ -174,29 +159,6 @@ export class PostgresPipeStore implements PipeStore {
         for (const sql of statements) await tx.unsafe(sql)
         await tx`INSERT INTO ${tx.unsafe(this.#migrations)} ("version") VALUES (${version})`
       }
-
-      // Additive only: enabling uniqueExternalKey creates the requested index, while default false never drops existing indexes.
-      if (this.#uniqueExternalKey === true) {
-        const [index] = await tx`SELECT to_regclass(${qualified(schema, UNIQUE_EXTERNAL_KEY_INDEX)}) AS "name"`
-        if (index?.name === null) {
-          try {
-            await tx.unsafe(createUniqueExternalKeySql(this.#dialect))
-          } catch (error) {
-            if (classifyUniqueViolation(error) === "run_external_key") duplicateExternalKeyIndexConflict()
-            throw error
-          }
-        }
-      } else if (this.#uniqueExternalKey === "active") {
-        const [index] = await tx`SELECT to_regclass(${qualified(schema, UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX)}) AS "name"`
-        if (index?.name === null) {
-          try {
-            await tx.unsafe(createUniqueActiveExternalKeySql(this.#dialect))
-          } catch (error) {
-            if (classifyUniqueViolation(error) === "run_active_external_key") activeExternalKeyIndexConflict()
-            throw error
-          }
-        }
-      }
     })
   }
 
@@ -217,9 +179,9 @@ export class PostgresPipeStore implements PipeStore {
           if (byKey) return byKey
         }
 
-        await tx`INSERT INTO ${tx.unsafe(this.#runs)} ("namespace_id", "idempotency_key", ${tx.unsafe(RUN_COLUMNS)})
+        await tx`INSERT INTO ${tx.unsafe(this.#runs)} ("namespace_id", "idempotency_key", "unique_key", ${tx.unsafe(RUN_COLUMNS)})
           VALUES (
-            ${this.namespace}, ${run.idempotencyKey}, ${run.runId}, ${run.workflowId}, ${run.workflowVersion},
+            ${this.namespace}, ${run.idempotencyKey}, ${run.uniqueKey ?? null}, ${run.runId}, ${run.workflowId}, ${run.workflowVersion},
             ${run.externalKey}, ${run.retriedFromRunId}, ${run.entityKey}, ${run.idempotencyHash ?? null}, 'pending',
             ${run.startStep}, ${tx.json(run.state)}, ${jsonbOrNull(tx, run.input)}, NULL, NULL, NULL,
             ${tx.json(createEmptyRunMetrics())}, ${tx.json({ [run.startStep]: 1 })}, 0, 0, ${options.createdAt},
@@ -235,8 +197,13 @@ export class PostgresPipeStore implements PipeStore {
       return mapRun(row, JSON_ENCODING)
     } catch (error) {
       const violation = classifyUniqueViolation(error)
-      if (violation === "run_external_key") duplicateExternalKey(run)
-      if (violation === "run_active_external_key") externalKeyConflict(run)
+      if (violation === "run_unique_key") {
+        if (run.idempotencyKey !== null) {
+          const byKey = await this.#selectRunByIdempotencyKey(this.#sql, run.workflowId, run.idempotencyKey)
+          if (byKey) return mapRun(byKey, JSON_ENCODING)
+        }
+        externalKeyConflict(run)
+      }
       // This very run was projected by an earlier attempt of the same call: answer with it.
       if (violation === "run_pkey") return mapRun(await this.#requireRun(this.#sql, run.runId), JSON_ENCODING)
       if (violation === "run_idempotency") {

@@ -1,5 +1,4 @@
 import type { RunStatus } from "../../core/types.js"
-import { fail } from "../errors.js"
 import {
   decodeKeyset,
   decodeSeq,
@@ -23,8 +22,7 @@ import {
   RUN_IDEMPOTENCY_INDEX,
   SIGNAL_CONSUMED_BY_INDEX,
   SIGNAL_IDEMPOTENCY_INDEX,
-  UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX,
-  UNIQUE_EXTERNAL_KEY_INDEX,
+  UNIQUE_ACTIVE_KEY_INDEX,
 } from "./schema.js"
 
 const POSTGRES_UNIQUE_VIOLATION = "23505"
@@ -39,8 +37,7 @@ export const ANY_SEQUENCE = Number.MAX_SAFE_INTEGER
 export type StoreUniqueViolation =
   | "run_pkey"
   | "run_idempotency"
-  | "run_external_key"
-  | "run_active_external_key"
+  | "run_unique_key"
   | "signal_idempotency"
   | "signal_consumed_by"
 
@@ -152,8 +149,7 @@ export function resolvePendingSignalWindow(params: {
 export function classifyUniqueViolation(error: unknown): StoreUniqueViolation | null {
   if ((error as { code?: unknown } | null)?.code === POSTGRES_UNIQUE_VIOLATION) {
     const constraint = (error as { constraint_name?: unknown }).constraint_name
-    if (constraint === UNIQUE_EXTERNAL_KEY_INDEX) return "run_external_key"
-    if (constraint === UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX) return "run_active_external_key"
+    if (constraint === UNIQUE_ACTIVE_KEY_INDEX) return "run_unique_key"
     if (constraint === "pipes_runs_pkey") return "run_pkey"
     if (constraint === RUN_IDEMPOTENCY_INDEX) return "run_idempotency"
     if (constraint === SIGNAL_IDEMPOTENCY_INDEX) return "signal_idempotency"
@@ -161,29 +157,11 @@ export function classifyUniqueViolation(error: unknown): StoreUniqueViolation | 
     return null
   }
   if (error instanceof Error && error.message.includes("UNIQUE constraint failed:")) {
-    if (error.message.includes("pipes_runs.external_key")) return "run_external_key"
+    if (error.message.includes("pipes_runs.unique_key")) return "run_unique_key"
     if (error.message.includes("pipes_runs.idempotency_key")) return "run_idempotency"
     if (error.message.includes("pipes_runs.run_id")) return "run_pkey"
     if (error.message.includes("pipes_signal_buffer.idempotency_key")) return "signal_idempotency"
     if (error.message.includes("pipes_signal_buffer.consumed_by")) return "signal_consumed_by"
   }
   return null
-}
-
-/** Throw a descriptive conflict error when enabling `uniqueExternalKey: true` on a database with duplicate keys. */
-export function duplicateExternalKeyIndexConflict(): never {
-  throw fail(
-    "duplicate_external_key",
-    "Cannot enable uniqueExternalKey: existing runs contain duplicate (workflow_id, external_key) values.",
-    409
-  )
-}
-
-/** Throw a descriptive conflict error when enabling `uniqueExternalKey: "active"` with overlapping active runs. */
-export function activeExternalKeyIndexConflict(): never {
-  throw fail(
-    "external_key_conflict",
-    'Cannot enable uniqueExternalKey: "active": existing active runs contain duplicate (workflow_id, external_key) values.',
-    409
-  )
 }

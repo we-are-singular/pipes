@@ -11,7 +11,7 @@ const NON_RETRIABLE_BRAND = Symbol.for("pipes/non-retriable")
  * - `step_input_invalid`: step input failed schema validation or JSON serializability (HTTP `400` or terminal step failure)
  * - `step_output_invalid`: step output failed schema validation or JSON serializability
  * - `step_failed`: default code for `fail(message)` directives
- * - `external_key_conflict`: overlapping or duplicate `externalKey` under `uniqueExternalKey` (HTTP `409`)
+ * - `external_key_conflict`: overlapping active run with the same `externalKey` under `overlap: "reject"` (HTTP `409`)
  * - `idempotency_conflict`: reused idempotency key with a different payload (HTTP `409`)
  */
 export type PipeErrorCode =

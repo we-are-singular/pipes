@@ -7,7 +7,6 @@ import { PipeClient, type OwnedPipeClient } from "../runtime/client.js"
 import type { DatabaseConfig } from "../runtime/database.js"
 import type { PipeHooks } from "../runtime/hooks.js"
 import { resolveLogger, type PipeLogger } from "../runtime/logger.js"
-import type { UniqueExternalKeyMode } from "../runtime/store.js"
 import { resolveAuth, type Authenticator, type PipeApiAuthOptions } from "./auth.js"
 import { toNodeHandler, type FetchHandler } from "./node.js"
 import {
@@ -46,7 +45,6 @@ export interface StandalonePipeApiOptions<
   /** Definitions of the workflows this API may trigger, signal, and retry. */
   readonly workflows: TWorkflows
   readonly database?: DatabaseConfig
-  readonly uniqueExternalKey?: UniqueExternalKeyMode
   readonly hooks?: Partial<PipeHooks>
 }
 
@@ -172,7 +170,6 @@ export class PipeApi<
     const owned = await PipeClient.open({
       workflows: options.workflows,
       database: options.database,
-      uniqueExternalKey: options.uniqueExternalKey,
       logger: options.logger,
       hooks: options.hooks,
     })

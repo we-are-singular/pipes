@@ -36,6 +36,7 @@ export {
   type StepBaseConfig,
   type StepDefinition,
   type StepPipeContext,
+  type StepPipeSignalFields,
   type StepRunContext,
 } from "./core/step.js"
 export type {
@@ -62,6 +63,7 @@ export type {
   WorkflowGraph,
   WorkflowGraphEdge,
   WorkflowGraphNode,
+  WorkflowOverlap,
 } from "./core/types.js"
 export {
   DEFAULT_MAX_TRANSITIONS,
@@ -130,7 +132,7 @@ export {
   type PipeServerCtxValue,
   type PipeServerOptions,
 } from "./runtime/server.js"
-export type { ListRunsFilter, UniqueExternalKeyMode, WorkflowRunCounts } from "./runtime/store.js"
+export type { ListRunsFilter, WorkflowRunCounts } from "./runtime/store.js"
 
 // HTTP Control Plane
 export type { BearerAuth, PipeApiAuthOptions, PipeAuth, VerifyAuth } from "./http/auth.js"

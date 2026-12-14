@@ -6,7 +6,6 @@ import { createId } from "../id.js"
 import type { Page, PageRequest } from "../pagination.js"
 import {
   ACTIVE_RUN_STATUSES_SQL,
-  duplicateExternalKey,
   externalKeyConflict,
   isTerminalRun,
   toPipeRun,
@@ -26,7 +25,6 @@ import {
   type StepFinalize,
   type StepOutcomeRecord,
   type StepStart,
-  type UniqueExternalKeyMode,
   type WorkflowRunCounts,
 } from "../store.js"
 import {
@@ -49,23 +47,13 @@ import {
   type RawStepRow,
   type RawTransitionRow,
 } from "./mapping.js"
-import {
-  MIGRATIONS_TABLE,
-  UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX,
-  UNIQUE_EXTERNAL_KEY_INDEX,
-  createUniqueActiveExternalKeySql,
-  createUniqueExternalKeySql,
-  pipesMigrations,
-  type StoreDialect,
-} from "./schema.js"
+import { MIGRATIONS_TABLE, pipesMigrations, type StoreDialect } from "./schema.js"
 import {
   ANY_SEQUENCE,
-  activeExternalKeyIndexConflict,
   aggregateRunStatusCounts,
   buildKeysetPage,
   buildSeqPage,
   classifyUniqueViolation,
-  duplicateExternalKeyIndexConflict,
   evaluateFence,
   resolveCancelOutcome,
   resolveKeysetPageRequest,
@@ -102,7 +90,6 @@ function stringify(value: unknown): string | null {
 
 export interface SqlitePipeStoreOptions {
   readonly namespace?: string
-  readonly uniqueExternalKey?: UniqueExternalKeyMode
 }
 
 /**
@@ -111,13 +98,11 @@ export interface SqlitePipeStoreOptions {
  */
 export class SqlitePipeStore implements PipeStore {
   readonly namespace: string
-  readonly #uniqueExternalKey: UniqueExternalKeyMode
   readonly #db: DatabaseSync
   readonly #statements = new Map<string, StatementSync>()
 
   constructor(path: string, options: SqlitePipeStoreOptions = {}) {
     this.namespace = options.namespace ?? DEFAULT_NAMESPACE
-    this.#uniqueExternalKey = options.uniqueExternalKey ?? false
     this.#db = new DatabaseSync(path)
     this.#db.exec("PRAGMA busy_timeout = 5000")
     if (path !== ":memory:") this.#db.exec("PRAGMA journal_mode = WAL")
@@ -135,22 +120,6 @@ export class SqlitePipeStore implements PipeStore {
         for (const sql of statements) this.#db.exec(sql)
         this.#execute(`INSERT INTO "${MIGRATIONS_TABLE}" ("version") VALUES (?)`, version)
       })
-      // Additive only: enabling uniqueExternalKey creates the requested index, while default false never drops existing indexes.
-      if (this.#uniqueExternalKey === true) {
-        try {
-          this.#db.exec(createUniqueExternalKeySql(DIALECT))
-        } catch (error) {
-          if (classifyUniqueViolation(error) === "run_external_key") duplicateExternalKeyIndexConflict()
-          throw error
-        }
-      } else if (this.#uniqueExternalKey === "active") {
-        try {
-          this.#db.exec(createUniqueActiveExternalKeySql(DIALECT))
-        } catch (error) {
-          if (classifyUniqueViolation(error) === "run_external_key") activeExternalKeyIndexConflict()
-          throw error
-        }
-      }
     })
   }
 
@@ -180,10 +149,11 @@ export class SqlitePipeStore implements PipeStore {
         }
 
         this.#execute(
-          `INSERT INTO "pipes_runs" ("namespace_id", "idempotency_key", ${RUN_COLUMNS})
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, NULL, NULL, ?, ?, 0, 0, ?, ?, NULL, NULL)`,
+          `INSERT INTO "pipes_runs" ("namespace_id", "idempotency_key", "unique_key", ${RUN_COLUMNS})
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, NULL, NULL, ?, ?, 0, 0, ?, ?, NULL, NULL)`,
           this.namespace,
           run.idempotencyKey,
+          run.uniqueKey ?? null,
           run.runId,
           run.workflowId,
           run.workflowVersion,
@@ -212,7 +182,7 @@ export class SqlitePipeStore implements PipeStore {
         return mapRun(this.#firstRow<RawRunRow>(SELECT_RUN, this.namespace, run.runId)!, JSON_ENCODING)
       })
     } catch (error) {
-      if (classifyUniqueViolation(error) === "run_external_key") this.#throwExternalKeyViolation(run)
+      if (classifyUniqueViolation(error) === "run_unique_key") externalKeyConflict(run)
       throw error
     }
   }
@@ -804,39 +774,6 @@ export class SqlitePipeStore implements PipeStore {
       runId,
       finalize.stepKey
     )
-  }
-
-  /** Map SQLite's column-only unique error on `pipes_runs.external_key` to the active vs global conflict code. */
-  #throwExternalKeyViolation(run: NewRun): never {
-    const indexes = this.#allRows<{ readonly name: string }>(
-      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'index' AND "tbl_name" = 'pipes_runs' AND "name" IN (?, ?)`,
-      UNIQUE_EXTERNAL_KEY_INDEX,
-      UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX
-    ).map(row => row.name)
-    const hasGlobal = indexes.includes(UNIQUE_EXTERNAL_KEY_INDEX)
-    const hasActive = indexes.includes(UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX)
-
-    if (hasGlobal && hasActive) {
-      // Both additive indexes exist: query whether an active run conflicts to distinguish active vs historical collisions.
-      const activeConflict =
-        run.externalKey !== null
-          ? this.#firstRow<{ readonly one: number }>(
-              `SELECT 1 AS "one" FROM "pipes_runs"
-               WHERE "namespace_id" = ? AND "workflow_id" = ? AND "external_key" = ?
-                 AND "status" IN ${ACTIVE_RUN_STATUSES_SQL}
-               LIMIT 1`,
-              this.namespace,
-              run.workflowId,
-              run.externalKey
-            )
-          : undefined
-      if (activeConflict) externalKeyConflict(run)
-      duplicateExternalKey(run)
-    }
-    if (hasActive) externalKeyConflict(run)
-    if (hasGlobal) duplicateExternalKey(run)
-    if (this.#uniqueExternalKey === "active") externalKeyConflict(run)
-    duplicateExternalKey(run)
   }
 
   /** Terminal bookkeeping: expire buffered signals and drop the entity lock in the same transaction. */

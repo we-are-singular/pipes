@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import type { StandardSchemaV1 } from "@standard-schema/spec"
 import type { LoggerClass } from "@we-are-singular/logger"
+import { freeze } from "immer"
 import { buildHttpPipeClient, type HttpPipeClientOptions } from "../client/http-client.js"
 import type { RegisteredWorkflowMeta } from "../core/context.js"
 import { getErrorMessage, NonRetriableError, PipeError } from "../core/errors.js"
@@ -12,7 +13,14 @@ import {
   validateInitialState,
   validateStandardSchema,
 } from "../core/state.js"
-import type { PipeRun, RunStatus, StepAttemptRecord, TransitionRecord, WorkflowGraph } from "../core/types.js"
+import type {
+  PipeRun,
+  RunStatus,
+  StepAttemptRecord,
+  TransitionRecord,
+  WorkflowGraph,
+  WorkflowOverlap,
+} from "../core/types.js"
 import type {
   AnyWorkflowDefinition,
   InferWorkflowInput as CoreInferWorkflowInput,
@@ -40,7 +48,6 @@ import {
   type RunRecord,
   type SignalEnvelope,
   type SignalStatus,
-  type UniqueExternalKeyMode,
   type WorkflowRunCounts,
 } from "./store.js"
 
@@ -55,6 +62,7 @@ const DEFAULT_WAIT_RUN_POLL_MS = 100
 export interface WorkflowInfo {
   readonly id: string
   readonly version: string
+  readonly overlap: WorkflowOverlap
   readonly maxTransitions: number
   readonly steps: readonly string[]
   readonly graph: WorkflowGraph
@@ -580,6 +588,7 @@ function infoOf(spec: ErasedWorkflow): WorkflowInfo {
   return {
     id: spec.id,
     version: spec.version,
+    overlap: spec.overlap,
     maxTransitions: spec.maxTransitions,
     steps: [...spec.steps],
     graph: spec.toGraph(),
@@ -639,6 +648,54 @@ function normalizeOptionalKey(value: unknown, field: "idempotencyKey" | "externa
     throw fail("invalid_request", `"${field}" must be a non-empty string.`, 400, { field })
   }
   return value
+}
+
+/** Evaluate a workflow's declarative `key({ input, state })` function and validate its return value. */
+function evaluateWorkflowKey(spec: ErasedWorkflow, input: unknown, state: Record<string, unknown>): string | null {
+  let rawKey: unknown
+  try {
+    const frozenInput = input === undefined ? undefined : freeze(structuredClone(input), true)
+    const frozenState = freeze(structuredClone(state), true)
+    rawKey = spec.key!({ input: frozenInput, state: frozenState })
+  } catch (error) {
+    if (error instanceof PipeError) {
+      if (error.status !== undefined) throw error
+      throw new PipeError(error.message, {
+        code: error.code,
+        status: 400,
+        ...(error.details === undefined ? {} : { details: error.details }),
+        cause: error,
+      })
+    }
+    throw new PipeError(`Workflow "${spec.id}" key() threw an error: ${getErrorMessage(error)}`, {
+      code: "invalid_request",
+      status: 400,
+      details: { workflowId: spec.id },
+      cause: error,
+    })
+  }
+  if (rawKey === null) return null
+  if (typeof rawKey !== "string" || rawKey.length === 0) {
+    throw fail("invalid_request", `Workflow "${spec.id}" key() must return a non-empty string or null.`, 400, {
+      workflowId: spec.id,
+    })
+  }
+  return rawKey
+}
+
+/** Map a workflow's `overlap` policy and resolved `externalKey` onto store uniqueness and entity lock keys. */
+function deriveOverlapKeys(
+  overlap: WorkflowOverlap,
+  externalKey: string | null
+): { readonly uniqueKey: string | null; readonly entityKey: string | null } {
+  switch (overlap) {
+    case "reject":
+      return { uniqueKey: externalKey, entityKey: null }
+    case "queue":
+      return { uniqueKey: null, entityKey: externalKey }
+    case "allow":
+      return { uniqueKey: null, entityKey: null }
+  }
 }
 
 /** Validate and normalize a step's incoming primer input eagerly (`400 step_input_missing` / `step_input_invalid`). */
@@ -827,7 +884,6 @@ class RunService implements PipeClient {
     if (state !== undefined && !isPlainObject(state)) {
       throw fail("invalid_request", '"state" must be a JSON object.', 400, { field: "state" })
     }
-    const externalKey = normalizeOptionalKey(options.externalKey, "externalKey")
     const idempotencyKey = normalizeOptionalKey(options.idempotencyKey, "idempotencyKey")
     const startStep = resolveStartStep(spec, startAt)
     const entryStep = spec.stepMap[startStep]
@@ -847,6 +903,28 @@ class RunService implements PipeClient {
     const normalizedInput = await validated(() => validateStepInput(entryStep, rawInput))
     // The engine persists and replays this input as JSON, so it is built as JSON from the start.
     const normalizedState = JSON.parse(JSON.stringify(initialState)) as Record<string, unknown>
+
+    const firstStepId = spec.steps[0]!
+    const firstStep = spec.stepMap[firstStepId]
+    const isEntryStart = startStep === firstStepId
+    const hasEntryInputSchema = Boolean(firstStep?.input)
+
+    let externalKey: string | null
+    if (spec.key && (isEntryStart || !hasEntryInputSchema)) {
+      if (options.externalKey !== undefined && options.externalKey !== null) {
+        throw fail(
+          "invalid_request",
+          `Workflow "${spec.id}" derives externalKey via key(); omit externalKey on trigger()`,
+          400,
+          { workflowId: spec.id, field: "externalKey" }
+        )
+      }
+      externalKey = evaluateWorkflowKey(spec, isEntryStart ? normalizedInput : undefined, normalizedState)
+    } else {
+      externalKey = normalizeOptionalKey(options.externalKey, "externalKey")
+    }
+    const { uniqueKey, entityKey } = deriveOverlapKeys(spec.overlap, externalKey)
+
     const idempotencyHash =
       idempotencyKey !== null
         ? triggerFingerprint({
@@ -866,7 +944,6 @@ class RunService implements PipeClient {
       }
     }
 
-    const entityKey = spec.concurrencyKey ? (spec.concurrencyKey(initialState) ?? null) : null
     const runInput: RunInput = {
       workflowId: spec.id,
       workflowVersion: spec.version,
@@ -881,6 +958,7 @@ class RunService implements PipeClient {
       spec,
       input: runInput,
       externalKey,
+      uniqueKey,
       retriedFromRunId: null,
       entityKey,
       idempotencyKey,
@@ -899,6 +977,7 @@ class RunService implements PipeClient {
     readonly spec: ErasedWorkflow
     readonly input: RunInput
     readonly externalKey: string | null
+    readonly uniqueKey: string | null
     readonly retriedFromRunId: string | null
     readonly entityKey: string | null
     readonly idempotencyKey: string | null
@@ -906,8 +985,18 @@ class RunService implements PipeClient {
     readonly startStep: string
     readonly note: string | null
   }): Promise<TriggerResult> {
-    const { spec, input, externalKey, retriedFromRunId, entityKey, idempotencyKey, idempotencyHash, startStep, note } =
-      params
+    const {
+      spec,
+      input,
+      externalKey,
+      uniqueKey,
+      retriedFromRunId,
+      entityKey,
+      idempotencyKey,
+      idempotencyHash,
+      startStep,
+      note,
+    } = params
     const engineRun = await this.#engine.createRun({ workflowId: spec.id, version: spec.version, input })
     const discard = (): Promise<void> =>
       // Never leave an engine run that no projection will ever describe. A crash right here is still
@@ -923,6 +1012,7 @@ class RunService implements PipeClient {
           workflowId: spec.id,
           workflowVersion: spec.version,
           externalKey,
+          uniqueKey,
           retriedFromRunId,
           entityKey,
           idempotencyKey,
@@ -1171,21 +1261,45 @@ class RunService implements PipeClient {
         normalizedInput = await validated(() => validateStepInput(targetStep, undefined))
       }
     }
-    const entityKey = spec.concurrencyKey ? (spec.concurrencyKey(initialState) ?? null) : null
+    const firstStepId = spec.steps[0]!
+    const firstStep = spec.stepMap[firstStepId]
+    let externalKey: string | null
+    if (!spec.key) {
+      externalKey = source.externalKey
+    } else if (startStep === firstStepId) {
+      externalKey = evaluateWorkflowKey(spec, normalizedInput, initialState)
+    } else if (!firstStep?.input) {
+      externalKey = evaluateWorkflowKey(spec, undefined, initialState)
+    } else {
+      // Mid-workflow retry on a workflow whose entry step declares an input schema: look up the recorded entry
+      // step input so `spec.key` always receives `steps[0].input`, falling back to `source.externalKey`.
+      const entry = await this.#store.getLastStepInput(source.id, firstStepId)
+      if (entry.found && entry.validated) {
+        const entryInput = await validated(() => resolveValidatedStoredInput(firstStep, entry.input))
+        externalKey = evaluateWorkflowKey(spec, entryInput, initialState)
+      } else if (source.transitionSeq === 0 && source.currentStep === firstStepId) {
+        const entryInput = await validated(() => resolveValidatedStoredInput(firstStep, source.input))
+        externalKey = evaluateWorkflowKey(spec, entryInput, initialState)
+      } else {
+        externalKey = source.externalKey
+      }
+    }
+    const { uniqueKey, entityKey } = deriveOverlapKeys(spec.overlap, externalKey)
     const note = options.note ?? `Retry of run "${runId}".`
     const { run } = await this.#insertRun({
       spec,
       input: {
         workflowId: spec.id,
         workflowVersion: spec.version,
-        externalKey: source.externalKey,
+        externalKey,
         retriedFromRunId: source.id,
         state: initialState,
         ...(normalizedInput !== undefined ? { input: normalizedInput } : {}),
         inputValidated: true,
         startAt: startStep,
       },
-      externalKey: source.externalKey,
+      externalKey,
+      uniqueKey,
       retriedFromRunId: source.id,
       entityKey,
       idempotencyKey: null,
@@ -1292,7 +1406,6 @@ export interface PipeClientOptions<
   /** Definitions of the workflows this client may trigger, signal, and retry. */
   readonly workflows: TWorkflows
   readonly database?: DatabaseConfig
-  readonly uniqueExternalKey?: UniqueExternalKeyMode
   readonly logger?: PipeLogger
   readonly hooks?: Partial<PipeHooks>
 }
@@ -1314,7 +1427,6 @@ async function openDirectPipeClient<const TWorkflows extends readonly AnyWorkflo
   assertWorkflowSet(options.workflows)
   const logger = resolveLogger(options.logger)
   const connection = await openPipeConnection(parseDatabaseConfig(options.database), {
-    uniqueExternalKey: options.uniqueExternalKey ?? false,
     logger,
   })
   // A cancel written here has to reach whichever node is executing the run, and at once. It goes out on

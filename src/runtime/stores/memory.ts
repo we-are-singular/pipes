@@ -4,7 +4,6 @@ import { DEFAULT_NAMESPACE } from "../database.js"
 import { createId } from "../id.js"
 import { isAfterKeyset, isBeforeKeyset, type Page, type PageRequest } from "../pagination.js"
 import {
-  duplicateExternalKey,
   emptyRunCounts,
   externalKeyConflict,
   isTerminalRun,
@@ -28,7 +27,6 @@ import {
   type StepFinalize,
   type StepOutcomeRecord,
   type StepStart,
-  type UniqueExternalKeyMode,
   type WorkflowRunCounts,
 } from "../store.js"
 import {
@@ -74,7 +72,6 @@ interface StoredLock {
 
 export interface MemoryPipeStoreOptions {
   readonly namespace?: string
-  readonly uniqueExternalKey?: UniqueExternalKeyMode
 }
 
 function clone<T>(value: T): T {
@@ -111,9 +108,9 @@ function toEnvelope(signal: StoredSignal): SignalEnvelope {
  */
 export class MemoryPipeStore implements PipeStore {
   readonly namespace: string
-  readonly #uniqueExternalKey: UniqueExternalKeyMode
   readonly #runs = new Map<string, StoredRun>()
   readonly #idempotencyKeys = new Map<string, string | null>()
+  readonly #uniqueKeys = new Map<string, string | null>()
   readonly #steps = new Map<string, StoredStep[]>()
   readonly #transitions = new Map<string, TransitionRecord[]>()
   readonly #signals = new Map<string, StoredSignal>()
@@ -121,7 +118,6 @@ export class MemoryPipeStore implements PipeStore {
 
   constructor(options: MemoryPipeStoreOptions = {}) {
     this.namespace = options.namespace ?? DEFAULT_NAMESPACE
-    this.#uniqueExternalKey = options.uniqueExternalKey ?? false
   }
 
   async migrate(): Promise<void> {}
@@ -138,21 +134,11 @@ export class MemoryPipeStore implements PipeStore {
       const existingByKey = this.#findByIdempotencyKey(run.workflowId, run.idempotencyKey)
       if (existingByKey) return clone(existingByKey)
     }
+    const uniqueKey = run.uniqueKey ?? null
     if (
-      this.#uniqueExternalKey === true &&
-      run.externalKey !== null &&
-      run.retriedFromRunId === null &&
+      uniqueKey !== null &&
       [...this.#runs.values()].some(
-        r => r.workflowId === run.workflowId && r.externalKey === run.externalKey && r.retriedFromRunId === null
-      )
-    ) {
-      duplicateExternalKey(run)
-    }
-    if (
-      this.#uniqueExternalKey === "active" &&
-      run.externalKey !== null &&
-      [...this.#runs.values()].some(
-        r => r.workflowId === run.workflowId && r.externalKey === run.externalKey && !isTerminalRun(r.status)
+        r => r.workflowId === run.workflowId && this.#uniqueKeys.get(r.id) === uniqueKey && !isTerminalRun(r.status)
       )
     ) {
       externalKeyConflict(run)
@@ -184,6 +170,7 @@ export class MemoryPipeStore implements PipeStore {
     }
     this.#runs.set(run.runId, record)
     this.#idempotencyKeys.set(run.runId, run.idempotencyKey)
+    this.#uniqueKeys.set(run.runId, uniqueKey)
     this.#steps.set(run.runId, [])
     this.#transitions.set(run.runId, [
       {

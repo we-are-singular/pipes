@@ -24,7 +24,7 @@ import {
 import { fail } from "./errors.js"
 import { createPipeHooks, emitHook, runEventOf, type PipeHookRegistry, type PipeHooks } from "./hooks.js"
 import { flushLogger, resolveLogger, toEngineLogger, type PipeLogger } from "./logger.js"
-import { signalAddress, type RunRecord, type UniqueExternalKeyMode } from "./store.js"
+import { signalAddress, type RunRecord } from "./store.js"
 
 export type { AnyWorkflowDefinition }
 
@@ -44,14 +44,6 @@ export interface PipeServerBaseOptions<
 > {
   readonly workflows: TWorkflows & readonly WorkflowCtxCarrier<TAppCtx>[]
   readonly database?: DatabaseConfig
-  /**
-   * Policy for `(workflowId, externalKey)` uniqueness:
-   * - `false` (default): allow multiple runs with the same external key.
-   * - `true`: refuse any second non-retry run with the same `(workflowId, externalKey)` (`409 duplicate_external_key`).
-   * - `"active"`: refuse overlapping active runs (`pending`, `running`, `waiting`, `sleeping`) with `409 external_key_conflict`,
-   *   while allowing a new run once prior runs are terminal.
-   */
-  readonly uniqueExternalKey?: UniqueExternalKeyMode
   /** Application context definition (`defineContext(...)`) or raw static/factory/two-tier `ctx`. */
   readonly ctx?: ResolvedServerCtxValue<NoInfer<TAppCtx>>
   readonly logger?: PipeLogger
@@ -309,7 +301,6 @@ export class PipeServer<
     let worker: Worker | null = null
     try {
       connection = await openPipeConnection(this.#config, {
-        uniqueExternalKey: this.#options.uniqueExternalKey ?? false,
         logger: this.logger,
       })
       // Assign connection and engine before starting the worker so claim admission and release hooks

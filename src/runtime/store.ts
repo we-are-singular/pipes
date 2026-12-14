@@ -34,25 +34,14 @@ export function isRunStatus(value: unknown): value is RunStatus {
   return typeof value === "string" && RUN_STATUSES.includes(value as RunStatus)
 }
 
-/** Policy controlling `(workflowId, externalKey)` uniqueness enforcement. */
-export type UniqueExternalKeyMode = boolean | "active"
-
 /** The failures every store reports the same way. */
-export function duplicateExternalKey(run: NewRun): never {
-  throw fail(
-    "duplicate_external_key",
-    `A run with externalKey "${run.externalKey}" already exists for workflow "${run.workflowId}".`,
-    409,
-    { workflowId: run.workflowId, externalKey: run.externalKey }
-  )
-}
-
 export function externalKeyConflict(run: NewRun): never {
+  const key = run.externalKey ?? run.uniqueKey ?? null
   throw fail(
     "external_key_conflict",
-    `An active run with externalKey "${run.externalKey}" already exists for workflow "${run.workflowId}".`,
+    `An active run with externalKey "${key}" already exists for workflow "${run.workflowId}".`,
     409,
-    { workflowId: run.workflowId, externalKey: run.externalKey }
+    { workflowId: run.workflowId, externalKey: key }
   )
 }
 
@@ -95,8 +84,10 @@ export interface NewRun {
   readonly workflowId: string
   readonly workflowVersion: string
   readonly externalKey: string | null
+  /** Per-workflow active uniqueness key (`overlap: "reject"`), or `null` when active collisions are not rejected. */
+  readonly uniqueKey?: string | null
   readonly retriedFromRunId: string | null
-  /** Entity key derived from the initial state via `concurrencyKey`, or `null` when the run is not serialized. */
+  /** Entity key used to serialize overlapping runs (`overlap: "queue"`), or `null` when the run is not serialized. */
   readonly entityKey: string | null
   readonly idempotencyKey: string | null
   /** Canonical request fingerprint stored with `idempotencyKey` to detect conflicting replays. */
@@ -224,7 +215,7 @@ export interface EnqueueSignalResult {
 }
 
 export type EntityLockGrant =
-  /** The run has nothing to serialize (no `concurrencyKey`, or already terminal). */
+  /** The run has nothing to serialize (no `entityKey`, or already terminal). */
   | { readonly kind: "none" }
   | { readonly kind: "granted"; readonly fencingToken: number }
   /** Another run currently owns the entity. */
@@ -251,8 +242,8 @@ export interface PipeStore {
    * earlier call made under the same `idempotencyKey`. The caller tells a replay from a creation by
    * comparing the id it asked for with the id it got back.
    *
-   * Throws `duplicate_external_key` under `uniqueExternalKey: true`, or `external_key_conflict` under
-   * `uniqueExternalKey: "active"`, when the key is taken.
+   * Throws `external_key_conflict` when `uniqueKey` is set and another active run for the same workflow
+   * already holds it.
    */
   createRun(run: NewRun, options: CreateRunOptions): Promise<RunRecord>
   getRun(runId: string): Promise<RunRecord | null>

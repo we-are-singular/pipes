@@ -47,6 +47,9 @@ export const TERMINAL_RUN_STATUSES = ["completed", "failed", "canceled"] as cons
 /** Every status a run can be in. Derived from the two lists, so none is declared in only one place. */
 export type RunStatus = (typeof ACTIVE_RUN_STATUSES)[number] | (typeof TERMINAL_RUN_STATUSES)[number]
 
+/** Per-workflow overlap policy for runs sharing `(namespaceId, workflowId, externalKey)`. */
+export type WorkflowOverlap = "reject" | "queue" | "allow"
+
 export type WaitTimeoutPolicy<TStepId extends string = string> = "fail" | "retry" | { readonly goto: TStepId }
 
 export type ExhaustedPolicy<TStepId extends string = string> =
@@ -275,6 +278,7 @@ export interface WorkflowGraph {
   readonly id: string
   readonly version: string
   readonly maxTransitions: number
+  readonly overlap: WorkflowOverlap
   readonly steps: readonly WorkflowGraphNode[]
   readonly edges: readonly WorkflowGraphEdge[]
   readonly meta?: RegisteredWorkflowMeta

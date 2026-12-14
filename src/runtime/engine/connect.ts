@@ -5,7 +5,7 @@ import type { Notice } from "postgres"
 import { PipeError } from "../../core/errors.js"
 import { controlChannel } from "../control-bus.js"
 import type { ResolvedDatabaseConfig } from "../database.js"
-import type { PipeStore, UniqueExternalKeyMode } from "../store.js"
+import type { PipeStore } from "../store.js"
 import { MemoryPipeStore } from "../stores/memory.js"
 import { SqlitePipeStore } from "../stores/sqlite.js"
 
@@ -15,7 +15,6 @@ const POOL_END_TIMEOUT_SECONDS = 5
 const FAILED_OPEN_END_TIMEOUT_SECONDS = 0
 
 export interface PipeConnectionOptions {
-  readonly uniqueExternalKey: UniqueExternalKeyMode
   readonly logger: LoggerClass
 }
 
@@ -42,12 +41,11 @@ export async function openPipeConnection(
   options: PipeConnectionOptions
 ): Promise<PipeConnection> {
   const channel = controlChannel(config.kind === "postgres" ? config.schema : "", config.namespace)
-  return config.kind === "sqlite" ? openSqlite(config, options, channel) : openPostgres(config, options, channel)
+  return config.kind === "sqlite" ? openSqlite(config, channel) : openPostgres(config, options, channel)
 }
 
 async function openSqlite(
   config: Extract<ResolvedDatabaseConfig, { readonly kind: "sqlite" }>,
-  options: PipeConnectionOptions,
   channel: string
 ): Promise<PipeConnection> {
   // Whichever comes up is closed again if the other fails to.
@@ -57,7 +55,7 @@ async function openSqlite(
     backend = BackendSqlite.connect(config.path, { namespaceId: config.namespace })
     // `:memory:` pairs the engine's private in-memory database with the in-memory companion store;
     // a file database opens its own connection and relies on WAL to share the file with the engine.
-    const storeOptions = { namespace: config.namespace, uniqueExternalKey: options.uniqueExternalKey }
+    const storeOptions = { namespace: config.namespace }
     store =
       config.path === ":memory:" ? new MemoryPipeStore(storeOptions) : new SqlitePipeStore(config.path, storeOptions)
     await store.migrate()
@@ -116,7 +114,6 @@ async function openPostgres(
     const store = new PostgresPipeStore(storePool, {
       schema: config.schema,
       namespace: config.namespace,
-      uniqueExternalKey: options.uniqueExternalKey,
     })
     await store.migrate()
     const engine = backend
