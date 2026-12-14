@@ -73,7 +73,7 @@ describe("support-triage workflow", () => {
     const testServer = await createTestServer({
       workflows: [supportTriage],
       ctx: defineContext(() => ({
-        review: async draft => {
+        review: async (draft: string) => {
           calls += 1
           return calls === 1
             ? { ok: false, reason: "Add reproduction steps" }

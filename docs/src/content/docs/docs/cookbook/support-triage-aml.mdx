@@ -24,7 +24,7 @@ Walkthrough of [`examples/support-triage-aml`](https://github.com/we-are-singula
 
 ## Goal
 
-- Register `SupportTriageContext` project-wide with [`defineContext()`](/docs/reference/context/) and `PipeRegister` in `src/ctx.ts`, and author multi-file TSX steps (`const step = defineStep<Ticket>()`) assembled with [`defineWorkflow({ steps: [intake, draft, review] })`](/docs/reference/workflows/).
+- Register the per-step AML context project-wide with [`defineContext()`](/docs/reference/context/) and `PipeRegister` in `src/server.ts`, and author multi-file TSX steps (`const step = defineStep<TriageState>()`) in `src/workflows/steps/{intake,draft,review}.tsx` assembled in `src/workflows/triage.ts` with [`defineWorkflow({ steps: [intake, draft, review] })`](/docs/reference/workflows/).
 - Separate checklist [`retry()`](/docs/reference/directives/) (`maxAttempts: 2` -> `onExhausted: { waitFor: "specialist_help" }`) from QA send-backs ([`goto("draft")`](/docs/reference/directives/) bounded by `maxVisits` and `maxTransitions: 12`).
 - Allocate one isolated AML session per attempt in `defineContext()` and release trace state via `[Symbol.asyncDispose]`.
 - Forward the step's `AbortSignal` into `AmlRuntime.evaluate(tree, { signal })` and roll AML trace summaries into [`recordMetrics()`](/docs/reference/steps/).
@@ -38,36 +38,9 @@ Walkthrough of [`examples/support-triage-aml`](https://github.com/we-are-singula
 
 ## Walkthrough source
 
-### 1. Context registration & schemas (`src/ctx.ts`, `src/workflows/schemas.ts`)
+### 1. State & payload schemas (`src/workflows/state.ts`)
 
-```ts title="src/ctx.ts"
-import { defineContext, type InferContext } from "@we-are-singular/pipes"
-import type { Aml, AmlAdapter } from "./adapters/aml.js"
-
-/** One per-attempt AML session disposed when the step attempt ends. */
-export interface SupportTriageContext {
-  readonly aml: Aml
-  [Symbol.asyncDispose](): Promise<void>
-}
-
-export function createAmlContext(adapter: AmlAdapter) {
-  return defineContext((): SupportTriageContext => {
-    const aml = adapter.session()
-    return {
-      aml,
-      [Symbol.asyncDispose]: () => aml[Symbol.asyncDispose](),
-    }
-  })
-}
-
-declare module "@we-are-singular/pipes" {
-  interface PipeRegister {
-    ctx: InferContext<ReturnType<typeof createAmlContext>>
-  }
-}
-```
-
-```ts title="src/workflows/schemas.ts"
+```ts title="src/workflows/state.ts"
 import { z } from "zod"
 
 export const TriagePlan = z.object({
@@ -84,7 +57,7 @@ export const ReviewVerdict = z.object({
   feedback: z.string(),
 })
 
-export const Ticket = z.object({
+export const TriageState = z.object({
   ticketId: z.string(),
   subject: z.string().min(1, "A ticket needs a subject."),
   details: z.string().default(""),
@@ -96,17 +69,17 @@ export const Ticket = z.object({
   status: z.enum(["open", "drafting", "approved"]).default("open"),
 })
 
-export type Ticket = z.infer<typeof Ticket>
+export type TriageState = z.infer<typeof TriageState>
 ```
 
-### 2. Multi-file TSX steps & workflow (`src/workflows/steps.tsx`, `src/workflows/workflow.ts`)
+### 2. Multi-file TSX steps & workflow (`src/workflows/steps/{intake,draft,review}.tsx`, `src/workflows/triage.ts`)
 
-```tsx title="src/workflows/steps.tsx"
-import { defineStep, NonRetriableError } from "@we-are-singular/pipes"
-import { DraftAgent, IntakeAgent, ReviewAgent } from "../components/agents.js"
-import { ReviewVerdict, SpecialistHelp, TriagePlan, type Ticket } from "./schemas.js"
+```tsx title="src/workflows/steps/intake.tsx"
+import { defineStep } from "@we-are-singular/pipes"
+import { IntakeAgent } from "../../components/agents.js"
+import { TriagePlan, type TriageState } from "../state.js"
 
-const step = defineStep<Ticket>()
+const step = defineStep<TriageState>()
 
 export const intake = step({
   id: "intake",
@@ -119,7 +92,14 @@ export const intake = step({
     return next({ ...TriagePlan.parse(JSON.parse(text)), status: "drafting" })
   },
 })
+```
 
+```tsx title="src/workflows/steps/draft.tsx"
+import { defineStep, NonRetriableError } from "@we-are-singular/pipes"
+import { DraftAgent } from "../../components/agents.js"
+import { SpecialistHelp, type TriageState } from "../state.js"
+
+const step = defineStep<TriageState>()
 const PLACEHOLDER = /\[insert[^\]]*\]/i
 
 export const draft = step({
@@ -156,6 +136,14 @@ export const draft = step({
     return next({ draft: text })
   },
 })
+```
+
+```tsx title="src/workflows/steps/review.tsx"
+import { defineStep } from "@we-are-singular/pipes"
+import { ReviewAgent } from "../../components/agents.js"
+import { ReviewVerdict, type TriageState } from "../state.js"
+
+const step = defineStep<TriageState>()
 
 export const review = step({
   id: "review",
@@ -179,14 +167,16 @@ export const review = step({
 })
 ```
 
-```ts title="src/workflows/workflow.ts"
+```ts title="src/workflows/triage.ts"
 import { defineWorkflow } from "@we-are-singular/pipes"
-import { Ticket } from "./schemas.js"
-import { draft, intake, review } from "./steps.js"
+import { TriageState } from "./state.js"
+import { draft } from "./steps/draft.js"
+import { intake } from "./steps/intake.js"
+import { review } from "./steps/review.js"
 
 export const supportTriageWorkflow = defineWorkflow({
   id: "support-triage",
-  state: Ticket,
+  state: TriageState,
   maxTransitions: 12,
   steps: [intake, draft, review],
 })
@@ -243,14 +233,38 @@ export class AmlAdapter {
 }
 ```
 
-### 4. `PipeServer` wiring and CLI entrypoint (`src/server.ts` & `src/main.ts`)
+### 4. Context registration, `PipeServer` wiring, and CLI entrypoint (`src/server.ts` & `src/main.ts`)
 
 ```ts title="src/server.ts"
 import type { AgentProvider } from "@aml-jsx/sdk"
-import { PipeServer, type DatabaseConfig, type PipeLogger } from "@we-are-singular/pipes"
+import {
+  defineContext,
+  PipeServer,
+  type DatabaseConfig,
+  type InferContext,
+  type PipeLogger,
+  type RegisteredAppCtx,
+} from "@we-are-singular/pipes"
 import { AmlAdapter } from "./adapters/aml.js"
-import { createAmlContext, type SupportTriageContext } from "./ctx.js"
-import { supportTriageWorkflow } from "./workflows/workflow.js"
+import { supportTriageWorkflow } from "./workflows/triage.js"
+
+function createTriageContext(adapter: AmlAdapter) {
+  return defineContext(() => {
+    const aml = adapter.session()
+    return {
+      aml,
+      [Symbol.asyncDispose]: () => aml[Symbol.asyncDispose](),
+    }
+  })
+}
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<ReturnType<typeof createTriageContext>>
+  }
+}
+
+export type SupportTriageServer = PipeServer<RegisteredAppCtx, readonly [typeof supportTriageWorkflow]>
 
 export type SupportTriageOptions = {
   readonly database: DatabaseConfig
@@ -260,15 +274,13 @@ export type SupportTriageOptions = {
   | { readonly aml: AmlAdapter; readonly provider?: never }
 )
 
-export async function startSupportTriage(
-  options: SupportTriageOptions
-): Promise<PipeServer<SupportTriageContext, readonly [typeof supportTriageWorkflow]>> {
+export async function startSupportTriage(options: SupportTriageOptions): Promise<SupportTriageServer> {
   const adapter = options.aml ?? new AmlAdapter(options.provider)
   const server = new PipeServer({
     workflows: [supportTriageWorkflow],
-    ctx: createAmlContext(adapter),
     database: options.database,
     logger: options.logger,
+    ctx: createTriageContext(adapter),
   })
   await server.start()
   return server
@@ -280,6 +292,7 @@ export async function startSupportTriage(
 ```ts title="src/main.ts"
 import { fakeSupportProvider } from "./adapters/fake-provider.js"
 import { startSupportTriage } from "./server.js"
+import { supportTriageWorkflow } from "./workflows/triage.js"
 
 const [subject, details = ""] = process.argv.slice(2)
 if (!subject) {
@@ -289,9 +302,11 @@ if (!subject) {
 
 const server = await startSupportTriage({ provider: fakeSupportProvider(), database: { sqlite: ":memory:" } })
 
-const { run } = await server.client.trigger("support-triage", { state: { ticketId: "TKT-1", subject, details } })
+const { run } = await server.client.trigger(supportTriageWorkflow.id, {
+  state: { ticketId: "TKT-1", subject, details },
+})
 const current = await server.client.waitForRun(run.id, {
-  until: candidate => candidate.status === "waiting" || ["completed", "failed", "canceled"].includes(candidate.status),
+  until: r => r.status === "waiting" || r.status === "completed" || r.status === "failed" || r.status === "canceled",
 })
 
 console.info(`Run ${run.id} is ${current.status}${current.currentStep ? ` on "${current.currentStep}"` : ""}.`)
@@ -332,7 +347,7 @@ To resume a parked run stored in a persistent SQLite file (e.g. `database: { sql
 
 ```ts title="resume-ticket.ts"
 import { PipeClient } from "@we-are-singular/pipes"
-import { supportTriageWorkflow } from "./dist/workflows/workflow.js"
+import { supportTriageWorkflow } from "./dist/workflows/triage.js"
 
 const [runId, advice] = process.argv.slice(2)
 const client = await PipeClient.open({
@@ -350,7 +365,7 @@ try {
 ## Key takeaways
 
 <Steps>
-1. **Per-attempt session isolation.** [`PipeServer`](/docs/reference/pipe-server/) calls `ctx()` before every attempt (including retries and resumed waits) and awaits `ctx[Symbol.asyncDispose]()` on return, throw, or abort — clearing AML trace entries even on mid-flight cancels.
+1. **Per-attempt session isolation.** [`PipeServer`](/docs/reference/pipe-server/) resolves `defineContext()` before every attempt (including retries and resumed waits) and awaits `ctx[Symbol.asyncDispose]()` on return, throw, or abort — clearing AML trace entries even on mid-flight cancels.
 2. **Two independent loop bounds.** Returning [`retry()`](/docs/reference/directives/) in `draft` increments `attempt` within the current visit; after `maxAttempts: 2`, `onExhausted: { waitFor: "specialist_help" }` parks the run at zero worker slots. Returning [`goto("draft")`](/docs/reference/directives/) in `review` starts a new visit (resetting `attempt`), bounded by `maxVisits` and `maxTransitions: 12`.
 3. **Framework-agnostic metrics rollups.** `AmlAdapter` maps `TraceSummary` into numeric `counters` and an `aml.evaluate` span; `recordMetrics()` rolls counters up automatically onto [`run.metrics.counters`](/docs/reference/steps/#recording-metrics).
 4. **Live provider swap.** Pass a live AML `AgentProvider` and a durable SQLite or PostgreSQL [`DatabaseConfig`](/docs/reference/pipe-server/) with zero changes to `src/workflows/` or `src/components/`.
@@ -360,7 +375,7 @@ try {
 
 - **Worker-side vs. HTTP-edge signal validation.** `draft` validates `signalData` with `SpecialistHelp.safeParse(signalData)` and throws [`NonRetriableError`](/docs/reference/errors/) (`code: "invalid_specialist_help"`) before invoking `DraftAgent`. Declaring `signals: { specialist_help: SpecialistHelp }` on `defineWorkflow(...)` moves that check into Pipes' resume path — **still inside the worker**, where invalid payloads terminally fail the run with `signal_validation_failed`. Neither returns HTTP `400` at [`/v1/runs/:id/signal`](/docs/reference/http-endpoints/). Validate in a custom HTTP route before calling [`client.signal()`](/docs/reference/pipe-client/) when callers need HTTP `400` (see [Fastify + SQLite service](/docs/cookbook/fastify-sqlite/) or [Webhooks](/docs/cookbook/webhooks/)).
 - **Cancellation versus failure.** Forwarding `signal` into `runtime.evaluate(tree, { signal })` aborts the active agent on [`client.cancel(runId)`](/docs/reference/pipe-client/) and ends the run as `canceled` (`run.error === null`), not `failed`.
-- **Untrusted ticket inputs.** `state.subject` and `state.details` enter agent prompts. Keep approval decisions and state updates in TypeScript (`ReviewVerdict.parse(...)`, `PLACEHOLDER` check) and keep `Ticket` strictly plain JSON.
+- **Untrusted ticket inputs.** `state.subject` and `state.details` enter agent prompts. Keep approval decisions and state updates in TypeScript (`ReviewVerdict.parse(...)`, `PLACEHOLDER` check) and keep `TriageState` strictly plain JSON.
 
 <Aside type="note" title="Cost and token counters">
   AML's `TraceSummary` tracks turns, sessions, tool calls, and duration. Add provider token counts or billing to `telemetry` in `src/adapters/aml.ts` without modifying workflow steps.

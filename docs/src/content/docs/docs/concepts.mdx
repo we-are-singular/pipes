@@ -84,7 +84,7 @@ All three client modes share the exact [`PipeClient`](/docs/reference/pipe-clien
 | --- | --- | --- | --- |
 | **In-process** | `server.client` | Shares `PipeServer` pool & bus | Single-process apps and tests |
 | **Direct DB** | `await PipeClient.open({ workflows, database })` | `WorkflowDefinition[]` + DB connection (no worker loop) | Admin scripts, cron jobs, and internal backend services on the DB network |
-| **Remote HTTP** | `PipeClient.http<WorkerServer>({ baseUrl, token })` | Zero worker or DB imports (`import type` is erased at compile time) | Web frontends, edge functions, BFFs, and separate microservices |
+| **Remote HTTP** | `PipeClient.http<WorkerServer>({ baseUrl, token })` | Zero worker or DB imports (`import type` is erased at compile time) | SSR/BFF backends and server-side services (never browser bundles — see [Remote client & parity](/docs/remote-client/)) |
 
 ## Zero agent-framework coupling
 

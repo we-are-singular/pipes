@@ -5,7 +5,7 @@ description: Reference for defineContext, the three context lifecycles, PipeRegi
 
 import { Aside } from "@astrojs/starlight/components"
 
-Application context injects external dependencies — database pools, HTTP clients, SDKs, mailers, or AI providers — into workflow steps without putting non-serializable objects into durable workflow state. All symbols on this page are exported from `@we-are-singular/pipes`.
+Application context injects external dependencies — database pools, HTTP clients, SDKs, mailers, or AI providers — into workflow steps without putting non-serializable objects into durable workflow state. All public APIs and types on this page are exported from `@we-are-singular/pipes`.
 
 ## `defineContext`
 
@@ -51,7 +51,7 @@ export type PipeContextInput<TAppCtx extends object> =
   | ((info: PipeCtxInfo) => MaybePromise<TAppCtx | ((info: PipeCtxInfo) => MaybePromise<TAppCtx>)>)
 
 export interface PipeContextDefinition<TAppCtx extends object = Record<string, never>> {
-  readonly [PIPE_CONTEXT_BRAND]: true
+  // Tagged with an internal brand symbol (not exported).
   readonly resolve: PipeContextInput<TAppCtx>
 }
 
@@ -219,6 +219,8 @@ export const ctx = defineContext(({ runId, workflowId, stepId, externalKey, sign
 | `signal` | `AbortSignal` | Aborted on run cancel, step timeout, graceful shutdown, or lost worker lease. | Forbidden — throws `PipeError("definition_error")`. |
 | `logger` | `LoggerClass` | Step-scoped child logger bound to workflow, step, and run metadata. | Server-level `server.logger`. Safe to read and pass to shared pools. |
 
+The first one-time probe invocation passes `server.logger` on `logger` while detecting per-step vs. two-tier mode; use `step.run({ logger })` when you always need step-bound logs.
+
 ## Disposal with `Symbol.asyncDispose`
 
 Pipes manages resource cleanup using JavaScript's standard `[Symbol.asyncDispose]()` protocol. Disposal failures are caught and logged as warnings so cleanup errors never mask a step outcome or interrupt `server.stop()`.
@@ -286,11 +288,12 @@ Pipes guards against this automatically during initialization:
 3. If the factory returns a function (confirming two-tier mode) **and** accessed any per-step property, Pipes disposes the returned function (if it implements `[Symbol.asyncDispose]`), resets the probe state to unprobed, and throws [`PipeError`](/docs/reference/errors/#pipeerror) with `code: "definition_error"`.
 4. Step failure classification treats `PipeError` with `code: "definition_error"` as **non-retriable**, so the run fails immediately without retrying under `step.retryPolicy`.
 
-### Transient `ctx()` errors and retry classification
+### Transient `defineContext()` errors and retry classification
 
 Errors thrown inside a per-step factory, a two-tier outer setup, or a two-tier inner factory follow the active step's retry and abort rules rather than crashing the worker loop:
 
 - **Singleflight rejection is never cached:** If a two-tier outer setup throws a transient error (for example, a temporary connection error), Pipes resets the probe state back to unprobed. Concurrent step attempts waiting on that failed probe retry fresh with their own `PipeCtxInfo`, and later retries can succeed once the downstream dependency recovers.
 - **Step retry policy applies:** A plain `Error` thrown while acquiring `ctx` is classified through the active step's [`retryPolicy`](/docs/reference/steps/#stepretrypolicy). If `infraAttempt < retryPolicy.maximumAttempts`, Pipes schedules an `infra_retry` backoff; otherwise the run fails with `code: "uncaught_error"`.
-- **`NonRetriableError` fails immediately:** Throwing [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) inside `ctx()` bypasses `step.retryPolicy` and fails the run immediately with the error's `code`.
-- **Aborts and timeouts propagate cleanly:** If the step's `signal` aborts while awaiting an async `ctx()` factory, Pipes classifies the attempt identically to an abort inside `step.run()` (`shutdown` yields cleanly without consuming retries, `cancel` / `lease_lost` aborts without failing, and `timeout` classifies as `step_timeout` under `step.retryPolicy`).
+- **`NonRetriableError` fails immediately:** Throwing [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) inside a `defineContext()` factory bypasses `step.retryPolicy` and fails the run immediately with the error's `code`.
+- **Aborts and timeouts propagate cleanly:** If the step's `signal` aborts while awaiting an async `defineContext()` factory, Pipes classifies the attempt identically to an abort inside `step.run()` (`shutdown` yields cleanly without consuming retries, `cancel` / `lease_lost` aborts without failing, and `timeout` classifies as `step_timeout` under `step.retryPolicy`).
+- **Partial-resource cleanup:** A throwing factory owns cleaning up any partial resources it already acquired before throwing, because Pipes has no returned context object to dispose.

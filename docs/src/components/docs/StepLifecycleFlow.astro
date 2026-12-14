@@ -11,7 +11,7 @@
           <span class="sf-pill sf-pill--blue">01 · Run</span>
           <strong><code>step.run()</code></strong>
         </div>
-        <small>Receives frozen state, per-step <code>ctx()</code>, and directive helpers.</small>
+        <small>Receives frozen state, resolved <code>ctx</code>, and directive helpers.</small>
       </div>
 
       <div class="sf-branch-svg" aria-hidden="true">
@@ -86,7 +86,7 @@
 
   <div class="sf-finally">
     <span class="sf-pill sf-pill--neutral">finally</span>
-    <p>Disposes <code>ctx()[Symbol.asyncDispose]()</code> after every attempt.</p>
+    <p>Disposes <code>ctx[Symbol.asyncDispose]()</code> after every attempt.</p>
   </div>
 </figure>
 

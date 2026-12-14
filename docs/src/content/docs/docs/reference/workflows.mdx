@@ -86,7 +86,7 @@ Typos in jump targets are caught before deployment. In both Form A (`steps: [a, 
 - `waitFor(signal, { onTimeout: { goto: "target" } })`
 - Step-level `onExhausted: { goto: "target" }` and workflow-level `defaults.onExhausted: { goto: "target" }`
 
-If any literal target is missing from the workflow's `steps` list, `defineWorkflow` fails to compile with a TypeScript error identifying the unknown step ID (`["Unknown goto() target step(s):", "typo_step"]`). Duplicate step IDs, empty step lists, and unknown `onExhausted.goto` targets also throw `PipeError` (`code: "definition_error"`) at runtime.
+If any literal target is missing from the workflow's `steps` list, `defineWorkflow` fails to compile with a TypeScript error identifying the unknown step ID (`"Unknown goto() target step(s): typo_step"`). Let `defineStep()` infer each step's return type rather than annotating it with a widened `StepDefinition` so literal step IDs and `goto()` targets stay preserved for compile-time checking. Duplicate step IDs, empty step lists, and unknown `onExhausted.goto` targets also throw `PipeError` (`code: "definition_error"`) at runtime.
 
 ### `WorkflowOptions` and `WorkflowDefaults`
 
@@ -181,7 +181,7 @@ Pipes validates candidate state before and after Standard Schema validation and 
 | `bigint`, `function`, `symbol` values or Symbol property keys | Rejected (`state_not_serializable`). |
 | Class instances (`Date`, `Map`, `Set`, `RegExp`, `URL`, `Error`, custom classes) | Rejected (`state_not_serializable`). Store ISO strings or plain objects instead. |
 | Circular object or array references | Rejected (`state_not_serializable`). |
-| Non-plain root state | Rejected (`state_not_serializable`). Root state must be a plain object. |
+| Non-plain or array root state (`z.array(...)`) | Array root states (`z.array(...)`) are rejected at compile time by `defineWorkflow()`; non-plain root values are rejected at runtime (`state_not_serializable`). Root state must be a plain object. |
 | Own `"__proto__"` keys | Preserved via `Object.defineProperty` without mutating prototypes. |
 
 When a Standard Schema `.default()` or `.transform()` modifies state after a patch, Pipes reconciles the Immer diff against the validated state so replaying recorded [`TransitionRecord.patches`](/docs/reference/runs/#transitionrecord) reproduces the committed state. Schema failures throw `NonRetriableError` (`code: "state_validation_failed"`, `details: issues`). For how the deterministic reducer and replay loop work internally, see [How Pipes works internally](/docs/extending/architecture/).

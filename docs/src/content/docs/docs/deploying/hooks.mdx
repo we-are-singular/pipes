@@ -53,7 +53,7 @@ Every hook belongs to one of four lifecycle phases. See [Lifecycle hooks referen
 | | `workflow:complete` | `RunEvent` | After a transition commits terminal status `"completed"`. |
 | | `workflow:fail` | `RunEvent` (with `error`) | After a transition commits terminal status `"failed"`, or after an engine-level failure marks the run failed. |
 | | `workflow:cancel` | `RunEvent` | After `client.cancel()` durably cancels a run, and on a worker node that aborts an actively executing step. |
-| **Step (4)** | `step:before` | [`StepEvent`](/docs/reference/hooks/) (`runId`, `stepId`, `stepKey`, `visit`, `attempt`, `infraAttempt`) | After the step attempt row is recorded and before `ctx()` and `step.run()` execute. |
+| **Step (4)** | `step:before` | [`StepEvent`](/docs/reference/hooks/) (`runId`, `stepId`, `stepKey`, `visit`, `attempt`, `infraAttempt`) | After the step attempt row is recorded and before `defineContext()` resolves `ctx` and `step.run()` executes. |
 | | `step:after` | `StepEvent & { outcome }` | After a directive step outcome (`next`, `done`, `goto`, `retry`, `wait`, `sleep`) commits. |
 | | `step:error` | `StepEvent & { error }` | After a retriable infrastructure error (`infra_retry`) or fatal step failure commits. |
 | | `step:transition` | [`TransitionEvent`](/docs/reference/hooks/) | After any committed run transition (including signal resume, timeout, sleep, exhaustion, or completion). |

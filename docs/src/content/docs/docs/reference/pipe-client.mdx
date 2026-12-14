@@ -302,6 +302,8 @@ export interface PipeClient<
 }
 ```
 
+When multiple registered workflows declare the same signal name, `SignalPayloadFor` and `SignalOptionsFor` resolve to the union across those workflows.
+
 Here is a full lifecycle walkthrough showing inspection, triggering, querying, signaling, cancellation, and recovery on any `PipeClient`:
 
 ```ts

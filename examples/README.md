@@ -32,7 +32,7 @@ src/
 
 Augment `PipeRegister` once with `InferContext<...>` in your server/worker setup so `defineStep`, `defineWorkflow`, and `new PipeServer({ workflows, ctx })` infer your application `ctx` project-wide without explicit generics, and pass `typeof server` to `PipeClient.http<typeof server>({ baseUrl, token })` for end-to-end typed HTTP control-plane calls.
 
-In any example directory:
+From the repository root, run `npm install && npm run build` once before running any example. Then, in any example directory:
 
 ```sh
 npm install && npm run build

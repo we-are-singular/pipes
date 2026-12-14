@@ -172,7 +172,7 @@ import Fastify from "fastify"
 import { pipesFastifyPlugin } from "@we-are-singular/pipes/http/fastify"
 
 const app = Fastify()
-await app.register(pipesFastifyPlugin, { api, prefix: "/pipes" })
+await app.register(pipesFastifyPlugin(api, { prefix: "/pipes" }))
 ```
 
 | Export | Usage / Role |

@@ -2,7 +2,7 @@
 
 <img src="assets/logo.jpg" alt="Pipes logo" width="760" />
 
-Embeddable TypeScript durable workflow orchestrator with immutable Immer state, Standard Schema validation, bounded stage transitions, OpenWorkflow execution, and framework-agnostic HTTP control APIs. The core is 100% agent-framework-agnostic: plug in AML, Vercel AI SDK, OpenCode SDK, Playwright, or plain services through `defineContext()`.
+Embeddable TypeScript durable workflow orchestrator with immutable Immer state, Standard Schema validation, bounded step transitions, OpenWorkflow execution, and framework-agnostic HTTP control APIs. The core is 100% agent-framework-agnostic: plug in AML, Vercel AI SDK, OpenCode SDK, Playwright, or plain services through `defineContext()`.
 
 **Documentation:** [pipes.wearesingular.com](https://pipes.wearesingular.com) · **Changelog:** [Release notes](https://pipes.wearesingular.com/docs/changelog/) · **License:** MIT ([LICENSE](LICENSE)) · **Contributor guide:** [AGENTS.md](AGENTS.md)
 
@@ -13,7 +13,7 @@ Embeddable TypeScript durable workflow orchestrator with immutable Immer state, 
 - **Explicit control flow:** Steps return branded control directives (`next`, `done`, `goto`, `retry`, `waitFor`, `sleep`) or throw ordinary errors (`NonRetriableError` skips retries immediately).
 - **Generic telemetry:** `StepMetrics` records duration, additive numeric `counters`, `spans`, and `meta`; `RunMetrics` rolls up `durationMs`, `stepCount`, and `counters` without hardcoding AI fields.
 - **Durable execution (`src/runtime/`):** `PipeServer` runs workflows on OpenWorkflow over PostgreSQL or SQLite. Several servers can share one database, each run is handed to exactly one of them, and a cancel reaches the node executing it over `LISTEN`/`NOTIFY`. `defineContext()` wires static dependencies, per-step factories, or two-tier memoized server/step closures with `[Symbol.asyncDispose]` cleanup.
-- **A control plane apart (`src/http/`, `src/client/`):** `PipeApi` is a stateless Web Standard handler with fail-closed auth. Serve it from a `PipeServer`, from `node:http`, Fastify, Express, or Hono, and reach it from anywhere with `PipeClient.http<WorkerServer>()`, which shares the exact interface and error model of `server.client` and `PipeClient.open()`.
+- **A control plane apart (`src/http/`, `src/client/`):** `PipeApi` is a stateless Web Standard handler with fail-closed auth. Serve it from a `PipeServer`, from `node:http`, Fastify, Express, or Hono, and reach it from any server-side caller with `PipeClient.http<WorkerServer>()`, which shares the exact interface and error model of `server.client` and `PipeClient.open()`.
 
 ## Prerequisites
 
@@ -112,7 +112,7 @@ import type { WorkerServer } from "./server.ts"
 const api = server.api({ auth: { type: "bearer", token: process.env.PIPES_TOKEN } })
 await api.listen({ port: 3000 })
 
-// From any service or frontend: typed remote client with zero worker runtime imports.
+// From any server-side service or BFF: typed remote client with zero worker runtime imports.
 const client = PipeClient.http<WorkerServer>({
   baseUrl: "http://127.0.0.1:3000/v1",
   token: process.env.PIPES_TOKEN,
@@ -141,7 +141,7 @@ src/
 └── adapters/                    # External SDK wrappers, API gateways, and test fakes wired in ctx.ts
 ```
 
-Remote web apps and API gateways use `import type { WorkerServer } from "./server.ts"` with `PipeClient.http<WorkerServer>({ baseUrl, token })` so TypeScript erased `import type` preserves full end-to-end type safety without bundling worker dependencies.
+Server-side BFFs and API gateways use `import type { WorkerServer } from "./server.ts"` with `PipeClient.http<WorkerServer>({ baseUrl, token })` so TypeScript erased `import type` preserves full end-to-end type safety without bundling worker dependencies (see [Remote client & parity](https://pipes.wearesingular.com/docs/remote-client/)).
 
 ## Examples
 

@@ -21,7 +21,7 @@ import { Aside, Badge, Steps } from "@astrojs/starlight/components"
   implement (OpenCode session, timeoutMs: 10m) ──▶ finalize (done)
 ```
 
-Based on the coding-agent layer in [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps) (which combines OpenCode sessions with the [Vercel AI SDK](/docs/cookbook/vercel-ai/)).
+Adapted standalone recipe distilled from [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps). The snippets below focus solely on OpenCode SDK sessions with per-step `[Symbol.asyncDispose]()` cleanup; in the runnable example package, OpenCode is combined with the [Vercel AI SDK](/docs/cookbook/vercel-ai/) across `examples/ai-steps/src/adapters/sdks.ts`, `examples/ai-steps/src/workflows/inbox.ts`, and `examples/ai-steps/src/server.ts`.
 
 ## Goal
 
@@ -33,9 +33,9 @@ Based on the coding-agent layer in [`examples/ai-steps`](https://github.com/we-a
 ## Prerequisites
 
 - Node.js 26+ (`"type": "module"`), `@we-are-singular/pipes`, `@opencode-ai/sdk` (`^1.19.0`), and `zod` (`^4.0.0`).
-- A running OpenCode server for live runs (for example `http://127.0.0.1:4096`), or the offline `fake-opencode.ts` stub in [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps).
+- A running OpenCode server for live runs (for example `http://127.0.0.1:4096`), or the offline `src/adapters/fake-opencode.ts` stub in [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps).
 
-## Walkthrough source
+## Standalone recipe
 
 ### 1. Disposable OpenCode SDK adapter & two-tier context (`src/adapters/opencode.ts`)
 

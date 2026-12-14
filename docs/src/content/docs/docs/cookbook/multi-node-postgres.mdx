@@ -24,8 +24,8 @@ Walkthrough of [`examples/postgres-workers`](https://github.com/we-are-singular/
 
 ## Goal
 
-- Register `PublishContext` with [`defineContext()`](/docs/reference/context/) and `PipeRegister` in `src/ctx.ts`, and author `publishWorkflow` (`Publish`, `signals: { released: Release }`, [`concurrencyKey`](/docs/reference/workflows/)) with [`defineWorkflow()`](/docs/reference/workflows/) in `src/workflows/publish.ts`.
-- Run `src/api.ts` via [`PipeApi.open()`](/docs/reference/pipe-api/) importing only `publishWorkflow` (zero worker loop or `ctx` dependencies), and connect remote web or edge callers via [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) with TypeScript `import type`.
+- Author `publishWorkflow` (`Publish`, `signals: { released: Release }`, [`concurrencyKey`](/docs/reference/workflows/)) with [`defineWorkflow()`](/docs/reference/workflows/) in `src/workflows/publish.ts`, and register the per-step worker context with [`defineContext()`](/docs/reference/context/) and `PipeRegister` in `src/worker.ts`.
+- Run `src/api.ts` via [`PipeApi.open()`](/docs/reference/pipe-api/) importing only `publishWorkflow` (zero worker loop or `ctx` dependencies), and connect remote server-side callers via [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) with TypeScript `import type`.
 - Run N independent `src/worker.ts` replicas ([`PipeServer`](/docs/reference/pipe-server/) with `handleSignals: true`, exporting `export type WorkerServer = typeof server`), claiming steps exclusively and enforcing per-site `concurrencyKey` mutual exclusion across nodes.
 - Propagate [`client.cancel(runId)`](/docs/reference/pipe-client/) from API pods to active workers in milliseconds and recover automatically after `SIGKILL` once `worker.leaseDurationMs` expires.
 
@@ -37,58 +37,7 @@ Walkthrough of [`examples/postgres-workers`](https://github.com/we-are-singular/
 
 ## Walkthrough source
 
-### 1. Worker context (`src/ctx.ts`)
-
-```ts title="src/ctx.ts"
-import { defineContext, type InferContext } from "@we-are-singular/pipes"
-
-export interface PublishContext {
-  readonly node: string
-  readonly build: (
-    input: { readonly site: string; readonly commit: string; readonly durationMs: number },
-    signal: AbortSignal
-  ) => Promise<void>
-}
-
-export function createPublishContext(node: string, emit: (event: string, fields: object) => void) {
-  return defineContext(
-    (): PublishContext => ({
-      node,
-      build: ({ site, durationMs }, signal) =>
-        new Promise<void>((resolve, reject) => {
-          if (signal.aborted) {
-            emit("build aborted", { site })
-            reject(signal.reason)
-            return
-          }
-          const onAbort = (): void => {
-            clearTimeout(timer)
-            emit("build aborted", { site })
-            reject(signal.reason)
-          }
-          const timer = setTimeout(() => {
-            signal.removeEventListener("abort", onAbort)
-            if (signal.aborted) {
-              emit("build aborted", { site })
-              reject(signal.reason)
-              return
-            }
-            resolve()
-          }, durationMs)
-          signal.addEventListener("abort", onAbort, { once: true })
-        }),
-    })
-  )
-}
-
-declare module "@we-are-singular/pipes" {
-  interface PipeRegister {
-    ctx: InferContext<ReturnType<typeof createPublishContext>>
-  }
-}
-```
-
-### 2. Site-publish workflow (`src/workflows/publish.ts`)
+### 1. Site-publish workflow (`src/workflows/publish.ts`)
 
 ```ts title="src/workflows/publish.ts"
 import { defineWorkflow } from "@we-are-singular/pipes"
@@ -151,11 +100,11 @@ export const publishWorkflow = defineWorkflow({
 })
 ```
 
-### 3. Stateless HTTP control plane & remote client (`src/api.ts`, `src/client.ts`)
+### 2. Stateless HTTP control plane (`src/api.ts`)
 
 ```ts title="src/api.ts"
 import { PipeApi, type DatabaseConfig } from "@we-are-singular/pipes"
-import { publishWorkflow } from "./workflows/publish.ts"
+import { publishWorkflow } from "./workflows/publish.js"
 
 const url = process.env.DATABASE_URL
 if (!url) {
@@ -179,7 +128,7 @@ const database: DatabaseConfig = {
   namespace: process.env.PIPES_NAMESPACE,
 }
 
-// Imports `publishWorkflow` metadata only: zero worker loops or `src/ctx.ts` dependencies load here.
+// Imports `publishWorkflow` metadata only: zero worker loops or `ctx` dependencies load here.
 const api = await PipeApi.open({
   workflows: [publishWorkflow],
   database,
@@ -207,23 +156,63 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 }
 ```
 
-Remote web apps, CLIs, and edge workers can call `src/api.ts` with end-to-end types and **zero runtime worker or database imports** by referencing `WorkerServer` via `import type`:
+Server-side BFFs, CLIs, and separate services (such as `src/smoke.ts` in this example) can call `src/api.ts` with end-to-end types and **zero runtime worker or database imports** by referencing `WorkerServer` via `import type`:
 
-```ts title="src/client.ts"
+```ts title="remote-caller.ts (server-side caller snippet)"
 import { PipeClient } from "@we-are-singular/pipes"
-import type { WorkerServer } from "./worker.ts"
+import type { WorkerServer } from "./worker.js"
 
 export function createPublishHttpClient(baseUrl: string, token: string) {
   return PipeClient.http<WorkerServer>({ baseUrl, token })
 }
 ```
 
-### 4. Stateless worker replica (`src/worker.ts`)
+### 3. Stateless worker replica & context (`src/worker.ts`)
 
 ```ts title="src/worker.ts"
-import { PipeServer, type DatabaseConfig } from "@we-are-singular/pipes"
-import { createPublishContext } from "./ctx.ts"
-import { publishWorkflow } from "./workflows/publish.ts"
+import { defineContext, PipeServer, type DatabaseConfig, type InferContext } from "@we-are-singular/pipes"
+import { publishWorkflow } from "./workflows/publish.js"
+
+export interface BuildInput {
+  readonly site: string
+  readonly commit: string
+  readonly durationMs: number
+}
+
+function createWorkerContext(node: string, emit: (event: string, fields: object) => void) {
+  return defineContext(() => ({
+    node,
+    build: ({ site, durationMs }: BuildInput, signal: AbortSignal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          emit("build aborted", { site })
+          reject(signal.reason)
+          return
+        }
+        const onAbort = (): void => {
+          clearTimeout(timer)
+          emit("build aborted", { site })
+          reject(signal.reason)
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort)
+          if (signal.aborted) {
+            emit("build aborted", { site })
+            reject(signal.reason)
+            return
+          }
+          resolve()
+        }, durationMs)
+        signal.addEventListener("abort", onAbort, { once: true })
+      }),
+  }))
+}
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<ReturnType<typeof createWorkerContext>>
+  }
+}
 
 const url = process.env.DATABASE_URL
 if (!url) {
@@ -245,8 +234,8 @@ function emit(event: string, fields: object): void {
 
 const server = new PipeServer({
   workflows: [publishWorkflow],
-  ctx: createPublishContext(node, emit),
   database,
+  ctx: createWorkerContext(node, emit),
   worker: {
     concurrency: Number(process.env.PIPE_CONCURRENCY ?? 2),
     leaseDurationMs: Number(process.env.PIPE_LEASE_MS ?? 60_000),
@@ -331,7 +320,7 @@ ok  the API and the surviving worker stopped cleanly on SIGTERM
 ## Key takeaways
 
 <Steps>
-1. **Stateless API and zero-runtime-import HTTP client.** [`PipeApi.open()`](/docs/reference/pipe-api/) validates triggers and serves `/v1/*` with no worker loop or `ctx` instantiation ([`GET /v1/ready`](/docs/reference/http-endpoints/) returns `{ "status": "ready", "worker": null }`), while remote web and edge callers use [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) via `import type`.
+1. **Stateless API and zero-runtime-import HTTP client.** [`PipeApi.open()`](/docs/reference/pipe-api/) validates triggers and serves `/v1/*` with no worker loop or `ctx` instantiation ([`GET /v1/ready`](/docs/reference/http-endpoints/) returns `{ "status": "ready", "worker": null }`), while server-side BFFs, CLIs, and microservices use [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) via `import type`.
 2. **Exclusive claiming and cross-node locks.** Multiple [`PipeServer`](/docs/reference/pipe-server/) replicas share one schema so each step runs on one worker at a time. `concurrencyKey: state => state.site` serializes builds per site across nodes while other sites run in parallel, releasing the lock while parked on [`waitFor()`](/docs/reference/directives/) or [`sleep()`](/docs/reference/directives/).
 3. **Clean `AbortSignal` handling.** `ctx.build` checks `signal.aborted` immediately, registers `onAbort` with `{ once: true }`, removes it on resolve, and lets abort rejections propagate untouched so Pipes distinguishes cancel from graceful shutdown yield.
 4. **Instant cancel and crash takeover.** [`POST /v1/runs/:id/cancel`](/docs/reference/http-endpoints/) marks the run canceled in PostgreSQL and notifies workers immediately (falling back to `worker.cancelCheckMs` polling). After `SIGKILL`, a surviving replica takes over once `worker.leaseDurationMs` expires; on `SIGTERM`, `handleSignals: true` drains or yields active steps before re-raising `SIGTERM`.

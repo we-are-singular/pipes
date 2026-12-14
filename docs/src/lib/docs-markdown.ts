@@ -429,13 +429,13 @@ const architectureMapMarkdown = `
 const stepLifecycleFlowMarkdown = `
 **Step execution flow**
 
-- **Run (\`step.run()\`):** Receives frozen state, per-step \`ctx()\`, and directive helpers.
+- **Run (\`step.run()\`):** Receives frozen state, resolved \`ctx\`, and directive helpers.
 - **Directive:** Returns \`next()\`, \`done()\`, \`goto()\`, \`retry()\`, \`waitFor()\`, or \`sleep()\`.
 - **Decided (\`Value -> decide()\`):** Validates optional \`output\`, then maps to a directive.
 - **Direct (\`Patch / void\`):** Wraps returned patch or \`void\` as implicit \`next()\`.
 - **Validate & commit:** Applies Immer patch, validates \`workflow.state\`, commits frozen state.
 - **On error / timeout:** \`NonRetriableError\` or schema errors fail immediately; transient errors or \`timeoutMs\` retry via \`retryPolicy\`, then fail.
-- **\`finally\`:** Disposes \`ctx()[Symbol.asyncDispose]()\` after every attempt.
+- **\`finally\`:** Disposes \`ctx[Symbol.asyncDispose]()\` after every attempt.
 `
 
 const signalProtocolDiagramMarkdown = `

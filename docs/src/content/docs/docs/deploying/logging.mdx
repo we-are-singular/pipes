@@ -20,7 +20,7 @@ Omitting `logger` or passing plain `LoggerOptions` merges over `{ app: "pipes", 
 
 ## Immutable per-step child loggers
 
-Every `ctx({ logger })` and `step.run({ logger })` receives an immutable child logger derived from the server logger and scoped to that exact attempt:
+Every per-step `defineContext(({ logger }) => ...)` factory and `step.run({ logger })` receives an immutable child logger derived from the server logger and scoped to that exact attempt:
 
 | Log field | Value |
 | --- | --- |
@@ -106,7 +106,7 @@ const server = new PipeServer({
   <LinkCard
     title="Worker lifecycle & shutdown"
     href="/docs/deploying/worker-lifecycle/"
-    description="Graceful stop() ordering, shutdownMs vs terminationGracePeriodSeconds, and ctx() logging."
+    description="Graceful stop() ordering, shutdownMs vs terminationGracePeriodSeconds, and defineContext() logging."
   />
   <LinkCard
     title="Telemetry & metrics"

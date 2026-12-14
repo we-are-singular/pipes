@@ -6,7 +6,7 @@ export const siteMeta = {
   docsTitle: "Pipes Docs",
   title: "Pipes — Embeddable Durable Workflows in TypeScript",
   description:
-    "Embeddable TypeScript durable workflow orchestrator with immutable Immer state, Standard Schema validation, bounded stage transitions, OpenWorkflow execution, and framework-agnostic HTTP control APIs.",
+    "Embeddable TypeScript durable workflow orchestrator with immutable Immer state, Standard Schema validation, bounded step transitions, OpenWorkflow execution, and framework-agnostic HTTP control APIs.",
   packageName: "@we-are-singular/pipes",
   locale: "en_US",
   repository: "https://github.com/we-are-singular/pipes",

@@ -23,7 +23,7 @@ The [Vercel AI SDK](https://ai-sdk.dev/docs/introduction) (`ai`) is a unified Ty
     └─ needsFollowUp === false: done
 ```
 
-Based on the model-calling layer in [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps) (which also pairs `generateText` with the [OpenCode SDK](/docs/cookbook/opencode/)).
+Adapted standalone recipe distilled from [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps). The snippets below focus solely on the Vercel AI SDK; in the runnable example package, both the Vercel AI SDK and the [OpenCode SDK](/docs/cookbook/opencode/) are combined across `examples/ai-steps/src/adapters/sdks.ts`, `examples/ai-steps/src/workflows/inbox.ts`, and `examples/ai-steps/src/server.ts`.
 
 ## Goal
 
@@ -37,7 +37,7 @@ Based on the model-calling layer in [`examples/ai-steps`](https://github.com/we-
 - Node.js 26+ (`"type": "module"`), `@we-are-singular/pipes`, `ai` (`^7.1.0`), and `zod` (`^4.0.0`).
 - Any AI SDK provider package (for example `@ai-sdk/openai` or `@ai-sdk/anthropic`) for live runs, or `MockLanguageModelV4` from `ai/test` for offline tests.
 
-## Walkthrough source
+## Standalone recipe
 
 ### 1. Vercel AI SDK adapter & context (`src/adapters/vercel-ai.ts`)
 

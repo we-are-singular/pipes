@@ -2,7 +2,7 @@
 title: Pipes documentation
 description: Embeddable TypeScript durable workflow orchestrator with immutable JSON state, Standard Schema validation, race-free signals, and a stateless HTTP control plane.
 hero:
-  tagline: Durable TypeScript workflows with immutable JSON state, bounded stage transitions, race-free signals, and a stateless HTTP control plane.
+  tagline: Durable TypeScript workflows with immutable JSON state, bounded step transitions, race-free signals, and a stateless HTTP control plane.
   actions:
     - text: Quick Start
       link: ./getting-started/
@@ -14,7 +14,7 @@ hero:
 
 import ArchitectureMap from "../../../components/docs/ArchitectureMap.astro"
 
-`@we-are-singular/pipes` is an embeddable TypeScript durable workflow orchestrator for Node.js 26+. Model workflows as typed stages over immutable JSON state validated by any [Standard Schema v1](https://standardschema.dev/) library (Zod, Valibot, or ArkType). Each stage returns a [control directive](/docs/reference/directives/) (`next`, `done`, `goto`, `retry`, `waitFor`, or `sleep`), and [`PipeServer`](/docs/reference/pipe-server/) executes runs durably on SQLite or PostgreSQL.
+`@we-are-singular/pipes` is an embeddable TypeScript durable workflow orchestrator for Node.js 26+. Model workflows as typed steps over immutable JSON state validated by any [Standard Schema v1](https://standardschema.dev/) library (Zod, Valibot, or ArkType). Each step returns a [control directive](/docs/reference/directives/) (`next`, `done`, `goto`, `retry`, `waitFor`, or `sleep`), and [`PipeServer`](/docs/reference/pipe-server/) executes runs durably on SQLite or PostgreSQL.
 
 Pipes stays framework-agnostic: wire AI SDKs, agent runtimes, browsers, or HTTP services once through [`defineContext()`](/docs/reference/context/) with static, per-step, or two-tier memoized lifecycles and automatic `[Symbol.asyncDispose]` cleanup.
 
@@ -37,8 +37,12 @@ export const reviewWorkflow = defineWorkflow({
   state: z.object({ doc: z.string(), approved: z.boolean().default(false) }),
   steps: ({ step }) => [
     step("check", {
-      run: async ({ state, ctx, done, waitFor }) =>
-        (await ctx.review(state.doc)) ? done({ approved: true }) : waitFor("manual_override"),
+      run: async ({ state, ctx, signalName, done, waitFor }) => {
+        if (signalName !== "manual_override" && !(await ctx.review(state.doc))) {
+          return waitFor("manual_override")
+        }
+        return done({ approved: true })
+      },
     }),
   ],
 })

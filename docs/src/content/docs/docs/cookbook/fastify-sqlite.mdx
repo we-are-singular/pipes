@@ -31,7 +31,7 @@ Walkthrough of [`examples/fastify-sqlite`](https://github.com/we-are-singular/pi
 
 ## Goal
 
-- Register `ClaimContext` project-wide with [`defineContext()`](/docs/reference/context/) and `PipeRegister` in `src/ctx.ts`, forwarding nested gateway cleanup via `[Symbol.asyncDispose]`.
+- Register the per-step claim context project-wide with [`defineContext()`](/docs/reference/context/) and `PipeRegister` in `src/server.ts`, forwarding nested gateway cleanup via `[Symbol.asyncDispose]`.
 - Define the `Claim` workflow, `signals: { manager_decision: Decision }`, and per-employee [`concurrencyKey`](/docs/reference/workflows/) in one file (`src/workflows/claim.ts`) with [`defineWorkflow()`](/docs/reference/workflows/).
 - Combine auto-approval shortcuts ([`goto("pay")`](/docs/reference/directives/)), human waits ([`waitFor("manager_decision")`](/docs/reference/directives/)), Immer draft patches, bounded payment [`retry()`](/docs/reference/directives/) (`maxAttempts: 3` -> `onExhausted: { waitFor: "payment_resumed" }`), and [`NonRetriableError`](/docs/reference/errors/) failures.
 - Strip derived fields on `POST /claims` (`Claim.omit(...)`), validate decisions at the HTTP edge for `400` responses, map [`PipeError`](/docs/reference/errors/) to HTTP error envelopes, and mount [`pipesFastifyPlugin`](/docs/adapters/fastify/) alongside domain routes.
@@ -44,50 +44,12 @@ Walkthrough of [`examples/fastify-sqlite`](https://github.com/we-are-singular/pi
 
 ## Walkthrough source
 
-### 1. Application context (`src/ctx.ts`)
-
-```ts title="src/ctx.ts"
-import { defineContext, type InferContext } from "@we-are-singular/pipes"
-import type { PaymentGateway, PaymentSession } from "./adapters/gateway.ts"
-
-export interface ClaimContext {
-  readonly payments: PaymentSession
-  readonly notify: (email: string, message: string) => Promise<void>
-  [Symbol.asyncDispose](): Promise<void>
-}
-
-const deliverToLog: ClaimContext["notify"] = async (email, message) => {
-  process.stdout.write(`to: ${email}\n${message}\n\n`)
-}
-
-export function createClaimContext(options: {
-  readonly gateway: PaymentGateway
-  readonly deliver?: ClaimContext["notify"]
-}) {
-  return defineContext((): ClaimContext => {
-    const payments = options.gateway.session()
-    return {
-      payments,
-      notify: options.deliver ?? deliverToLog,
-      // Forward nested session teardown onto the top-level context object.
-      [Symbol.asyncDispose]: async () => payments.close(),
-    }
-  })
-}
-
-declare module "@we-are-singular/pipes" {
-  interface PipeRegister {
-    ctx: InferContext<ReturnType<typeof createClaimContext>>
-  }
-}
-```
-
-### 2. Expense-claim workflow (`src/workflows/claim.ts`)
+### 1. Expense-claim workflow (`src/workflows/claim.ts`)
 
 ```ts title="src/workflows/claim.ts"
 import { defineWorkflow, NonRetriableError } from "@we-are-singular/pipes"
 import { z } from "zod"
-import { PaymentDeclined } from "../adapters/gateway.ts"
+import { PaymentDeclined } from "../adapters/gateway.js"
 
 /** Payload for `waitFor("manager_decision")` and `POST /claims/:id/decisions`. */
 export const Decision = z.object({
@@ -202,27 +164,60 @@ export const claimWorkflow = defineWorkflow({
 
 For approval SLAs, reminders, or escalation instead of the default 14-day `"fail"` timeout on `approve`, pass `{ timeoutMs, onTimeout }` to [`waitFor()`](/docs/reference/directives/) — see [Delays & SLA timeouts](/docs/cookbook/delays-and-timeouts/).
 
-### 3. Fastify app and embedded `PipeServer` (`src/server.ts`)
+### 2. Context registration, Fastify app, and embedded `PipeServer` (`src/server.ts`)
 
 ```ts title="src/server.ts"
 import Fastify, { type FastifyInstance, type FastifyReply } from "fastify"
-import { PipeError, PipeServer, type DatabaseConfig, type PipeLogger } from "@we-are-singular/pipes"
+import {
+  defineContext,
+  PipeError,
+  PipeServer,
+  type DatabaseConfig,
+  type InferContext,
+  type PipeLogger,
+  type RegisteredAppCtx,
+} from "@we-are-singular/pipes"
 import { pipesFastifyPlugin } from "@we-are-singular/pipes/http/fastify"
-import { PaymentGateway } from "./adapters/gateway.ts"
-import { createClaimContext, type ClaimContext } from "./ctx.ts"
-import { Claim, claimWorkflow, Decision } from "./workflows/claim.ts"
+import { PaymentGateway } from "./adapters/gateway.js"
+import { Claim, claimWorkflow, Decision } from "./workflows/claim.js"
+
+export type NotifyFn = (email: string, message: string) => Promise<void>
+
+const deliverToLog: NotifyFn = async (email, message) => {
+  process.stdout.write(`to: ${email}\n${message}\n\n`)
+}
+
+function createClaimContext(gateway: PaymentGateway, deliver: NotifyFn = deliverToLog) {
+  return defineContext(() => {
+    const payments = gateway.session()
+    return {
+      payments,
+      notify: deliver,
+      // Forward nested session teardown onto the top-level context object.
+      [Symbol.asyncDispose]: async () => payments.close(),
+    }
+  })
+}
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<ReturnType<typeof createClaimContext>>
+  }
+}
 
 export interface AppOptions {
   readonly database: DatabaseConfig
   readonly token: string
   readonly gateway: PaymentGateway
-  readonly deliver?: ClaimContext["notify"]
+  readonly deliver?: NotifyFn
   readonly logger?: PipeLogger
 }
 
+export type ClaimServer = PipeServer<RegisteredAppCtx, readonly [typeof claimWorkflow]>
+
 export interface ExpenseApp {
   readonly app: FastifyInstance
-  readonly server: PipeServer<ClaimContext, readonly [typeof claimWorkflow]>
+  readonly server: ClaimServer
   close(): Promise<void>
 }
 
@@ -241,9 +236,9 @@ type IdParams = { readonly Params: { readonly id: string } }
 export async function startApp(options: AppOptions): Promise<ExpenseApp> {
   const server = new PipeServer({
     workflows: [claimWorkflow],
-    ctx: createClaimContext(options),
     database: options.database,
     logger: options.logger,
+    ctx: createClaimContext(options.gateway, options.deliver),
   })
   await server.start()
 
@@ -252,7 +247,7 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
 
   async function runOf(id: string) {
     // `listRuns` returns newest-first, so retried claims resolve to the latest attempt automatically.
-    const page = await client.listRuns({ workflowId: "expense-claim", externalKey: id })
+    const page = await client.listRuns({ workflowId: claimWorkflow.id, externalKey: id })
     return page.data[0] ?? null
   }
 
@@ -263,7 +258,7 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
         return reply.code(400).send({ error: { code: "invalid_claim", message: parsed.error.issues[0]?.message } })
       }
       try {
-        const { run, created } = await client.trigger("expense-claim", {
+        const { run, created } = await client.trigger(claimWorkflow.id, {
           state: parsed.data,
           externalKey: parsed.data.id,
           idempotencyKey: `claim:${parsed.data.id}`,
@@ -279,7 +274,7 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
       if (!run) {
         return reply.code(404).send({ error: { code: "claim_not_found", message: `No claim "${request.params.id}".` } })
       }
-      return reply.send(Claim.parse(run.state))
+      return reply.send(run.state)
     })
 
     app.post<IdParams>("/claims/:id/decisions", async (request, reply) => {
@@ -321,7 +316,7 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
 }
 ```
 
-### 4. Process entrypoint (`src/main.ts`)
+### 3. Process entrypoint (`src/main.ts`)
 
 `src/main.ts` boots `startApp()` with `.pipes/claims.db` (or `PIPES_DATABASE`), binds Fastify, and refuses non-loopback `HOST` bindings unless `PIPES_TOKEN` is set (full `SIGINT`/`SIGTERM` wiring in [`src/main.ts`](https://github.com/we-are-singular/pipes/blob/main/examples/fastify-sqlite/src/main.ts)):
 

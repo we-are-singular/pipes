@@ -59,7 +59,7 @@ Three layered limits guarantee every `retry()` and `goto()` cycle terminates:
 | --- | --- | --- | --- | --- |
 | **`maxAttempts`** | Step or `workflow.defaults` | `3` | Semantic attempts (`1..maxAttempts`) within one visit | Applies step's `onExhausted` (`attempts_exhausted`) |
 | **`maxVisits`** | Step or `workflow.defaults` | `5` | Total entries into `targetStep` (including self-`goto`) | Applies `targetStep`'s `onExhausted` (`cycle_limit_exceeded`) |
-| **`maxTransitions`** | Workflow | `25` (max `300`) | Total state-changing transitions across the run | **Always fails** with [`cycle_limit_exceeded`](/docs/reference/errors/) (hard cap) |
+| **`maxTransitions`** | Workflow | `25` (max `300`) | Total committed transitions across the run (patched or not) | **Always fails** with [`cycle_limit_exceeded`](/docs/reference/errors/) (hard cap) |
 
 ### Configuring `onExhausted`
 

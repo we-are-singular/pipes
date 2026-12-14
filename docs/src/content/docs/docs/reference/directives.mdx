@@ -227,7 +227,7 @@ Run creation initializes `transitionSeq = 0` (`outcome: "created"`). Every subse
 | `onExhausted: { waitFor }` | `waiting` | unchanged | unchanged | unchanged | unchanged | `+1` | cleared |
 | `onExhausted: { goto }` | `running` | `prev + 1` (on `target`) | `1` | `1` | `+1` | `+1` | cleared |
 | `failed` (non-retriable error, exhausted `retryPolicy`, invalid directive/signal) | `failed` | unchanged | unchanged | unchanged | unchanged | `+1` | cleared |
-| `aborted` (run canceled or worker lease lost during step) | `canceled` (cancel) or unchanged (lease loss) | unchanged | unchanged | unchanged | unchanged | no step transition (`cancel()` commits `+1`) | cleared (cancel) / preserved (resume) |
+| `aborted` (run canceled or worker lease lost during step) | `canceled` (cancel) or unchanged (lease loss) | unchanged | unchanged | unchanged | unchanged | unchanged (`cancel()` updates `PipeRun.status` / `finishedAt` and emits `"workflow:cancel"` without appending a `pipes_transitions` row) | cleared (cancel) / preserved (resume) |
 
 ### Key invariants
 
