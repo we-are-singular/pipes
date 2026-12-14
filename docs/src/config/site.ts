@@ -18,9 +18,9 @@ export const siteMeta = {
   image: {
     path: "og.jpg",
     type: "image/jpeg",
-    width: 1024,
-    height: 512,
-    alt: "Pipes — glossy emerald warp-pipe with red stem beside bold PIPES lettering on warm paper.",
+    width: 1280,
+    height: 640,
+    alt: "Pipes — Durable workflows in TypeScript, with the Pipes logo, npm install @we-are-singular/pipes, and pipes.wearesingular.com.",
   },
 } as const
 
