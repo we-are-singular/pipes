@@ -74,7 +74,7 @@ While parked, `run.status` is `"waiting"`, `run.waiting` holds [`WaitInfo`](/doc
 
 ## Declarative cross-node signal schemas
 
-Declare signal schemas statically on [`defineWorkflow({ signals })`](/docs/reference/workflows/) or [`defineStep({ signals })`](/docs/reference/steps/):
+Declare signal schemas statically on [`defineWorkflow({ signals })`](/docs/reference/workflows/) or [`defineStep({ signals })`](/docs/reference/steps/). Both workflow-level and step-level schemas feed [`PipeClient.signal()`](/docs/reference/pipe-client/) and [`InferSignalPayload`](/docs/reference/pipe-client/#type-inference-helpers) compile-time typing automatically:
 
 ```ts
 import { defineWorkflow } from "@we-are-singular/pipes"
@@ -244,12 +244,40 @@ const awaitApproval = step({
 })
 ```
 
-When sending multiple reminders across repeated `onTimeout: "retry"` cycles (where `visit` stays unchanged and `attempt` resets to `1`), combine `timedOutSignal` with a reminder counter patched onto `state` via `waitFor(name, { patch })`.
+To **retry a wait once and fail (or escalate) on the second timeout** without synthetic state flags, arm `onTimeout: "retry"` on the first wait and `onTimeout: "fail"` (or `onTimeout: { goto: "escalate" }`) when `timedOutSignal` is set:
 
-### Persisting a timeout note before completing or failing
+```ts
+const awaitApproval = step({
+  id: "await_approval",
+  signals: { approval: ManagerDecision },
+  run: ({ signalName, signalData, timedOutSignal, waitFor, next, done }) => {
+    if (signalName === "approval") {
+      const decision = signalData as ManagerDecision
+      return decision.approved ? next({ approved: true }) : done({ approved: false })
+    }
 
-- **Complete early with a note:** Return `done(patch)` directly when `timedOutSignal` is set (as in `awaitApproval` above) to commit the note and finish with `status: "completed"`.
-- **Fail the run with a persisted note:** Throwing [`NonRetriableError`](/docs/reference/errors/) directly commits no `StatePatch`. To end in `status: "failed"` with a custom error code *and* keep a timeout note in `run.state`, commit the patch in one transition before throwing—either jump via `goto("timeout_failed", { patch })` into a terminal step that throws `NonRetriableError`, or use a two-attempt `retry({ patch })` pattern inside the same step:
+    if (timedOutSignal === "approval") {
+      // First window timed out: park one final time and fail (or `{ goto: "escalate" }`) if it times out again.
+      return waitFor("approval", {
+        timeoutMs: 24 * 60 * 60 * 1000,
+        onTimeout: "fail",
+      })
+    }
+
+    return waitFor("approval", {
+      timeoutMs: 24 * 60 * 60 * 1000,
+      onTimeout: "retry",
+    })
+  },
+})
+```
+
+When sending three or more reminders across repeated `onTimeout: "retry"` cycles (where `visit` stays unchanged and `attempt` resets to `1`), combine `timedOutSignal` with a reminder counter patched onto `state` via `waitFor(name, { patch })`.
+
+### Persisting a timeout note before failing on timeout #1
+
+- **Complete early with a note:** Return `done(patch)` directly when `timedOutSignal` is set (as in the first `awaitApproval` example above) to commit the note and finish with `status: "completed"`.
+- **Fail on the first timeout with a persisted note:** Throwing [`NonRetriableError`](/docs/reference/errors/) directly commits no `StatePatch`. To end in `status: "failed"` on the **first** timeout with a custom error code *and* keep a timeout note in `run.state`, commit the patch in one transition before throwing—either jump via `goto("timeout_failed", { patch })` into a terminal step that throws `NonRetriableError`, or use a two-attempt `retry({ patch })` hop inside the same step (note: `retry()` advances immediately to `attempt = 2` without parking for a second wait):
 
 ```ts
 import { NonRetriableError } from "@we-are-singular/pipes"
@@ -284,7 +312,7 @@ const cooldown = step({
 })
 ```
 
-- `sleep()` commits `patch`, sets `run.status = "sleeping"`, frees the worker slot and any entity lock, and advances to the **next** step (or completes after the final step).
+- `sleep()` commits `patch`, sets `run.status = "sleeping"`, frees the worker slot and any entity lock, and advances to the **next** step (or completes after the final step). In `client.listSteps()`, that attempt row permanently keeps `status: "sleeping"` and `directive: "sleep"` even after the timer elapses and the run advances or completes.
 - To pause and re-run the **same** step, use [`retry({ delayMs })`](/docs/reference/directives/).
 - [`client.cancel(runId)`](/docs/reference/pipe-client/) cancels a `waiting` or `sleeping` run immediately; future signals reject with `410 run_finished` and expired timers do nothing.
 

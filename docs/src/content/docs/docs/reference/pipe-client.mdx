@@ -211,21 +211,24 @@ Every [`PipeClient`](#pipeclient-interface) method maps directly to an [HTTP `/v
 
 ## Type inference helpers
 
-When building domain wrapper functions, RPC endpoints, or service classes around `PipeClient` or `PipeClient.http<WorkerServer>()`, use `InferWorkflowStateInput`, `InferWorkflowState`, and `InferSignalPayload` to derive exact workflow types from an erased `import type` without importing runtime workflow modules or Zod schemas.
+When building domain wrapper functions, RPC endpoints, or service classes around `PipeClient` or `PipeClient.http<WorkerServer>()`, use the `Infer*` helpers to derive exact workflow, signal, and option types from an erased `import type` without importing runtime workflow modules or Zod schemas.
 
 Each helper accepts the same `TSource` shapes as [`ExtractWorkflows<TSource>`](#extractworkflowstsource-type-extraction) (`typeof server`, `typeof api`, `TestPipeServer`, `PipeClient`, a workflow tuple, or a single workflow definition):
 
 - `InferWorkflowStateInput<TSource, TId>` resolves the trigger input state shape (`StandardSchemaV1.InferInput` of `workflow.state`).
 - `InferWorkflowState<TSource, TId>` resolves the frozen [`DeepReadonly`](/docs/reference/runs/#piperun) state snapshot shape returned on `PipeRun["state"]`.
-- `InferSignalPayload<TSource, TSignal>` resolves the input payload type for a declared signal (or `unknown` for undeclared/ad-hoc signals).
+- `InferSignalPayload<TSource, TSignal>` resolves the input payload type for a declared signal from either `defineWorkflow({ signals })` or `defineStep({ signals })` (or `unknown` for undeclared/ad-hoc signals).
+- `InferSignalOptions<TSource>` resolves the narrowed `SignalOptions` (`patch` and `goto` step union) accepted by `client.signal(..., options)`.
+- `InferRetryOptions<TSource>` resolves the narrowed `RetryOptions` (`patch` and `startAt` step union) accepted by `client.retry(runId, options)`.
 
 ```ts
 import {
   PipeClient,
+  type InferRetryOptions,
+  type InferSignalOptions,
   type InferSignalPayload,
   type InferWorkflowState,
   type InferWorkflowStateInput,
-  type SignalOptions,
 } from "@we-are-singular/pipes"
 import type { WorkerServer } from "./server.ts"
 
@@ -247,8 +250,16 @@ export async function startOrder(input: OrderInput, idempotencyKey: string): Pro
   return run.state
 }
 
-export async function approveOrder(runId: string, decision: ApprovalDecision, options?: SignalOptions) {
+export async function approveOrder(
+  runId: string,
+  decision: ApprovalDecision,
+  options?: InferSignalOptions<WorkerServer>
+) {
   return client.signal(runId, "approval", decision, options)
+}
+
+export async function retryOrder(runId: string, options?: InferRetryOptions<WorkerServer>) {
+  return client.retry(runId, options)
 }
 ```
 
@@ -358,7 +369,7 @@ const final = await client.waitForRun(retried.id, { timeoutMs: 30_000 })
 
 ## Option and return types
 
-All option, return, and parameterized helper types (`TriggerOptions`, `TriggerResult`, `SignalOptions`, `SignalReceipt`, `RetryOptions`, `WaitForRunOptions`, `WorkflowInfo`, `WorkflowDetail`, `WorkflowRunCounts`, `WorkflowIdArg`, `TriggerOptionsFor`, `RunForWorkflow`, `ListRunsFilterFor`, `SignalPayloadFor`, `SignalOptionsFor`, `RetryOptionsFor`, and `ExtractWorkflows`) are exported from `@we-are-singular/pipes`.
+All option, return, and parameterized helper types (`TriggerOptions`, `TriggerResult`, `SignalOptions`, `SignalReceipt`, `RetryOptions`, `WaitForRunOptions`, `WorkflowInfo`, `WorkflowDetail`, `WorkflowRunCounts`, `WorkflowIdArg`, `TriggerOptionsFor`, `RunForWorkflow`, `ListRunsFilterFor`, `SignalPayloadFor`, `SignalOptionsFor`, `RetryOptionsFor`, `ExtractWorkflows`, `InferWorkflowStateInput`, `InferWorkflowState`, `InferSignalPayload`, `InferSignalOptions`, and `InferRetryOptions`) are exported from `@we-are-singular/pipes`.
 
 ### `trigger()` options and `TriggerResult`
 

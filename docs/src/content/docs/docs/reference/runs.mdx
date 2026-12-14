@@ -131,10 +131,10 @@ for (const attempt of attempts) {
 | `id`, `runId`, `stepId` | `string` | Unique attempt row ID, owning run ID, and step ID. |
 | `stepKey` | `string` | Deterministic execution key encoding `(stepId, visit, attempt, waitEpoch, infraAttempt)` — unique across every replay and retry in a run. |
 | `visit` | `number` | 1-based count of how many times the workflow has entered `stepId` (increments on `goto` or loop re-entry). |
-| `attempt` | `number` | 1-based semantic attempt counter incremented by explicit `retry()` directives or `onTimeout: "retry"`. |
+| `attempt` | `number` | 1-based semantic attempt counter incremented by explicit `retry()` directives (`onTimeout: "retry"` resets `attempt` to `1`). |
 | `infraAttempt` | `number` | 1-based infrastructure retry counter incremented when a thrown error is retried via [`step.retryPolicy`](/docs/reference/steps/#stepretrypolicy). |
 | `waitEpoch` | `number` | 0-based counter incremented each time this step resumes from a `waitFor()` signal on the same visit and attempt. |
-| `status` | `"running" \| "succeeded" \| "waiting" \| "sleeping" \| "failed" \| "canceled"` | Final (or in-flight `"running"`) execution state of this attempt row. |
+| `status` | `"running" \| "succeeded" \| "waiting" \| "sleeping" \| "failed" \| "canceled"` | Final (or in-flight `"running"`) outcome of this attempt row. Attempts that park on `waitFor()` or `sleep()` permanently keep `"waiting"` or `"sleeping"` (including a final step that returns `sleep()` before the run reaches `"completed"`). |
 | `directive` | `"next" \| "done" \| "goto" \| "retry" \| "wait" \| "sleep" \| null` | Directive returned by the step handler, or `null` if the attempt failed, canceled, or is still running. |
 | `output` | `unknown` | Serialized step result payload stored for debugging and inspection. |
 | `metrics` | `StepMetrics \| null` | Per-attempt timing, additive `counters`, `spans`, and `meta` recorded via [`metrics`](/docs/reference/steps/#recording-metrics), or `null`. |

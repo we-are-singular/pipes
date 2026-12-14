@@ -219,7 +219,7 @@ export const ctx = defineContext(({ runId, workflowId, stepId, externalKey, sign
 | `signal` | `AbortSignal` | Aborted on run cancel, step timeout, graceful shutdown, or lost worker lease. | Forbidden — throws `PipeError("definition_error")`. |
 | `logger` | `LoggerClass` | Step-scoped child logger bound to workflow, step, and run metadata. | Server-level `server.logger`. Safe to read and pass to shared pools. |
 
-The first one-time probe invocation passes `server.logger` on `logger` while detecting per-step vs. two-tier mode; use `step.run({ logger })` when you always need step-bound logs.
+The first one-time probe invocation passes `server.logger` on `logger` while detecting per-step vs. two-tier mode; use `step.run({ logger })` when you always need step-bound logs. When typing helper factories for outer-tier setup (for example, `createPool: (info: { logger: PipeCtxInfo["logger"] }) => ...`), reference `PipeCtxInfo["logger"]`.
 
 ## Disposal with `Symbol.asyncDispose`
 
@@ -250,7 +250,7 @@ export const ctx = defineContext(async ({ runId, signal }) => {
 })
 ```
 
-- **Two-tier outer cleanup:** Attach `[Symbol.asyncDispose]()` directly to the returned inner factory function using `Object.assign`. Under strict TypeScript, `Object.assign` preserves the inner factory's call signature and inferred `TAppCtx` while letting `PipeServer.stop()` release shared outer resources cleanly:
+- **Two-tier outer cleanup:** Attach `[Symbol.asyncDispose]()` directly to the returned inner factory function using `Object.assign`. Under strict TypeScript, `Object.assign` preserves the inner factory's call signature and inferred `TAppCtx`, and explicit `defineContext<MyAppCtx>(...)` accepts optional `[Symbol.asyncDispose]()` on returned objects without requiring `[Symbol.asyncDispose]` on `MyAppCtx` itself:
 
 ```ts
 import { type PipeCtxInfo, defineContext } from "@we-are-singular/pipes"

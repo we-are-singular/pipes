@@ -96,7 +96,7 @@ export class PipeServer<
 
 ## Context wiring
 
-Pass `ctx` to `new PipeServer({ workflows, ctx })` to inject runtime clients, database pools, mailers, or AI SDK wrappers into every step's `ctx` argument. When your codebase augments `PipeRegister` with a non-empty `context` type, TypeScript requires `ctx` on `PipeServerOptions` so workers cannot boot with missing dependencies.
+Pass `ctx` to `new PipeServer({ workflows, ctx })` to inject runtime clients, database pools, mailers, or AI SDK wrappers into every step's `ctx` argument. When your codebase augments `PipeRegister` with a non-empty `ctx` type, TypeScript requires `ctx` on `PipeServerOptions` so workers cannot boot with missing dependencies.
 
 `PipeServer` supports all three [`defineContext()`](/docs/reference/context/) lifecycle shapes and manages their `[Symbol.asyncDispose]()` cleanup automatically:
 

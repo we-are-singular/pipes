@@ -141,6 +141,7 @@ export const releasePipeline = defineWorkflow({
 
 - **Semantic `retry()`:** Step runs cleanly, inspects its result, and returns `retry({ note, patch, delayMs })`. Commits `patch`, increments `attempt` (bounded by `maxAttempts`), resets `infraAttempt = 1`, and escalates via `onExhausted`.
 - **Infrastructure `step.retryPolicy`:** Step throws an uncaught error. Never patches state, increments `infraAttempt` up to `maximumAttempts` (default `1`), and fails the run directly when exhausted without triggering `onExhausted`.
+- **Attempt status on `waitFor()` and `sleep()`:** Each `StepAttemptRecord` in `client.listSteps()` permanently records the directive returned by that attempt (`status: "waiting"` for `waitFor()`, `status: "sleeping"` for `sleep()`), even after a signal wakes the step or a final-step `sleep()` finishes and the run reaches `"completed"`.
 
 See [Errors & retries](/docs/errors-and-retries/) for the full failure and backoff model.
 

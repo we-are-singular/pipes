@@ -86,7 +86,20 @@ Typos in jump targets are caught before deployment. In both Form A (`steps: [a, 
 - `waitFor(signal, { onTimeout: { goto: "target" } })`
 - Step-level `onExhausted: { goto: "target" }` and workflow-level `defaults.onExhausted: { goto: "target" }`
 
-If any literal target is missing from the workflow's `steps` list, `defineWorkflow` fails to compile with a TypeScript error identifying the unknown step ID (`"Unknown goto() target step(s): typo_step"`). Let `defineStep()` infer each step's return type rather than annotating it with a widened `StepDefinition` so literal step IDs and `goto()` targets stay preserved for compile-time checking. Duplicate step IDs, empty step lists, and unknown `onExhausted.goto` targets also throw `PipeError` (`code: "definition_error"`) at runtime.
+If any literal target is missing from the workflow's `steps` list, `defineWorkflow` fails to compile with a TypeScript error identifying the unknown step ID (`"Unknown goto() target step(s): typo_step"`) reported on the `defineWorkflow({` call expression:
+
+```ts
+// @ts-expect-error Unknown goto() target step(s): typo_step
+defineWorkflow({
+  id: "bad-goto",
+  state: OrderState,
+  steps: ({ step }) => [
+    step("start", { run: ({ goto }) => goto("typo_step") }),
+  ],
+})
+```
+
+Let `defineStep()` infer each step's return type rather than annotating it with a widened `StepDefinition` so literal step IDs and `goto()` targets stay preserved for compile-time checking. Duplicate step IDs, empty step lists, and unknown `onExhausted.goto` targets also throw `PipeError` (`code: "definition_error"`) at runtime.
 
 ### `WorkflowOptions` and `WorkflowDefaults`
 
