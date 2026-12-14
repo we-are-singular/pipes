@@ -10,36 +10,47 @@ const blueprintParts = [
     label: "Context",
     href: withBase("docs/reference/context/"),
     code: `const ctx = defineContext(() => ({
-  charge: stripe.charge,
+  mailer: new Mailer(),
 }))`,
   },
   {
     id: "step",
     label: "Step",
     href: withBase("docs/reference/steps/"),
-    code: `const approve = defineStep<Order>()({
-  id: "approve",
-  run: ({ signalName, waitFor, next }) =>
-    signalName ? next({ approved: true }) : waitFor("approval"),
+    code: `const sendWelcome = defineStep<{ email: string; msg: string; sent: boolean }>()({
+  id: "send-email",
+  run: async ({ state, ctx, done }) => {
+    await ctx.mailer.send(state.email, state.msg)
+    return done({ sent: true })
+  },
 })`,
   },
   {
     id: "wf",
     label: "Workflow",
     href: withBase("docs/reference/workflows/"),
-    code: `const orders = defineWorkflow({
-  id: "orders",
-  state: OrderSchema,
-  steps: [approve, charge],
+    code: `const welcome = defineWorkflow({
+  id: "welcome",
+  state: z.object({
+    email: z.email(),
+    msg: z.string(),
+    sent: z.boolean().default(false),
+  }),
+  steps: [sendWelcome],
 })`,
   },
   {
     id: "run",
     label: "Run",
     href: withBase("docs/reference/pipe-server/"),
-    code: `const server = new PipeServer({ workflows: [orders], ctx })
+    code: `// start the server
+const server = new PipeServer({ workflows: [welcome], ctx })
 await server.start()
-await server.client.trigger("orders", { state: { id: "ord_1" } })`,
+
+// trigger the workflow with a new msg
+await server.client.trigger("welcome", {
+  state: { email: "ada@acme.io", msg: "Welcome!" },
+})`,
   },
 ] as const
 
