@@ -14,7 +14,7 @@ export type DeepReadonly<T> = T extends (...args: unknown[]) => unknown
       : T
 
 /** Update workflow state via shallow partial object or Immer mutable draft recipe. */
-export type StatePatch<TState extends Record<string, unknown>> =
+export type StatePatch<TState extends object = Record<string, unknown>> =
   | Partial<TState>
   | ((draft: Draft<TState>) => void | TState)
 
@@ -85,10 +85,7 @@ export interface RunMetrics {
 }
 
 /** Single workflow run record returned by `PipeClient` and `GET /v1/runs/:runId`. */
-export interface PipeRun<
-  TState extends Record<string, unknown> = Record<string, unknown>,
-  TStepId extends string = string,
-> {
+export interface PipeRun<TState extends object = Record<string, unknown>, TStepId extends string = string> {
   readonly id: string
   readonly workflowId: string
   readonly workflowVersion: string
@@ -205,10 +202,7 @@ export type ResolvedDirective<TStepId extends string = string> =
  * Internal JSON-serializable outcome crossing OpenWorkflow's `step.run` memoization boundary.
  * Contains zero JS Symbols and zero functions (patches are applied and validated inside the step).
  */
-export type DurableStepOutcome<
-  TState extends Record<string, unknown> = Record<string, unknown>,
-  TStepId extends string = string,
-> =
+export type DurableStepOutcome<TState extends object = Record<string, unknown>, TStepId extends string = string> =
   | {
       readonly kind: "directive"
       readonly directive: ResolvedDirective<TStepId>

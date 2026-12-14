@@ -39,7 +39,7 @@ function hasOwnProtoKey(node: unknown, seen = new Set<object>()): boolean {
  * Recursively verify that a state object can survive JSON/JSONB round-trips without silent
  * coercion, and return a normalized copy stripped of `undefined` object keys.
  */
-export function assertJsonSerializable<T extends Record<string, unknown>>(value: T, rootPath = "$"): T {
+export function assertJsonSerializable<T extends object>(value: T, rootPath = "$"): T {
   // Track only the active ancestor stack so aliased non-circular references succeed while real cycles fail.
   const ancestors = new Set<object>()
 
@@ -150,7 +150,7 @@ function reconcileDraft(draft: Record<string, unknown>, target: Record<string, u
 }
 
 /** Validate and deeply freeze initial workflow input into canonical immutable JSON state. */
-export async function validateInitialState<TState extends Record<string, unknown>>(
+export async function validateInitialState<TState extends object>(
   schema: StandardSchemaV1<unknown, TState>,
   input: unknown
 ): Promise<DeepReadonly<TState>> {
@@ -166,7 +166,7 @@ export async function validateInitialState<TState extends Record<string, unknown
   return freeze(assertJsonSerializable(validated), true) as DeepReadonly<TState>
 }
 
-export interface AppliedStatePatch<TState extends Record<string, unknown>> {
+export interface AppliedStatePatch<TState extends object> {
   readonly state: DeepReadonly<TState>
   readonly patches: readonly ImmerPatch[]
 }
@@ -176,7 +176,7 @@ export interface AppliedStatePatch<TState extends Record<string, unknown>> {
  * and guarantee that `applyPatches(currentState, patches)` deep-equals the returned `state` even
  * when the schema applies `.default()` or `.transform()`.
  */
-export async function applyStatePatch<TState extends Record<string, unknown>>(params: {
+export async function applyStatePatch<TState extends object>(params: {
   readonly currentState: DeepReadonly<TState>
   readonly patch: StatePatch<TState> | undefined
   readonly schema: StandardSchemaV1<unknown, TState>
@@ -209,9 +209,10 @@ export async function applyStatePatch<TState extends Record<string, unknown>>(pa
       })
     } else {
       ;[candidate, immerPatches] = produceWithPatches(currentState as TState, (draft: Draft<TState>) => {
+        const target = draft as unknown as Record<string, unknown>
         for (const [key, value] of Object.entries(patch)) {
-          if (value === undefined) delete (draft as Record<string, unknown>)[key]
-          else (draft as Record<string, unknown>)[key] = value
+          if (value === undefined) delete target[key]
+          else target[key] = value
         }
       })
     }
@@ -234,7 +235,7 @@ export async function applyStatePatch<TState extends Record<string, unknown>>(pa
   const [reconciled, reconciledPatches] = produceWithPatches(currentState as TState, (draft: Draft<TState>) => {
     // Fall back to a root replacement when `__proto__` keys are present because Immer drafts disallow them.
     if (hasOwnProtoKey(normalized) || hasOwnProtoKey(currentState)) return normalized as Draft<TState>
-    reconcileDraft(draft, normalized)
+    reconcileDraft(draft as unknown as Record<string, unknown>, normalized as unknown as Record<string, unknown>)
   })
   return { state: freeze(reconciled, true) as DeepReadonly<TState>, patches: reconciledPatches }
 }

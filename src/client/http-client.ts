@@ -1,9 +1,11 @@
 import { PipeError } from "../core/errors.js"
 import type { PipeRun, StepAttemptRecord, TransitionRecord } from "../core/types.js"
+import type { AnyWorkflowDefinition } from "../core/workflow.js"
 import {
   DEFAULT_WAIT_RUN_TIMEOUT_MS,
   pollUntilFinished,
   runWaitTimeoutError,
+  type ExtractWorkflows,
   type PipeClient,
   type RetryOptions,
   type SignalOptions,
@@ -101,18 +103,12 @@ async function toPipeError(
 }
 
 /**
- * A `PipeClient` that talks to a `PipeApi` over HTTP. It has the same methods, the same results, and the
- * same `PipeError` codes and statuses as the in-process client, so code written against `PipeClient`
- * runs unchanged against a remote deployment.
- *
- * @example
- * ```ts
- * const client = createHttpPipeClient({ baseUrl: "http://127.0.0.1:3000/v1", token: process.env.PIPES_TOKEN })
- * const { run } = await client.trigger("order-flow", { state: { orderId: 42 } })
- * await client.waitForRun(run.id)
- * ```
+ * Build a `PipeClient` that talks to a `PipeApi` over HTTP. Exposed publicly via `PipeClient.http<TSource>(options)`.
  */
-export function createHttpPipeClient(options: HttpPipeClientOptions): PipeClient {
+// oxlint-disable-next-line typescript/no-explicit-any
+export function buildHttpPipeClient<TSource = readonly AnyWorkflowDefinition<any>[]>(
+  options: HttpPipeClientOptions
+): PipeClient<ExtractWorkflows<TSource>> {
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS
   if (!Number.isFinite(defaultTimeoutMs) || defaultTimeoutMs < 0) {
     throw new PipeError("timeoutMs must be a non-negative finite number.", {
@@ -191,7 +187,7 @@ export function createHttpPipeClient(options: HttpPipeClientOptions): PipeClient
     return (await request<{ data: WorkflowDetail }>("GET", `/workflows/${segment(workflowId)}`)).body.data
   }
 
-  return {
+  const untyped: PipeClient = {
     async listWorkflows() {
       return (await request<{ data: WorkflowInfo[] }>("GET", "/workflows")).body.data
     },
@@ -286,4 +282,6 @@ export function createHttpPipeClient(options: HttpPipeClientOptions): PipeClient
       }, wait)
     },
   }
+
+  return untyped as unknown as PipeClient<ExtractWorkflows<TSource>>
 }

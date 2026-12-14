@@ -2,8 +2,8 @@ import type { LoggerClass } from "@we-are-singular/logger"
 import { Hono } from "hono"
 import { createServer, type Server as HttpServer } from "node:http"
 import { getErrorMessage, PipeError } from "../core/errors.js"
-import type { AnyWorkflowSpec } from "../core/workflow.js"
-import { openPipeClient, type OwnedPipeClient, type PipeClient } from "../runtime/client.js"
+import type { AnyWorkflowDefinition } from "../core/workflow.js"
+import { PipeClient, type OwnedPipeClient } from "../runtime/client.js"
 import type { DatabaseConfig } from "../runtime/database.js"
 import type { PipeHooks } from "../runtime/hooks.js"
 import { resolveLogger, type PipeLogger } from "../runtime/logger.js"
@@ -28,16 +28,22 @@ export interface PipeApiOptions extends PipeApiAuthOptions {
 }
 
 /** Everything the API needs once a client already exists, as it does inside a running `PipeServer`. */
-export interface PipeApiDeps extends PipeApiOptions {
-  readonly client: PipeClient
+export interface PipeApiDeps<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWorkflows extends readonly AnyWorkflowDefinition<any>[] = readonly AnyWorkflowDefinition<any>[],
+> extends PipeApiOptions {
+  readonly client: PipeClient<TWorkflows>
   /** Answers `/ready`. Defaults to reporting no worker. */
   readonly ready?: () => Promise<Readiness>
 }
 
 /** An API that opens a database connection of its own. It starts no worker. */
-export interface StandalonePipeApiOptions extends PipeApiOptions {
-  /** Specs of the workflows this API may trigger, signal, and retry. No step code is needed. */
-  readonly workflows: readonly AnyWorkflowSpec[]
+export interface StandalonePipeApiOptions<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWorkflows extends readonly AnyWorkflowDefinition<any>[] = readonly AnyWorkflowDefinition<any>[],
+> extends PipeApiOptions {
+  /** Definitions of the workflows this API may trigger, signal, and retry. */
+  readonly workflows: TWorkflows
   readonly database?: DatabaseConfig
   readonly uniqueExternalKey?: boolean
   readonly hooks?: Partial<PipeHooks>
@@ -60,7 +66,7 @@ export interface PipeApiListenOptions extends PipeApiOptions, PipeApiBindOptions
 export interface PipeApiAddress {
   readonly host: string
   readonly port: number
-  /** `http://<host>:<port><basePath>`, ready to hand to `createHttpPipeClient`. */
+  /** `http://<host>:<port><basePath>`, ready to hand to `PipeClient.http`. */
   readonly url: string
 }
 
@@ -94,26 +100,30 @@ function formatUrlHost(host: string): string {
 /**
  * The HTTP control plane: a stateless Web Standard handler over a `PipeClient`.
  *
- * It carries no worker and no step code, so it runs wherever a `PipeServer` does not: a web server, a
- * serverless function, a separate process scaled on its own. Every route maps onto one `PipeClient`
+ * It carries no worker and executes no steps, so it runs wherever a `PipeServer` does not: a web server,
+ * a serverless function, a separate process scaled on its own. Every route maps onto one `PipeClient`
  * method, and every failure leaves as `{ error: { code, message, details? } }`.
  *
  * Construction is fail-closed: without `auth`, or an explicit `allowUnauthenticated: true`, it throws.
  */
-export class PipeApi implements FetchHandler {
-  readonly client: PipeClient
+export class PipeApi<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  const TWorkflows extends readonly AnyWorkflowDefinition<any>[] = readonly AnyWorkflowDefinition<any>[],
+> implements FetchHandler {
+  readonly client: PipeClient<TWorkflows>
   /** Path prefix in front of every route. */
   readonly basePath: string
   readonly #app: Hono
   readonly #authenticate: Authenticator
   readonly #logger: LoggerClass
-  #owned: OwnedPipeClient | null = null
+  // oxlint-disable-next-line typescript/no-explicit-any
+  #owned: OwnedPipeClient<any> | null = null
   #http: HttpServer | null = null
   #address: PipeApiAddress | null = null
   #closePromise: Promise<void> | null = null
 
   /** Wrap a client you already hold, such as a running server's. */
-  constructor(deps: PipeApiDeps) {
+  constructor(deps: PipeApiDeps<TWorkflows>) {
     // Fail-closed: this throws unless authentication is configured or explicitly waived.
     this.#authenticate = resolveAuth(deps)
     const maxBodyBytes = resolveMaxBodyBytes(deps.maxBodyBytes)
@@ -121,7 +131,7 @@ export class PipeApi implements FetchHandler {
     this.basePath = normalizeBasePath(deps.basePath)
     this.#logger = resolveLogger(deps.logger)
     const routes = createPipeRouter({
-      client: deps.client,
+      client: deps.client as unknown as PipeClient,
       maxBodyBytes,
       logger: this.#logger,
       ready: deps.ready ?? (async (): Promise<Readiness> => ({ worker: null })),
@@ -151,11 +161,14 @@ export class PipeApi implements FetchHandler {
   }
 
   /** Open a database connection and serve the API on it, without a worker. Call `close()` when done. */
-  static async open(options: StandalonePipeApiOptions): Promise<PipeApi> {
+  // oxlint-disable-next-line typescript/no-explicit-any
+  static async open<const TWorkflows extends readonly AnyWorkflowDefinition<any>[]>(
+    options: StandalonePipeApiOptions<TWorkflows>
+  ): Promise<PipeApi<TWorkflows>> {
     // Refuse invalid auth or body-limit configuration before anything is opened.
     resolveAuth(options)
     resolveMaxBodyBytes(options.maxBodyBytes)
-    const owned = await openPipeClient({
+    const owned = await PipeClient.open({
       workflows: options.workflows,
       database: options.database,
       uniqueExternalKey: options.uniqueExternalKey,
@@ -163,7 +176,7 @@ export class PipeApi implements FetchHandler {
       hooks: options.hooks,
     })
     try {
-      const api = new PipeApi({
+      const api = new PipeApi<TWorkflows>({
         ...options,
         client: owned,
         ready: async () => {

@@ -1,12 +1,13 @@
-import { describe, expect, it } from "vitest"
+import type { StandardSchemaV1 } from "@standard-schema/spec"
+import { describe, expect, expectTypeOf, it } from "vitest"
 import { z } from "zod"
 import { MAX_WAIT_TIMEOUT_MS, createStepHelpers } from "../../src/core/directives.js"
 import { getErrorMessage } from "../../src/core/errors.js"
 import {
   NonRetriableError,
   PipeError,
-  createPipes,
-  definePipeWorkflowSpec,
+  PipeServer,
+  defineContext,
   defineStep,
   defineWorkflow,
   isNonRetriableError,
@@ -20,27 +21,44 @@ const ContentState = z.object({
   notes: z.array(z.string()).default([]),
 })
 
+type ContentStateOut = z.infer<typeof ContentState>
+
+/** Plain TypeScript interface (no implicit index signature) verifying `TState extends object`. */
+interface TicketInterfaceState {
+  readonly ticketId: string
+  readonly draft?: string
+  readonly approved: boolean
+}
+
+const TicketInterfaceSchema: StandardSchemaV1<TicketInterfaceState, TicketInterfaceState> = {
+  "~standard": {
+    version: 1,
+    vendor: "test",
+    validate(value) {
+      return { value: value as TicketInterfaceState }
+    },
+  },
+}
+
 interface TestCtx {
   readonly review: (draft: string) => Promise<{ verdict: "approve" | "revise"; reason: string }>
 }
 
-describe("core/workflow & core/step", () => {
-  it("supports createPipes<TAppCtx>() -> workflow.step() -> workflow.build() with full inference", () => {
-    const pipes = createPipes<TestCtx>()
-    const contentPipeline = pipes.workflow({
-      id: "content-pipeline",
-      version: "2",
-      state: ContentState,
-      steps: ["research", "write", "review"] as const,
-      maxTransitions: 15,
-    })
+describe("core/workflow & core/step (v2)", () => {
+  it("supports multi-file 0-arg defineStep<TState, TAppCtx>() + defineWorkflow({ steps: [...] }) with full inference", () => {
+    const step = defineStep<ContentStateOut, TestCtx>()
 
-    const research = contentPipeline.step("research", {
+    const research = step({
+      id: "research",
       label: "Research",
-      run: ({ next }) => next({ draft: "Initial notes" }),
+      run: ({ stepId, next }) => {
+        expectTypeOf(stepId).toEqualTypeOf<"research">()
+        return next({ draft: "Initial notes" })
+      },
     })
 
-    const write = contentPipeline.step("write", {
+    const write = step({
+      id: "write",
       maxAttempts: 3,
       onExhausted: { waitFor: "editor_help" },
       run: ({ state, next }) =>
@@ -49,13 +67,18 @@ describe("core/workflow & core/step", () => {
         }),
     })
 
-    const review = contentPipeline.step("review", {
+    const review = step({
+      id: "review",
       maxVisits: 4,
       onExhausted: { goto: "write" },
-      run: async ({ state, ctx }) => ctx.review(state.draft ?? ""),
+      run: async ({ state, ctx, goto }) => {
+        if (!state.articleId) return goto("research")
+        return ctx.review(state.draft ?? "")
+      },
       decide: ({ output, next, goto }) => {
-        const verdict: "approve" | "revise" = output.verdict
-        if (verdict === "revise") {
+        // Branded directives returned from `run()` are stripped from `decide`'s `output`.
+        expectTypeOf(output).toEqualTypeOf<{ verdict: "approve" | "revise"; reason: string }>()
+        if (output.verdict === "revise") {
           return goto("write", {
             note: output.reason,
             patch: draft => {
@@ -67,10 +90,19 @@ describe("core/workflow & core/step", () => {
       },
     })
 
-    const built = contentPipeline.build([research, write, review])
+    const built = defineWorkflow({
+      id: "content-pipeline",
+      version: "2",
+      state: ContentState,
+      maxTransitions: 15,
+      steps: [research, write, review],
+    })
+
     expect(built.id).toBe("content-pipeline")
+    expectTypeOf(built.id).toEqualTypeOf<"content-pipeline">()
     expect(built.version).toBe("2")
     expect(built.steps).toEqual(["research", "write", "review"])
+    expectTypeOf(built.steps).toEqualTypeOf<readonly ["research", "write", "review"]>()
 
     const graph = built.toGraph()
     expect(graph.steps.map(s => s.id)).toEqual(["research", "write", "review"])
@@ -81,98 +113,330 @@ describe("core/workflow & core/step", () => {
     ])
   })
 
-  it("supports inline defineStep + defineWorkflow for both root and createPipes()", () => {
+  it("supports plain TypeScript interface state types without index-signature errors", () => {
+    const step = defineStep<TicketInterfaceState>()
+    const intake = step({
+      id: "intake",
+      run: ({ state, next }) => next({ draft: `Help for ${state.ticketId}` }),
+    })
+    const finish = step({
+      id: "finish",
+      run: ({ done }) => done({ approved: true }),
+    })
+
+    const wf = defineWorkflow({
+      id: "ticket-interface-wf",
+      state: TicketInterfaceSchema,
+      concurrencyKey: state => `ticket:${state.ticketId}`,
+      steps: [intake, finish],
+    })
+
+    expect(wf.steps).toEqual(["intake", "finish"])
+  })
+
+  it("supports 1-arg defineStep (with state schema or stateless) and inline defineWorkflow({ steps: ({ step }) => [...] })", () => {
     const stepA = defineStep({
       id: "step-a",
       state: ContentState,
-      run: ({ next }) => next({ draft: "hello" }),
+      run: ({ state, next }) => next({ draft: `hello:${state.articleId}` }),
     })
     const stepB = defineStep({
       id: "step-b",
       state: ContentState,
       output: z.object({ ok: z.boolean() }),
       run: () => ({ ok: true }),
-      decide: ({ output, done }) => done({ approved: output.ok }),
+      decide: ({ output, next }) => next({ approved: output.ok }),
+    })
+    const ping = defineStep({
+      id: "ping",
+      run: ({ done }) => done(),
     })
 
-    const wf = defineWorkflow({ id: "inline-wf", state: ContentState, steps: [stepA, stepB] })
-    expect(wf.steps).toEqual(["step-a", "step-b"])
-    expect(wf.stepMap["step-a"]).toBeDefined()
-    expect(wf.stepMap["step-b"]).toBeDefined()
-
-    const pipes = createPipes<TestCtx>()
-    const ctxStep = pipes.defineStep({
-      id: "ctx-step",
+    const arrayWf = defineWorkflow({
+      id: "array-wf",
       state: ContentState,
-      run: async ({ state, ctx }) => ctx.review(state.draft ?? ""),
-      decide: ({ output, done }) => done({ approved: output.verdict === "approve" }),
+      steps: [stepA, stepB, ping],
     })
-    const ctxWf = pipes.defineWorkflow({ id: "ctx-wf", state: ContentState, steps: [ctxStep] })
-    expect(ctxWf.steps).toEqual(["ctx-step"])
+    expect(arrayWf.steps).toEqual(["step-a", "step-b", "ping"])
+    expect(arrayWf.stepMap["step-a"]).toBeDefined()
+    expect(arrayWf.stepMap["step-b"]).toBeDefined()
+    expect(arrayWf.stepMap.ping).toBeDefined()
+
+    const inlineWf = defineWorkflow({
+      id: "inline-callback-wf",
+      state: ContentState,
+      steps: ({ step }) => [
+        step("draft", {
+          run: ({ state, next }) => next({ draft: `Help for ${state.articleId}` }),
+        }),
+        step("annotate-sync", {
+          run: () => draft => {
+            draft.notes.push("sync-recipe")
+          },
+        }),
+        step("annotate-async", {
+          run: async () => draft => {
+            draft.notes.push("async-recipe")
+          },
+        }),
+        step("review", {
+          run: ({ state }) => ({ ok: Boolean(state.draft) }),
+          decide: ({ output, next, goto }) => (output.ok ? next({ approved: true }) : goto("draft")),
+        }),
+      ],
+    })
+    expect(inlineWf.steps).toEqual(["draft", "annotate-sync", "annotate-async", "review"])
+    expectTypeOf(inlineWf.steps).toEqualTypeOf<readonly ["draft", "annotate-sync", "annotate-async", "review"]>()
+
+    // Direct steps also contextually type sync/async Immer draft recipes in 0-arg and 1-arg defineStep forms.
+    const boundStep = defineStep<ContentStateOut>()
+    const boundSyncDraft = boundStep({
+      id: "bound-sync-draft",
+      run: () => draft => {
+        expectTypeOf(draft.notes).toEqualTypeOf<string[]>()
+        draft.notes.push("bound-sync")
+      },
+    })
+    const boundAsyncDraft = boundStep({
+      id: "bound-async-draft",
+      run: async () => draft => {
+        expectTypeOf(draft.approved).toEqualTypeOf<boolean>()
+        draft.approved = true
+      },
+    })
+    const schemaDirectDraft = defineStep({
+      id: "schema-direct-draft",
+      state: ContentState,
+      run: () => draft => {
+        expectTypeOf(draft.articleId).toEqualTypeOf<string>()
+        draft.draft = "from-recipe"
+      },
+    })
+    expect([boundSyncDraft.id, boundAsyncDraft.id, schemaDirectDraft.id]).toEqual([
+      "bound-sync-draft",
+      "bound-async-draft",
+      "schema-direct-draft",
+    ])
+  })
+
+  it("enforces compile-time goto() targets across run, decide, waitFor.onTimeout, and onExhausted in both workflow forms", () => {
+    const step = defineStep<ContentStateOut>()
+    const okDraft = step({ id: "draft", run: ({ next }) => next() })
+
+    // Dynamic `string` goto cannot be statically narrowed and is permitted at compile time (validated by reducer at runtime).
+    const asDynamicString = (value: string): string => value
+    const dynamicTarget = asDynamicString("draft")
+    const dynamicStep = step({ id: "dyn", run: ({ goto }) => goto(dynamicTarget) })
+    const dynamicWf = defineWorkflow({ id: "dyn-wf", state: ContentState, steps: [okDraft, dynamicStep] })
+    expect(dynamicWf.steps).toEqual(["draft", "dyn"])
+
+    const checkCompileErrors = () => {
+      const badRunGoto = step({ id: "bad-run", run: ({ goto }) => goto("missing-run") })
+      defineWorkflow({
+        id: "err-1",
+        state: ContentState,
+        // @ts-expect-error unknown literal goto target in step.run()
+        steps: [okDraft, badRunGoto],
+      })
+
+      const badDecideGoto = step({
+        id: "bad-decide",
+        run: () => ({ ok: false }),
+        decide: ({ output, next, goto }) => (output.ok ? next() : goto("missing-decide")),
+      })
+      defineWorkflow({
+        id: "err-2",
+        state: ContentState,
+        // @ts-expect-error unknown literal goto target in step.decide()
+        steps: [okDraft, badDecideGoto],
+      })
+
+      const badWaitGoto = step({
+        id: "bad-wait",
+        run: ({ waitFor }) => waitFor("sig", { onTimeout: { goto: "missing-wait" } }),
+      })
+      defineWorkflow({
+        id: "err-3",
+        state: ContentState,
+        // @ts-expect-error unknown literal goto target in waitFor onTimeout.goto
+        steps: [okDraft, badWaitGoto],
+      })
+
+      const badExhaustedStep = step({
+        id: "bad-exhausted",
+        onExhausted: { goto: "missing-exhausted" },
+        run: ({ next }) => next(),
+      })
+      defineWorkflow({
+        id: "err-4",
+        state: ContentState,
+        // @ts-expect-error unknown literal goto target in step.onExhausted.goto
+        steps: [okDraft, badExhaustedStep],
+      })
+
+      defineWorkflow({
+        id: "err-5",
+        state: ContentState,
+        defaults: { onExhausted: { goto: "missing-default" } },
+        // @ts-expect-error unknown literal goto target in defaults.onExhausted.goto
+        steps: [okDraft],
+      })
+
+      defineWorkflow({
+        id: "err-6",
+        state: ContentState,
+        // @ts-expect-error unknown literal goto target in inline callback step.run()
+        steps: ({ step: s }) => [
+          s("draft", { run: ({ next }) => next() }),
+          s("review", { run: ({ goto }) => goto("typo-inline") }),
+        ],
+      })
+
+      defineWorkflow({
+        id: "err-7",
+        state: ContentState,
+        // @ts-expect-error unknown literal goto target in inline callback waitFor onTimeout.goto
+        steps: ({ step: s }) => [
+          s("draft", {
+            run: ({ waitFor }) => waitFor("approval", { onTimeout: { goto: "typo-wait-inline" } }),
+          }),
+        ],
+      })
+
+      defineWorkflow({
+        id: "err-8",
+        state: ContentState,
+        // @ts-expect-error unknown literal goto target in inline callback step.decide()
+        steps: ({ step: s }) => [
+          s("draft", { run: ({ next }) => next() }),
+          s("review", {
+            run: () => ({ ok: false }),
+            decide: ({ output, next, goto }) => (output.ok ? next() : goto("typo-decide-inline")),
+          }),
+        ],
+      })
+
+      defineWorkflow({
+        id: "err-9",
+        state: ContentState,
+        // @ts-expect-error unknown literal goto target in inline callback step.onExhausted.goto
+        steps: ({ step: s }) => [
+          s("draft", {
+            onExhausted: { goto: "typo-exhausted-inline" },
+            run: ({ next }) => next(),
+          }),
+        ],
+      })
+
+      defineWorkflow({
+        id: "err-10",
+        state: ContentState,
+        defaults: { onExhausted: { goto: "typo-default-inline" } },
+        // @ts-expect-error unknown literal goto target in inline callback defaults.onExhausted.goto
+        steps: ({ step: s }) => [s("draft", { run: ({ next }) => next() })],
+      })
+
+      // @ts-expect-error unknown property in direct step partial state patch
+      step({
+        id: "bad-patch",
+        run: () => ({ unknownPatchField: 123 }),
+      })
+    }
+    expect(checkCompileErrors).toBeTypeOf("function")
   })
 
   it("rejects invalid workflow and step definitions synchronously with PipeError(definition_error)", () => {
-    expect(() => definePipeWorkflowSpec({ id: "bad id!", state: ContentState, steps: ["a"] as const })).toThrow(
-      PipeError
-    )
-    expect(() => definePipeWorkflowSpec({ id: "dup", state: ContentState, steps: ["a", "a"] as const })).toThrow(
-      PipeError
-    )
+    const okStep = defineStep({ id: "a", state: ContentState, run: () => {} })
 
-    const spec = definePipeWorkflowSpec({ id: "ok", state: ContentState, steps: ["a", "b"] as const })
-    expect(() => spec.step("a", { maxAttempts: 0, run: () => {} })).toThrow(PipeError)
-    expect(() => spec.step("a", { timeoutMs: -1, run: () => {} })).toThrow(PipeError)
-    expect(() => spec.step("a", { retryPolicy: { maximumAttempts: 0 }, run: () => {} })).toThrow(PipeError)
-    expect(() => spec.step("a", { retryPolicy: { maximumAttempts: 2, initialIntervalMs: 0 }, run: () => {} })).toThrow(
-      PipeError
-    )
+    expect(() => defineWorkflow({ id: "bad id!", state: ContentState, steps: [okStep] })).toThrow(PipeError)
+    expect(() => defineWorkflow({ id: "dup", state: ContentState, steps: [okStep, okStep] })).toThrow(PipeError)
     expect(() =>
-      spec.step("a", { retryPolicy: { maximumAttempts: 2, backoffCoefficient: -1 }, run: () => {} })
+      defineWorkflow({
+        id: "empty-ver",
+        version: "   ",
+        state: ContentState,
+        steps: [okStep],
+      })
     ).toThrow(PipeError)
     expect(() =>
-      spec.step("a", {
+      defineWorkflow({
+        id: "empty-steps",
+        state: ContentState,
+        steps: [] as unknown as [typeof okStep],
+      })
+    ).toThrow(PipeError)
+
+    expect(() => defineStep({ id: "bad step!", run: () => {} })).toThrow(PipeError)
+    expect(() => defineStep({ id: "a", maxAttempts: 0, run: () => {} })).toThrow(PipeError)
+    expect(() => defineStep({ id: "a", maxVisits: 0, run: () => {} })).toThrow(PipeError)
+    expect(() => defineStep({ id: "a", timeoutMs: -1, run: () => {} })).toThrow(PipeError)
+    expect(() => defineStep({ id: "a", retryPolicy: { maximumAttempts: 0 }, run: () => {} })).toThrow(PipeError)
+    expect(() =>
+      defineStep({ id: "a", retryPolicy: { maximumAttempts: 2, initialIntervalMs: 0 }, run: () => {} })
+    ).toThrow(PipeError)
+    expect(() =>
+      defineStep({ id: "a", retryPolicy: { maximumAttempts: 2, backoffCoefficient: -1 }, run: () => {} })
+    ).toThrow(PipeError)
+    expect(() =>
+      defineStep({
+        id: "a",
         retryPolicy: { maximumAttempts: 2, maximumIntervalMs: Number.POSITIVE_INFINITY },
         run: () => {},
       })
     ).toThrow(PipeError)
-    expect(() => spec.step("a", { onExhausted: { goto: "missing" as "a" }, run: () => {} })).toThrow(PipeError)
-    expect(() => spec.step("a", { onExhausted: { waitFor: "   " }, run: () => {} })).toThrow(PipeError)
+    expect(() => defineStep({ id: "a", onExhausted: { waitFor: "   " }, run: () => {} })).toThrow(PipeError)
 
-    const stepA = spec.step("a", { run: () => {} })
-    expect(() => (spec.build as (steps: readonly unknown[]) => unknown)([stepA])).toThrow(PipeError)
+    const dynamicMissing = ["miss", "ing"].join("")
+    const unknownExhausted = defineStep({
+      id: "a",
+      state: ContentState,
+      onExhausted: { goto: dynamicMissing },
+      run: () => {},
+    })
+    expect(() => defineWorkflow({ id: "bad-exhaust", state: ContentState, steps: [unknownExhausted] })).toThrow(
+      PipeError
+    )
     expect(() =>
-      definePipeWorkflowSpec({
+      defineWorkflow({
+        id: "bad-default-exhaust",
+        state: ContentState,
+        defaults: { onExhausted: { goto: dynamicMissing } },
+        steps: [okStep],
+      })
+    ).toThrow(PipeError)
+
+    expect(() =>
+      defineWorkflow({
         id: "bad-sig",
         state: ContentState,
-        steps: ["a"] as const,
+        steps: [okStep],
         signals: { "  ": z.string() },
       })
     ).toThrow(PipeError)
     expect(() =>
-      definePipeWorkflowSpec({
+      defineWorkflow({
         id: "padded-sig",
         state: ContentState,
-        steps: ["a"] as const,
+        steps: [okStep],
         signals: { " approval ": z.string() },
       })
     ).toThrow(PipeError)
-    expect(() => spec.step("a", { signals: { "": z.string() }, run: () => {} })).toThrow(PipeError)
-    expect(() => spec.step("a", { signals: { " approval": z.string() }, run: () => {} })).toThrow(PipeError)
+    expect(() => defineStep({ id: "a", signals: { "": z.string() }, run: () => {} })).toThrow(PipeError)
+    expect(() => defineStep({ id: "a", signals: { " approval": z.string() }, run: () => {} })).toThrow(PipeError)
   })
 
   it("trims onExhausted.waitFor signal names at workflow and step definition time", () => {
-    const spec = definePipeWorkflowSpec({
+    const wf = defineWorkflow({
       id: "trimmed-exhausted",
       state: ContentState,
-      steps: ["a", "b"] as const,
       defaults: { onExhausted: { waitFor: "  default_help  " } },
+      steps: ({ step }) => [
+        step("a", { onExhausted: { waitFor: " step_help " }, run: () => {} }),
+        step("b", { run: () => {} }),
+      ],
     })
-    expect(spec.defaults.onExhausted).toEqual({ waitFor: "default_help" })
-
-    const stepA = spec.step("a", { onExhausted: { waitFor: " step_help " }, run: () => {} })
-    const stepB = spec.step("b", { run: () => {} })
-    const built = spec.build([stepA, stepB])
-    expect(built.stepMap.a.onExhausted).toEqual({ waitFor: "step_help" })
+    expect(wf.defaults.onExhausted).toEqual({ waitFor: "default_help" })
+    expect(wf.stepMap.a.onExhausted).toEqual({ waitFor: "step_help" })
 
     const standalone = defineStep({
       id: "standalone",
@@ -185,27 +449,26 @@ describe("core/workflow & core/step", () => {
     expect(inlineWf.stepMap.standalone.onExhausted).toEqual({ waitFor: "standalone_help" })
   })
 
-  it("carries declarative signal schemas on workflow specs and steps", () => {
+  it("carries declarative signal schemas on workflows and steps", () => {
     const Approval = z.object({ ok: z.boolean() })
     const Override = z.object({ note: z.string() })
-    const spec = definePipeWorkflowSpec({
+    const built = defineWorkflow({
       id: "signaled",
       state: ContentState,
-      steps: ["a", "b"] as const,
       signals: { approval: Approval },
+      steps: ({ step }) => [
+        step("a", { signals: { approval: Override }, run: () => {} }),
+        step("b", { run: () => {} }),
+      ],
     })
-    const stepA = spec.step("a", { signals: { approval: Override }, run: () => {} })
-    const stepB = spec.step("b", { run: () => {} })
-    const built = spec.build([stepA, stepB])
 
-    expect(spec.signals?.approval).toBe(Approval)
     expect(built.signals?.approval).toBe(Approval)
     expect(built.stepMap.a.signals?.approval).toBe(Override)
     expect(built.stepMap.b.signals).toBeUndefined()
   })
 
   it("distinguishes branded directives from lookalike plain objects and validates helper bounds", () => {
-    const helpers = createStepHelpers<z.infer<typeof ContentState>, "a" | "b">()
+    const helpers = createStepHelpers<ContentStateOut, "a" | "b">()
     expect(isPipeDirective(helpers.next())).toBe(true)
     expect(isPipeDirective(helpers.done())).toBe(true)
     expect(isPipeDirective(helpers.goto("b"))).toBe(true)
@@ -246,26 +509,46 @@ describe("core/workflow & core/step", () => {
     expect(getErrorMessage("raw message")).toBe("raw message")
   })
 
-  it("requires ctx on createPipes<TAppCtx>().PipeServer while keeping it optional for context-free builders", () => {
-    const plain = createPipes()
-    const plainSpec = plain.workflow({ id: "plain", state: ContentState, steps: ["only"] as const })
-    const plainWf = plainSpec.build([plainSpec.step("only", { run: () => {} })])
-    const plainServer = new plain.PipeServer({ workflows: [plainWf] })
+  it("requires matching ctx on PipeServer when workflows declare non-empty TAppCtx while keeping ctx optional for context-free workflows", () => {
+    const plainWf = defineWorkflow({
+      id: "plain",
+      state: ContentState,
+      steps: ({ step }) => [step("only", { run: () => {} })],
+    })
+    const plainServer = new PipeServer({ workflows: [plainWf] })
     expect(plainServer).toBeDefined()
 
-    const typed = createPipes<TestCtx>()
-    const typedSpec = typed.workflow({ id: "typed", state: ContentState, steps: ["only"] as const })
-    const typedWf = typedSpec.build([typedSpec.step("only", { run: () => {} })])
-    const typedServer = new typed.PipeServer({
-      workflows: [typedWf],
-      ctx: () => ({ review: async () => ({ verdict: "approve", reason: "ok" }) }),
+    const typedStep = defineStep<ContentStateOut, TestCtx>()
+    const typedWf = defineWorkflow({
+      id: "typed",
+      state: ContentState,
+      steps: [
+        typedStep({
+          id: "only",
+          run: async ({ ctx }) => {
+            await ctx.review("hi")
+          },
+        }),
+      ],
+    })
+
+    const typedServer = new PipeServer({
+      workflows: [typedWf, plainWf],
+      ctx: defineContext(() => ({ review: async () => ({ verdict: "approve" as const, reason: "ok" }) })),
     })
     expect(typedServer).toBeDefined()
 
-    // Compile-time check: omitting `ctx` on a typed pipes builder must fail type-checking.
-    const verifyMissingCtxIsTypeError = (): unknown =>
-      // @ts-expect-error ctx is required when TAppCtx is non-empty
-      new typed.PipeServer({ workflows: [typedWf] })
-    expect(verifyMissingCtxIsTypeError).toBeTypeOf("function")
+    const verifyCtxTypeChecks = () => {
+      // @ts-expect-error ctx is required when workflow demands TestCtx
+      const missingCtx = new PipeServer({ workflows: [typedWf] })
+
+      const wrongCtx = new PipeServer({
+        workflows: [typedWf],
+        // @ts-expect-error ctx missing required `review` method of TestCtx
+        ctx: defineContext({ unrelated: true }),
+      })
+      return [missingCtx, wrongCtx]
+    }
+    expect(verifyCtxTypeChecks).toBeTypeOf("function")
   })
 })

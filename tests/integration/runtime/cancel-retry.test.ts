@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
-import { createPipes, NonRetriableError, PipeError, PipeServer, type RunEvent } from "../../../src/index.js"
+import { defineWorkflow, NonRetriableError, PipeError, PipeServer, type RunEvent } from "../../../src/index.js"
 import { deferred, expectPipeError, waitForStatus } from "./helpers.js"
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -11,7 +11,7 @@ const JobState = z.object({
 })
 
 describe("runtime/cancel and retry", () => {
-  let server: PipeServer<any> | null = null
+  let server: PipeServer<any, any> | null = null
 
   afterEach(async () => {
     await server?.stop()
@@ -20,71 +20,75 @@ describe("runtime/cancel and retry", () => {
 
   /** A step that notices it was aborted but keeps working a little, then returns a result anyway. */
   function buildStubborn() {
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "stubborn", state: JobState, steps: ["work"] as const })
     const started = deferred()
     const observed: { aborted: boolean; reason: string | null }[] = []
     const workflows = [
-      wf.build([
-        wf.step("work", {
-          run: async ({ signal, next }) => {
-            started.resolve()
-            const reason = await new Promise<unknown>(resolve => {
-              signal.addEventListener("abort", () => resolve(signal.reason), { once: true })
-            })
-            observed.push({
-              aborted: signal.aborted,
-              reason:
-                reason instanceof PipeError
-                  ? ((reason.details as { reason?: string } | undefined)?.reason ?? null)
-                  : null,
-            })
-            // Work that outlives the abort, ending in a result that must never be applied.
-            await new Promise(resolve => setTimeout(resolve, 120))
-            return next({ n: 99 })
-          },
-        }),
-      ]),
+      defineWorkflow({
+        id: "stubborn",
+        state: JobState,
+        steps: ({ step }) => [
+          step("work", {
+            run: async ({ signal, next }) => {
+              started.resolve()
+              const reason = await new Promise<unknown>(resolve => {
+                signal.addEventListener("abort", () => resolve(signal.reason), { once: true })
+              })
+              observed.push({
+                aborted: signal.aborted,
+                reason:
+                  reason instanceof PipeError
+                    ? ((reason.details as { reason?: string } | undefined)?.reason ?? null)
+                    : null,
+              })
+              // Work that outlives the abort, ending in a result that must never be applied.
+              await new Promise(resolve => setTimeout(resolve, 120))
+              return next({ n: 99 })
+            },
+          }),
+        ],
+      }),
     ]
     return { workflows, started, observed }
   }
 
   /** `a` -> `b` -> `c`. Every step appends its name to the state's trace; `b` fails while `fail()` says so. */
   function buildThreeStep(fail: () => boolean) {
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "three-step", state: JobState, steps: ["a", "b", "c"] as const })
     const ran: string[] = []
-    const visit = (step: string) => {
-      ran.push(step)
+    const visit = (stepName: string) => {
+      ran.push(stepName)
     }
     const workflows = [
-      wf.build([
-        wf.step("a", {
-          run: ({ next }) => {
-            visit("a")
-            return next(draft => {
-              draft.trace.push("a")
-            })
-          },
-        }),
-        wf.step("b", {
-          run: ({ next }) => {
-            visit("b")
-            if (fail()) throw new NonRetriableError("Payment declined.", { code: "payment_declined" })
-            return next(draft => {
-              draft.trace.push("b")
-            })
-          },
-        }),
-        wf.step("c", {
-          run: ({ next }) => {
-            visit("c")
-            return next(draft => {
-              draft.trace.push("c")
-            })
-          },
-        }),
-      ]),
+      defineWorkflow({
+        id: "three-step",
+        state: JobState,
+        steps: ({ step }) => [
+          step("a", {
+            run: ({ next }) => {
+              visit("a")
+              return next(draft => {
+                draft.trace.push("a")
+              })
+            },
+          }),
+          step("b", {
+            run: ({ next }) => {
+              visit("b")
+              if (fail()) throw new NonRetriableError("Payment declined.", { code: "payment_declined" })
+              return next(draft => {
+                draft.trace.push("b")
+              })
+            },
+          }),
+          step("c", {
+            run: ({ next }) => {
+              visit("c")
+              return next(draft => {
+                draft.trace.push("c")
+              })
+            },
+          }),
+        ],
+      }),
     ]
     return { workflows, ran }
   }
@@ -151,16 +155,18 @@ describe("runtime/cancel and retry", () => {
   })
 
   it("cancels a run parked on a wait, which can then no longer receive signals", async () => {
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "parked", state: JobState, steps: ["gate"] as const })
     server = new PipeServer({
       logger: { level: "silent" },
       workflows: [
-        wf.build([
-          wf.step("gate", {
-            run: ({ waitFor, signalName, next }) => (signalName === null ? waitFor("go") : next({ n: 1 })),
-          }),
-        ]),
+        defineWorkflow({
+          id: "parked",
+          state: JobState,
+          steps: ({ step }) => [
+            step("gate", {
+              run: ({ waitFor, signalName, next }) => (signalName === null ? waitFor("go") : next({ n: 1 })),
+            }),
+          ],
+        }),
       ],
     })
     await server.start()
@@ -254,24 +260,26 @@ describe("runtime/cancel and retry", () => {
   it("retries a canceled run from the step it was canceled on", async () => {
     const firstIncarnation: { release?: () => void } = {}
     let block = true
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "canceled", state: JobState, steps: ["hold"] as const })
     server = new PipeServer({
       logger: { level: "silent" },
       workflows: [
-        wf.build([
-          // The first incarnation finishes only when the test releases it, after the run was canceled.
-          wf.step("hold", {
-            run: async () => {
-              if (block) {
-                await new Promise<void>(resolve => {
-                  firstIncarnation.release = resolve
-                })
-              }
-              return { n: 1 }
-            },
-          }),
-        ]),
+        defineWorkflow({
+          id: "canceled",
+          state: JobState,
+          steps: ({ step }) => [
+            // The first incarnation finishes only when the test releases it, after the run was canceled.
+            step("hold", {
+              run: async () => {
+                if (block) {
+                  await new Promise<void>(resolve => {
+                    firstIncarnation.release = resolve
+                  })
+                }
+                return { n: 1 }
+              },
+            }),
+          ],
+        }),
       ],
     })
     await server.start()
@@ -294,7 +302,9 @@ describe("runtime/cancel and retry", () => {
     const { run } = await server.client.trigger("three-step", { state: {} })
     await server.client.waitForRun(run.id)
 
-    const badPatch = await server.client.retry(run.id, { patch: { n: "many" } }).catch((error: unknown) => error)
+    const badPatch = await server.client
+      .retry(run.id, { patch: { n: "many" as unknown as number } })
+      .catch((error: unknown) => error)
     const badStep = await server.client.retry(run.id, { startAt: "nope" }).catch((error: unknown) => error)
 
     expectPipeError(badPatch, "state_validation_failed")
@@ -306,23 +316,25 @@ describe("runtime/cancel and retry", () => {
     const started = deferred()
     const hold = deferred()
     let executions = 0
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "mixed", state: JobState, steps: ["only"] as const })
     server = new PipeServer({
       logger: { level: "silent" },
       workflows: [
-        wf.build([
-          wf.step("only", {
-            // Only the first run is held in `running`, for as long as the test needs.
-            run: async ({ next }) => {
-              if (executions++ === 0) {
-                started.resolve()
-                await hold.promise
-              }
-              return next()
-            },
-          }),
-        ]),
+        defineWorkflow({
+          id: "mixed",
+          state: JobState,
+          steps: ({ step }) => [
+            step("only", {
+              // Only the first run is held in `running`, for as long as the test needs.
+              run: async ({ next }) => {
+                if (executions++ === 0) {
+                  started.resolve()
+                  await hold.promise
+                }
+                return next()
+              },
+            }),
+          ],
+        }),
       ],
     })
     await server.start()
@@ -370,23 +382,25 @@ describe("runtime/cancel and retry", () => {
 
   it("waits out a backoff again when the step retries after it was woken from a wait", async () => {
     const backoffMs = 1_000
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "flaky-review", state: JobState, steps: ["review"] as const })
     // When each run of `review` began.
     const startedAt: number[] = []
     const workflows = [
-      wf.build([
-        wf.step("review", {
-          maxAttempts: 3,
-          run: ({ waitFor, retry, next }) => {
-            const runSoFar = startedAt.push(Date.now())
-            // Back off, park for a signal, and once woken back off again before getting it right.
-            if (runSoFar === 1 || runSoFar === 3) return retry({ delayMs: backoffMs })
-            if (runSoFar === 2) return waitFor("go")
-            return next()
-          },
-        }),
-      ]),
+      defineWorkflow({
+        id: "flaky-review",
+        state: JobState,
+        steps: ({ step }) => [
+          step("review", {
+            maxAttempts: 3,
+            run: ({ waitFor, retry, next }) => {
+              const runSoFar = startedAt.push(Date.now())
+              // Back off, park for a signal, and once woken back off again before getting it right.
+              if (runSoFar === 1 || runSoFar === 3) return retry({ delayMs: backoffMs })
+              if (runSoFar === 2) return waitFor("go")
+              return next()
+            },
+          }),
+        ],
+      }),
     ]
     server = new PipeServer({ logger: { level: "silent" }, workflows })
     await server.start()

@@ -15,11 +15,11 @@ import type {
   WaitInfo,
   WaitTimeoutPolicy,
 } from "./types.js"
-import type { WorkflowSpec } from "./workflow.js"
+import type { WorkflowDefinition } from "./workflow.js"
 
 /** Structural workflow shape needed by the pure reducer (independent of `TAppCtx` and step `TOutput`). */
-type ReducibleWorkflow<TState extends Record<string, unknown>, TStepIds extends readonly string[]> = Pick<
-  WorkflowSpec<TState, TStepIds>,
+type ReducibleWorkflow<TState extends object, TStepIds extends readonly string[]> = Pick<
+  WorkflowDefinition<TState, unknown, TStepIds>,
   "id" | "steps" | "maxTransitions" | "defaults"
 > & {
   readonly stepMap: Readonly<Record<TStepIds[number], StepBaseConfig<TStepIds[number]>>>
@@ -27,7 +27,7 @@ type ReducibleWorkflow<TState extends Record<string, unknown>, TStepIds extends 
 
 /** Pure deterministic workflow machine snapshot reconstructed strictly from memoized replay outcomes. */
 export interface WorkflowMachineState<
-  TState extends Record<string, unknown> = Record<string, unknown>,
+  TState extends object = Record<string, unknown>,
   TStepId extends string = string,
 > {
   readonly status: RunStatus
@@ -61,7 +61,7 @@ export type ReducerNextAction =
   | { readonly kind: "yield_shutdown"; readonly sleepKey: string; readonly durationMs: number }
   | { readonly kind: "halt" }
 
-export interface ReducerResult<TState extends Record<string, unknown>, TStepId extends string> {
+export interface ReducerResult<TState extends object, TStepId extends string> {
   readonly machine: WorkflowMachineState<TState, TStepId>
   readonly transition: MachineTransitionEvent<TStepId> | null
   readonly action: ReducerNextAction
@@ -143,7 +143,7 @@ export function computeRetryBackoffMs(policy: StepRetryPolicy | undefined, infra
 }
 
 /** Build the initial machine state at run start (optionally starting at `startAt`). */
-export function createInitialMachineState<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+export function createInitialMachineState<TState extends object, TStepIds extends readonly string[]>(
   workflow: ReducibleWorkflow<TState, TStepIds>,
   initialState: DeepReadonly<TState>,
   options: { readonly startAt?: TStepIds[number] } = {}
@@ -176,7 +176,7 @@ export function createInitialMachineState<TState extends Record<string, unknown>
   }
 }
 
-interface HopContext<TState extends Record<string, unknown>, TStepIds extends readonly string[]> {
+interface HopContext<TState extends object, TStepIds extends readonly string[]> {
   readonly workflow: ReducibleWorkflow<TState, TStepIds>
   readonly machine: WorkflowMachineState<TState, TStepIds[number]>
   readonly state: DeepReadonly<TState>
@@ -197,7 +197,7 @@ const CLEARED_EPHEMERAL = {
 } as const
 
 /** The engine step name of the step the machine is on. */
-export function stepKeyOf(m: WorkflowMachineState<Record<string, unknown>, string>): string {
+export function stepKeyOf(m: WorkflowMachineState<object, string>): string {
   return buildStepKey({
     stepId: m.currentStep!,
     visit: m.visit,
@@ -213,7 +213,7 @@ function nextStepInOrder<TStepId extends string>(steps: readonly TStepId[], curr
   return idx >= 0 && idx < steps.length - 1 ? (steps[idx + 1] ?? null) : null
 }
 
-function emit<TState extends Record<string, unknown>, TStepId extends string>(
+function emit<TState extends object, TStepId extends string>(
   prev: WorkflowMachineState<TState, TStepId>,
   patch: Partial<WorkflowMachineState<TState, TStepId>>,
   t: {
@@ -250,7 +250,7 @@ function emit<TState extends Record<string, unknown>, TStepId extends string>(
   }
 }
 
-function completeRun<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+function completeRun<TState extends object, TStepIds extends readonly string[]>(
   c: HopContext<TState, TStepIds>,
   outcome: "next" | "done"
 ): ReducerResult<TState, TStepIds[number]> {
@@ -268,7 +268,7 @@ function completeRun<TState extends Record<string, unknown>, TStepIds extends re
   )
 }
 
-function failRun<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+function failRun<TState extends object, TStepIds extends readonly string[]>(
   c: HopContext<TState, TStepIds>,
   error: RunError,
   outcome: "fail" | "exhausted" | "wait_timeout"
@@ -289,7 +289,7 @@ function failRun<TState extends Record<string, unknown>, TStepIds extends readon
   )
 }
 
-function parkWaiting<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+function parkWaiting<TState extends object, TStepIds extends readonly string[]>(
   c: HopContext<TState, TStepIds>,
   wait: {
     readonly signal: string
@@ -370,7 +370,7 @@ function parkWaiting<TState extends Record<string, unknown>, TStepIds extends re
 }
 
 /** Fail the run if one more transition would take it past the workflow's `maxTransitions`. */
-function transitionLimitExceeded<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+function transitionLimitExceeded<TState extends object, TStepIds extends readonly string[]>(
   c: HopContext<TState, TStepIds>
 ): ReducerResult<TState, TStepIds[number]> | null {
   if (c.machine.totalTransitions + 1 <= c.workflow.maxTransitions) return null
@@ -383,7 +383,7 @@ function transitionLimitExceeded<TState extends Record<string, unknown>, TStepId
   )
 }
 
-function applyExhaustion<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+function applyExhaustion<TState extends object, TStepIds extends readonly string[]>(
   c: HopContext<TState, TStepIds>,
   ownerStepId: TStepIds[number],
   errorCode: "attempts_exhausted" | "cycle_limit_exceeded",
@@ -430,7 +430,7 @@ function applyExhaustion<TState extends Record<string, unknown>, TStepIds extend
   return enterStep(c, policy.goto, { outcome: "exhausted", note: reason, allowEscalation: false })
 }
 
-function enterStep<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+function enterStep<TState extends object, TStepIds extends readonly string[]>(
   c: HopContext<TState, TStepIds>,
   targetStep: TStepIds[number],
   opts: {
@@ -513,7 +513,7 @@ function enterStep<TState extends Record<string, unknown>, TStepIds extends read
   )
 }
 
-function resumeCurrentStep<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+function resumeCurrentStep<TState extends object, TStepIds extends readonly string[]>(
   c: HopContext<TState, TStepIds>,
   opts: {
     readonly outcome: "signal_received" | "wait_timeout"
@@ -563,7 +563,7 @@ function resumeCurrentStep<TState extends Record<string, unknown>, TStepIds exte
 }
 
 /** Pure deterministic reducer transitioning workflow state from a committed `DurableStepOutcome`. */
-export function reduceStepOutcome<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+export function reduceStepOutcome<TState extends object, TStepIds extends readonly string[]>(
   workflow: ReducibleWorkflow<TState, TStepIds>,
   machine: WorkflowMachineState<TState, TStepIds[number]>,
   outcome: DurableStepOutcome<TState, TStepIds[number]>,
@@ -768,7 +768,7 @@ export function reduceStepOutcome<TState extends Record<string, unknown>, TStepI
 }
 
 /** Resume a parked `waiting` run after receiving a validated signal payload and optional state patch or `goto`. */
-export function reduceSignalReceived<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+export function reduceSignalReceived<TState extends object, TStepIds extends readonly string[]>(
   workflow: ReducibleWorkflow<TState, TStepIds>,
   machine: WorkflowMachineState<TState, TStepIds[number]>,
   signal: {
@@ -806,7 +806,7 @@ export function reduceSignalReceived<TState extends Record<string, unknown>, TSt
 }
 
 /** Handle timeout of a parked `waitFor(...)` according to its configured `onTimeout` policy. */
-export function reduceWaitTimeout<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+export function reduceWaitTimeout<TState extends object, TStepIds extends readonly string[]>(
   workflow: ReducibleWorkflow<TState, TStepIds>,
   machine: WorkflowMachineState<TState, TStepIds[number]>,
   timestamp: string
@@ -852,7 +852,7 @@ export function reduceWaitTimeout<TState extends Record<string, unknown>, TStepI
 }
 
 /** Resume execution after a `sleep(...)`, `retry(delayMs)`, `infra_retry`, or `shutdown_yield` sleep completes. */
-export function reduceSleepCompleted<TState extends Record<string, unknown>, TStepIds extends readonly string[]>(
+export function reduceSleepCompleted<TState extends object, TStepIds extends readonly string[]>(
   workflow: ReducibleWorkflow<TState, TStepIds>,
   machine: WorkflowMachineState<TState, TStepIds[number]>,
   reason: "sleep" | "retry" | "infra_retry" | "shutdown",

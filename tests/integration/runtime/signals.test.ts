@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
-import { createPipes, PipeServer, type PipeHooks } from "../../../src/index.js"
+import { defineStep, defineWorkflow, PipeServer, type PipeClient, type PipeHooks } from "../../../src/index.js"
 import { SqlitePipeStore } from "../../../src/runtime/stores/sqlite.js"
 import { deferred, expectPipeError, tempSqliteFile, waitForStatus } from "./helpers.js"
 
@@ -27,7 +27,7 @@ interface ReviewOptions {
 }
 
 describe("runtime/signals", () => {
-  let server: PipeServer<any> | null = null
+  let server: PipeServer<any, any> | null = null
 
   afterEach(async () => {
     await server?.stop()
@@ -39,62 +39,77 @@ describe("runtime/signals", () => {
    * with an optional `escalate` step that a timed-out wait is redirected to.
    */
   function buildReview(options: ReviewOptions = {}) {
-    const pipes = createPipes()
     const withEscalation = typeof options.onTimeout === "object"
-    const wf = pipes.workflow({
-      id: "review",
-      state: ReviewState,
-      steps: withEscalation ? ["draft", "review", "publish", "escalate"] : ["draft", "review", "publish"],
-      signals: { approval: Approval },
-    })
+    const step = defineStep<z.infer<typeof ReviewState>>()
     // What the waiting step saw each time it ran.
     const seen: { attempt: number; visit: number; signalName: string | null }[] = []
-    const review = wf.step("review", {
+    const draft = step({
+      id: "draft",
+      run: async ({ next }) => {
+        await options.hold
+        return next(d => {
+          d.trace.push("draft")
+        })
+      },
+    })
+    const reviewNoEscalate = step({
+      id: "review",
       run: ({ waitFor, signalName, signalData, next, attempt, visit }) => {
         seen.push({ attempt, visit, signalName })
-        // The step runs again once woken, and only then carries the delivered payload.
         if (signalName === null) {
-          return waitFor("approval", { timeoutMs: options.timeoutMs, onTimeout: options.onTimeout })
+          return waitFor("approval", { timeoutMs: options.timeoutMs, onTimeout: "fail" })
         }
         const approval = signalData as { decision: string; by: string }
         return next({ decision: `${approval.decision} by ${approval.by}` })
       },
     })
+    const reviewEscalate = step({
+      id: "review",
+      run: ({ waitFor, signalName, signalData, next, attempt, visit }) => {
+        seen.push({ attempt, visit, signalName })
+        if (signalName === null) {
+          return waitFor("approval", { timeoutMs: options.timeoutMs, onTimeout: { goto: "escalate" } })
+        }
+        const approval = signalData as { decision: string; by: string }
+        return next({ decision: `${approval.decision} by ${approval.by}` })
+      },
+    })
+    const publish = step({
+      id: "publish",
+      run: ({ next }) =>
+        next(d => {
+          d.trace.push("published")
+        }),
+    })
     const escalateSeen: { signalName: string | null; timedOutSignal: string | null }[] = []
-    const escalate =
-      withEscalation &&
-      wf.step("escalate", {
-        run: ({ next, signalName, timedOutSignal }) => {
-          escalateSeen.push({ signalName, timedOutSignal })
-          return next(draft => {
-            draft.trace.push("escalate")
-          })
-        },
-      })
+    const escalate = step({
+      id: "escalate",
+      run: ({ next, signalName, timedOutSignal }) => {
+        escalateSeen.push({ signalName, timedOutSignal })
+        return next(d => {
+          d.trace.push("escalate")
+        })
+      },
+    })
     const workflows = [
-      wf.build([
-        wf.step("draft", {
-          run: async ({ next }) => {
-            await options.hold
-            return next(draft => {
-              draft.trace.push("draft")
-            })
-          },
-        }),
-        review,
-        wf.step("publish", {
-          run: ({ next }) =>
-            next(draft => {
-              draft.trace.push("published")
-            }),
-        }),
-        ...(escalate ? [escalate] : []),
-      ]),
+      withEscalation
+        ? defineWorkflow({
+            id: "review",
+            state: ReviewState,
+            signals: { approval: Approval },
+            steps: [draft, reviewEscalate, publish, escalate],
+          })
+        : defineWorkflow({
+            id: "review",
+            state: ReviewState,
+            signals: { approval: Approval },
+            steps: [draft, reviewNoEscalate, publish],
+          }),
     ]
     return { workflows, seen, escalateSeen }
   }
 
-  const untilWaiting = (client: PipeServer<any>["client"], runId: string) =>
+  const untilWaiting = (client: PipeServer<any, any>["client"], runId: string) =>
     waitForStatus(client, runId, run => run.status === "waiting")
 
   it("parks on waitFor(), then resumes with the validated signal payload", async () => {
@@ -320,13 +335,6 @@ describe("runtime/signals", () => {
   })
 
   it("exposes timedOutSignal on onTimeout: 'retry' re-entry and keeps it null on initial entry and signal resume", async () => {
-    const pipes = createPipes()
-    const wf = pipes.workflow({
-      id: "retry-timeout",
-      state: ReviewState,
-      steps: ["review", "publish"] as const,
-      signals: { approval: Approval },
-    })
     const seen: {
       attempt: number
       visit: number
@@ -336,35 +344,40 @@ describe("runtime/signals", () => {
     const publishSeen: { signalName: string | null; timedOutSignal: string | null }[] = []
 
     const workflows = [
-      wf.build([
-        wf.step("review", {
-          run: ({ waitFor, signalName, signalData, timedOutSignal, next, attempt, visit }) => {
-            seen.push({ attempt, visit, signalName, timedOutSignal })
-            if (signalName === null) {
-              if (timedOutSignal !== null) {
-                return waitFor("approval", {
-                  patch: draft => {
-                    draft.trace.push(`timed_out:${timedOutSignal}`)
-                  },
-                  timeoutMs: 10_000,
-                  onTimeout: "fail",
-                })
+      defineWorkflow({
+        id: "retry-timeout",
+        state: ReviewState,
+        signals: { approval: Approval },
+        steps: ({ step }) => [
+          step("review", {
+            run: ({ waitFor, signalName, signalData, timedOutSignal, next, attempt, visit }) => {
+              seen.push({ attempt, visit, signalName, timedOutSignal })
+              if (signalName === null) {
+                if (timedOutSignal !== null) {
+                  return waitFor("approval", {
+                    patch: draft => {
+                      draft.trace.push(`timed_out:${timedOutSignal}`)
+                    },
+                    timeoutMs: 10_000,
+                    onTimeout: "fail",
+                  })
+                }
+                return waitFor("approval", { timeoutMs: 250, onTimeout: "retry" })
               }
-              return waitFor("approval", { timeoutMs: 250, onTimeout: "retry" })
-            }
-            const approval = signalData as { decision: string; by: string }
-            return next({ decision: `${approval.decision} by ${approval.by}` })
-          },
-        }),
-        wf.step("publish", {
-          run: ({ next, signalName, timedOutSignal }) => {
-            publishSeen.push({ signalName, timedOutSignal })
-            return next(draft => {
-              draft.trace.push("published")
-            })
-          },
-        }),
-      ]),
+              const approval = signalData as { decision: string; by: string }
+              return next({ decision: `${approval.decision} by ${approval.by}` })
+            },
+          }),
+          step("publish", {
+            run: ({ next, signalName, timedOutSignal }) => {
+              publishSeen.push({ signalName, timedOutSignal })
+              return next(draft => {
+                draft.trace.push("published")
+              })
+            },
+          }),
+        ],
+      }),
     ]
 
     server = new PipeServer({ logger: { level: "silent" }, workflows })
@@ -414,7 +427,7 @@ describe("runtime/signals", () => {
     await untilWaiting(server.client, run.id)
 
     // Valid JSON, but not a decision the schema knows.
-    await server.client.signal(run.id, "approval", { decision: "maybe" })
+    await (server.client as PipeClient).signal(run.id, "approval", { decision: "maybe" })
 
     const failed = await server.client.waitForRun(run.id)
     expect(failed).toMatchObject({
@@ -426,26 +439,24 @@ describe("runtime/signals", () => {
 
   it("resolves step-scoped signal schemas over workflow schemas and validates after a server restart", async () => {
     const database = tempSqliteFile()
-    const pipes = createPipes()
-    const wf = pipes.workflow({
-      id: "gated",
-      state: z.object({ received: z.unknown().optional() }),
-      steps: ["step_num", "step_str"] as const,
-      signals: { go: z.object({ s: z.string(), tag: z.string().default("wf") }) },
-    })
     const workflows = [
-      wf.build([
-        wf.step("step_num", {
-          // Step-level schema overrides the workflow-level schema for "go" on this step only.
-          signals: { go: z.object({ n: z.number(), tag: z.string().default("step") }) },
-          run: ({ waitFor, signalName, signalData, done }) =>
-            signalName === null ? waitFor("go") : done({ received: signalData }),
-        }),
-        wf.step("step_str", {
-          run: ({ waitFor, signalName, signalData, done }) =>
-            signalName === null ? waitFor("go") : done({ received: signalData }),
-        }),
-      ]),
+      defineWorkflow({
+        id: "gated",
+        state: z.object({ received: z.unknown().optional() }),
+        signals: { go: z.object({ s: z.string(), tag: z.string().default("wf") }) },
+        steps: ({ step }) => [
+          step("step_num", {
+            // Step-level schema overrides the workflow-level schema for "go" on this step only.
+            signals: { go: z.object({ n: z.number(), tag: z.string().default("step") }) },
+            run: ({ waitFor, signalName, signalData, done }) =>
+              signalName === null ? waitFor("go") : done({ received: signalData }),
+          }),
+          step("step_str", {
+            run: ({ waitFor, signalName, signalData, done }) =>
+              signalName === null ? waitFor("go") : done({ received: signalData }),
+          }),
+        ],
+      }),
     ]
 
     // First server parks both runs and shuts down completely, wiping all in-process memory.
@@ -462,9 +473,9 @@ describe("runtime/signals", () => {
     // Fresh server instance resumes all three runs and validates deterministically from declarative schemas.
     server = new PipeServer({ database, logger: { level: "silent" }, workflows })
     await server.start()
-    await server.client.signal(numRun.run.id, "go", { n: 1 })
-    await server.client.signal(strRun.run.id, "go", { s: "one" })
-    await server.client.signal(badRun.run.id, "go", { s: "wrong-for-step-num" })
+    await (server.client as PipeClient).signal(numRun.run.id, "go", { n: 1 })
+    await (server.client as PipeClient).signal(strRun.run.id, "go", { s: "one" })
+    await (server.client as PipeClient).signal(badRun.run.id, "go", { s: "wrong-for-step-num" })
 
     expect((await server.client.waitForRun(numRun.run.id)).state.received).toEqual({ n: 1, tag: "step" })
     expect((await server.client.waitForRun(strRun.run.id)).state.received).toEqual({ s: "one", tag: "wf" })
@@ -481,18 +492,17 @@ describe("runtime/signals", () => {
     const { run } = await server.client.trigger("review", { state: {} })
     await untilWaiting(server.client, run.id)
 
+    const rawClient = server.client as PipeClient
     const attempts = await Promise.all([
-      server.client.signal(run.id, "  ").catch((error: unknown) => error),
-      server.client
-        .signal(run.id, "approval", { decision: "approve", at: new Date() })
-        .catch((error: unknown) => error),
-      server.client
+      rawClient.signal(run.id, "  ").catch((error: unknown) => error),
+      rawClient.signal(run.id, "approval", { decision: "approve", at: new Date() }).catch((error: unknown) => error),
+      rawClient
         .signal(run.id, "approval", { decision: "approve" }, { goto: "nonexistent" })
         .catch((error: unknown) => error),
-      server.client
+      rawClient
         .signal(run.id, "approval", { decision: "approve" }, { patch: "nope" as never })
         .catch((error: unknown) => error),
-      server.client
+      rawClient
         .signal(run.id, "approval", { decision: "approve" }, { patch: { created: new Date() } })
         .catch((error: unknown) => error),
     ])
@@ -595,23 +605,21 @@ describe("runtime/signals", () => {
   })
 
   it("ignores Object.prototype keys when looking up declarative signal schemas", async () => {
-    const pipes = createPipes()
-    const wf = pipes.workflow({
-      id: "proto-safe",
-      state: z.object({ received: z.unknown().optional() }),
-      steps: ["gate"] as const,
-      signals: { approval: Approval },
-    })
     server = new PipeServer({
       logger: { level: "silent" },
       workflows: [
-        wf.build([
-          wf.step("gate", {
-            signals: { other: Approval },
-            run: ({ waitFor, signalName, signalData, done }) =>
-              signalName === null ? waitFor("toString") : done({ received: signalData }),
-          }),
-        ]),
+        defineWorkflow({
+          id: "proto-safe",
+          state: z.object({ received: z.unknown().optional() }),
+          signals: { approval: Approval },
+          steps: ({ step }) => [
+            step("gate", {
+              signals: { other: Approval },
+              run: ({ waitFor, signalName, signalData, done }) =>
+                signalName === null ? waitFor("toString") : done({ received: signalData }),
+            }),
+          ],
+        }),
       ],
     })
     await server.start()

@@ -1,55 +1,91 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest"
 import { z } from "zod"
-import { createPipes, PipeError } from "../../../src/index.js"
+import { defineContext, defineStep, defineWorkflow, PipeError, type PipeRun } from "../../../src/index.js"
 import { createTestServer, type TestPipeServer } from "../../../src/testing/index.js"
 import { tempSqliteFile } from "../runtime/helpers.js"
 
 vi.setConfig({ testTimeout: 30_000 })
 
 const State = z.object({ decision: z.string().optional() })
+type StateOut = z.infer<typeof State>
 
 /** `gate` parks on `approval`; `finish` records what arrived. */
 function buildWorkflows() {
-  const pipes = createPipes()
-  const gate = pipes.workflow({ id: "gated", state: State, steps: ["gate", "finish"] as const })
-  const single = pipes.workflow({ id: "single", state: State, steps: ["only"] as const })
-  return [
-    gate.build([
-      gate.step("gate", {
+  const gated = defineWorkflow({
+    id: "gated",
+    state: State,
+    steps: ({ step }) => [
+      step("gate", {
         run: ({ waitFor, signalName, signalData, next }) =>
           signalName === null ? waitFor("approval") : next({ decision: (signalData as { decision: string }).decision }),
       }),
-      gate.step("finish", { run: ({ next }) => next() }),
-    ]),
-    single.build([single.step("only", { run: ({ next }) => next() })]),
-  ]
+      step("finish", { run: ({ next }) => next() }),
+    ],
+  })
+  const single = defineWorkflow({
+    id: "single",
+    state: State,
+    steps: ({ step }) => [step("only", { run: ({ next }) => next() })],
+  })
+  return [gated, single] as const
 }
 
 describe("testing/createTestServer", () => {
-  let test: TestPipeServer<any> | null = null
+  let test: TestPipeServer<any, any> | null = null
 
   afterEach(async () => {
     await test?.stop()
     test = null
   })
 
-  it("runs a workflow and lets the test drive it with waits instead of hand-rolled polling", async () => {
-    test = await createTestServer({ workflows: buildWorkflows() })
+  it("runs a workflow with strongly typed trigger/waitFor/waitForEnd helpers", async () => {
+    const t = await createTestServer({ workflows: buildWorkflows() })
+    test = t
 
-    const run = await test.trigger("gated", {})
-    const parked = await test.waitFor(run.id, "waiting")
+    const run = await t.trigger("gated", {})
+    expectTypeOf(run).toEqualTypeOf<PipeRun<StateOut, "gate" | "finish">>()
+
+    const parked = await t.waitFor<"gated">(run.id, "waiting")
     expect(parked.waiting?.signal).toBe("approval")
-    expect((await test.waitFor(run.id, candidate => candidate.waiting?.signal === "approval")).id).toBe(run.id)
+    expect((await t.waitFor<"gated">(run.id, candidate => candidate.waiting?.signal === "approval")).id).toBe(run.id)
 
-    await test.signal(run.id, "approval", { decision: "approved" })
+    await t.signal(run.id, "approval", { decision: "approved" })
 
-    const done = await test.waitForEnd(run.id)
+    const done = await t.waitForEnd<"gated">(run.id)
+    expectTypeOf(done).toEqualTypeOf<PipeRun<StateOut, "gate" | "finish">>()
     expect(done).toMatchObject({ status: "completed", id: run.id, state: { decision: "approved" } })
     // The step that waited ran twice: once to park, once after waking.
-    expect(test.hooksOf("step:before")).toHaveLength(3)
-    expect(test.hooksOf("wait:resolved")).toHaveLength(1)
-    expect(test.hooksOf("wait:timeout")).toHaveLength(0)
-    expect(test.hooksOf("workflow:complete")).toHaveLength(1)
+    expect(t.hooksOf("step:before")).toHaveLength(3)
+    expect(t.hooksOf("wait:resolved")).toHaveLength(1)
+    expect(t.hooksOf("wait:timeout")).toHaveLength(0)
+    expect(t.hooksOf("workflow:complete")).toHaveLength(1)
+  })
+
+  it("supports defineContext() in all shapes on createTestServer", async () => {
+    let outerRuns = 0
+    const ctx = defineContext(async () => {
+      outerRuns += 1
+      return ({ stepId }) => ({ prefix: `ctx:${stepId}` })
+    })
+    const step = defineStep<StateOut, { prefix: string }>()
+    const wf = defineWorkflow({
+      id: "ctx-test",
+      state: State,
+      steps: [
+        step({
+          id: "stamp",
+          run: ({ ctx: app, done }) => done({ decision: app.prefix }),
+        }),
+      ],
+    })
+
+    const t = await createTestServer({ workflows: [wf], ctx })
+    test = t
+    const r1 = await t.trigger("ctx-test", {})
+    const r2 = await t.trigger("ctx-test", {})
+    expect((await t.waitForEnd(r1.id)).state.decision).toBe("ctx:stamp")
+    expect((await t.waitForEnd(r2.id)).state.decision).toBe("ctx:stamp")
+    expect(outerRuns).toBe(1)
   })
 
   it("records every hook delivery in order, with what each handler was handed", async () => {

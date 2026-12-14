@@ -1,10 +1,9 @@
-import type { LoggerClass } from "@we-are-singular/logger"
-import { getErrorMessage } from "../../core/errors.js"
 import { classifyStepFailure, executeStepAttempt } from "../../core/step-runner.js"
 import type { DurableStepOutcome } from "../../core/types.js"
 import { emitHook } from "../hooks.js"
 import { createStepLogger } from "../logger.js"
 import type { StepFinalize } from "../store.js"
+import { disposeAsyncResource, type AcquiredStepContext } from "./context-lifecycle.js"
 import {
   ABANDONED,
   retryStoreOp,
@@ -62,20 +61,6 @@ export function finalizeOfStep(stepKey: string, event: StepProduced): StepFinali
     metrics: outcome.metrics,
     ...attemptErrorOf(outcome),
     finishedAt: event.at,
-  }
-}
-
-async function disposeContext(
-  appCtx: unknown,
-  logger: LoggerClass,
-  step: { readonly workflowId: string; readonly stepId: string; readonly runId: string }
-): Promise<void> {
-  const dispose = (appCtx as { [Symbol.asyncDispose]?: () => Promise<void> } | null | undefined)?.[Symbol.asyncDispose]
-  if (typeof dispose !== "function") return
-  try {
-    await dispose.call(appCtx)
-  } catch (error) {
-    logger.warn("ctx() disposal failed", { ...step, error: getErrorMessage(error) })
   }
 }
 
@@ -164,12 +149,12 @@ export async function executeStep(params: {
   const abortReason = () =>
     runSignal.aborted ? deps.aborts.reason(runId) : timeoutController?.signal.aborted ? "timeout" : null
 
-  let appCtx: unknown
+  let acquiredCtx: AcquiredStepContext | undefined
   try {
     let outcome: DurableStepOutcome | undefined
     if (deps.ctx) {
       try {
-        appCtx = await deps.ctx({
+        acquiredCtx = await deps.ctx.acquire({
           runId,
           workflowId: workflow.id,
           stepId: definition.id,
@@ -195,7 +180,7 @@ export async function executeStep(params: {
       machine: before,
       runId,
       externalKey: run.externalKey,
-      ctx: appCtx,
+      ctx: acquiredCtx?.value,
       logger: stepLogger,
       signal,
       getAbortReason: abortReason,
@@ -203,6 +188,12 @@ export async function executeStep(params: {
     return { at: now(), outcome }
   } finally {
     if (timeoutTimer !== null) clearTimeout(timeoutTimer)
-    await disposeContext(appCtx, deps.logger, { workflowId: workflow.id, stepId: definition.id, runId })
+    if (acquiredCtx?.disposePerStep) {
+      await disposeAsyncResource(acquiredCtx.value, deps.logger, "ctx() disposal failed", {
+        workflowId: workflow.id,
+        stepId: definition.id,
+        runId,
+      })
+    }
   }
 }

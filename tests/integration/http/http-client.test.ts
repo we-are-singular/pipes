@@ -1,7 +1,7 @@
 import { createServer, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { afterEach, describe, expect, it } from "vitest"
-import { createHttpPipeClient } from "../../../src/index.js"
+import { PipeClient } from "../../../src/index.js"
 
 const servers: Server[] = []
 
@@ -33,7 +33,7 @@ async function startStubServer(
   return `http://127.0.0.1:${port}/v1`
 }
 
-describe("createHttpPipeClient hardening", () => {
+describe("PipeClient.http hardening", () => {
   it("lets options.headers override options.token (static, async, and case-insensitive)", async () => {
     const seen: (string | null)[] = []
     const captureFetch: typeof fetch = async (input, init) => {
@@ -42,7 +42,7 @@ describe("createHttpPipeClient hardening", () => {
       return Response.json({ data: [] })
     }
 
-    const staticOverride = createHttpPipeClient({
+    const staticOverride = PipeClient.http({
       baseUrl: "http://pipes.local/v1",
       token: "fallback-token",
       headers: { Authorization: "Bearer static-override" },
@@ -50,7 +50,7 @@ describe("createHttpPipeClient hardening", () => {
     })
     await staticOverride.listWorkflows()
 
-    const lowercaseOverride = createHttpPipeClient({
+    const lowercaseOverride = PipeClient.http({
       baseUrl: "http://pipes.local/v1",
       token: "fallback-token",
       headers: { authorization: "Custom lowercase-override" },
@@ -59,7 +59,7 @@ describe("createHttpPipeClient hardening", () => {
     await lowercaseOverride.listWorkflows()
 
     let counter = 0
-    const dynamicOverride = createHttpPipeClient({
+    const dynamicOverride = PipeClient.http({
       baseUrl: "http://pipes.local/v1",
       token: "fallback-token",
       headers: async () => {
@@ -71,7 +71,7 @@ describe("createHttpPipeClient hardening", () => {
     await dynamicOverride.listWorkflows()
     await dynamicOverride.listWorkflows()
 
-    const extraWithoutAuth = createHttpPipeClient({
+    const extraWithoutAuth = PipeClient.http({
       baseUrl: "http://pipes.local/v1",
       token: "kept-token",
       headers: () => ({ "X-Trace-Id": "trace-1" }),
@@ -89,17 +89,17 @@ describe("createHttpPipeClient hardening", () => {
   })
 
   it("aborts hung requests with api_timeout and supports disabling with timeoutMs: 0", async () => {
-    expect(() => createHttpPipeClient({ baseUrl: "http://pipes.local/v1", timeoutMs: -1 })).toThrow(
+    expect(() => PipeClient.http({ baseUrl: "http://pipes.local/v1", timeoutMs: -1 })).toThrow(
       expect.objectContaining({ name: "PipeError", code: "invalid_config" })
     )
-    expect(() => createHttpPipeClient({ baseUrl: "http://pipes.local/v1", timeoutMs: Number.NaN })).toThrow(
+    expect(() => PipeClient.http({ baseUrl: "http://pipes.local/v1", timeoutMs: Number.NaN })).toThrow(
       expect.objectContaining({ name: "PipeError", code: "invalid_config" })
     )
 
     const hangingUrl = await startStubServer(() => {
       // Intentionally leave the connection open without responding.
     })
-    const timedOut = createHttpPipeClient({ baseUrl: hangingUrl, timeoutMs: 80 })
+    const timedOut = PipeClient.http({ baseUrl: hangingUrl, timeoutMs: 80 })
     const started = Date.now()
     const error = await timedOut.listWorkflows().catch((cause: unknown) => cause)
     const elapsed = Date.now() - started
@@ -117,7 +117,7 @@ describe("createHttpPipeClient hardening", () => {
       res.write('{"data":')
       // Intentionally never call res.end().
     })
-    const bodyTimedOut = createHttpPipeClient({ baseUrl: stallingBodyUrl, timeoutMs: 80 })
+    const bodyTimedOut = PipeClient.http({ baseUrl: stallingBodyUrl, timeoutMs: 80 })
     const bodyError = await bodyTimedOut.listWorkflows().catch((cause: unknown) => cause)
     expect(bodyError).toMatchObject({
       name: "PipeError",
@@ -132,7 +132,7 @@ describe("createHttpPipeClient hardening", () => {
         res.end(JSON.stringify({ data: [] }))
       }, 120)
     })
-    const disabledTimeout = createHttpPipeClient({ baseUrl: slowUrl, timeoutMs: 0 })
+    const disabledTimeout = PipeClient.http({ baseUrl: slowUrl, timeoutMs: 0 })
     expect(await disabledTimeout.listWorkflows()).toEqual([])
   })
 
@@ -143,7 +143,7 @@ describe("createHttpPipeClient hardening", () => {
     })
 
     for (const clientTimeoutMs of [30_000, 0]) {
-      const client = createHttpPipeClient({ baseUrl: hangingUrl, timeoutMs: clientTimeoutMs })
+      const client = PipeClient.http({ baseUrl: hangingUrl, timeoutMs: clientTimeoutMs })
       const started = Date.now()
       const error = await client.waitForRun("run-hung", { timeoutMs: 120, pollIntervalMs: 20 }).catch(e => e)
       const elapsed = Date.now() - started
@@ -166,7 +166,7 @@ describe("createHttpPipeClient hardening", () => {
       }
       // Second poll hangs indefinitely.
     })
-    const client = createHttpPipeClient({ baseUrl: hangOnSecondUrl, timeoutMs: 30_000 })
+    const client = PipeClient.http({ baseUrl: hangOnSecondUrl, timeoutMs: 30_000 })
     const started = Date.now()
     const error = await client.waitForRun("run-2", { timeoutMs: 150, pollIntervalMs: 20 }).catch(e => e)
     const elapsed = Date.now() - started
@@ -179,7 +179,7 @@ describe("createHttpPipeClient hardening", () => {
     expect(elapsed).toBeLessThan(1_000)
 
     // 3) When client timeoutMs is shorter than waitForRun timeoutMs, a hung poll surfaces api_timeout.
-    const shortClient = createHttpPipeClient({ baseUrl: hangingUrl, timeoutMs: 60 })
+    const shortClient = PipeClient.http({ baseUrl: hangingUrl, timeoutMs: 60 })
     const shortError = await shortClient.waitForRun("run-3", { timeoutMs: 5_000 }).catch(e => e)
     expect(shortError).toMatchObject({
       name: "PipeError",
@@ -189,7 +189,7 @@ describe("createHttpPipeClient hardening", () => {
   })
 
   it("wraps throwing header providers as invalid_config and maps error-body timeouts to api_timeout", async () => {
-    const failingHeaders = createHttpPipeClient({
+    const failingHeaders = PipeClient.http({
       baseUrl: "http://pipes.local/v1",
       headers: async () => {
         throw new Error("token cache unavailable")
@@ -208,7 +208,7 @@ describe("createHttpPipeClient hardening", () => {
       res.writeHead(500, { "Content-Type": "application/json" })
       res.write('{"error":')
     })
-    const client = createHttpPipeClient({ baseUrl: stallingErrorUrl, timeoutMs: 80 })
+    const client = PipeClient.http({ baseUrl: stallingErrorUrl, timeoutMs: 80 })
     const errorBodyTimeout = await client.listWorkflows().catch((cause: unknown) => cause)
     expect(errorBodyTimeout).toMatchObject({
       name: "PipeError",
@@ -223,7 +223,7 @@ describe("createHttpPipeClient hardening", () => {
       res.writeHead(200, { "Content-Type": "application/json" })
       res.end(JSON.stringify({ data: { id: status === "completed" ? "done-run" : "busy-run", status } }))
     })
-    const client = createHttpPipeClient({ baseUrl: statusUrl })
+    const client = PipeClient.http({ baseUrl: statusUrl })
 
     expect(await client.waitForRun("done-run", { timeoutMs: 0 })).toMatchObject({
       id: "done-run",

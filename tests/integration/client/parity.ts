@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
 import {
-  createPipes,
+  defineWorkflow,
   NonRetriableError,
   type AnyWorkflowDefinition,
   type PipeClient,
@@ -37,25 +37,23 @@ const running = (run: PipeRun): boolean => run.status === "running"
 
 /** A 2-step workflow where step 1 succeeds and step 2 fails, to verify retry `startAt` semantics. */
 function stagedFailingWorkflow(): AnyWorkflowDefinition<any> {
-  const pipes = createPipes()
-  const staged = pipes.workflow({
+  return defineWorkflow({
     id: "staged",
     state: z.object({ prepared: z.number().int().default(0) }),
-    steps: ["prepare", "charge"] as const,
+    steps: ({ step }) => [
+      step("prepare", {
+        run: ({ next }) =>
+          next(draft => {
+            draft.prepared += 1
+          }),
+      }),
+      step("charge", {
+        run: () => {
+          throw new NonRetriableError("Charge failed.", { code: "charge_failed" })
+        },
+      }),
+    ],
   })
-  return staged.build([
-    staged.step("prepare", {
-      run: ({ next }) =>
-        next(draft => {
-          draft.prepared += 1
-        }),
-    }),
-    staged.step("charge", {
-      run: () => {
-        throw new NonRetriableError("Charge failed.", { code: "charge_failed" })
-      },
-    }),
-  ])
 }
 
 /**

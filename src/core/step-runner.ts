@@ -1,6 +1,6 @@
 import type { LoggerClass } from "@we-are-singular/logger"
 import { createStepHelpers, isPipeDirective, type StepDirective } from "./directives.js"
-import { NonRetriableError, getErrorMessage, isNonRetriableError } from "./errors.js"
+import { NonRetriableError, PipeError, getErrorMessage, isNonRetriableError } from "./errors.js"
 import { computeRetryBackoffMs, type WorkflowMachineState } from "./reducer.js"
 import { applyStatePatch, assertJsonSerializable, isPlainObject, validateStandardSchema } from "./state.js"
 import { DEFAULT_STEP_RETRY_POLICY, type StepBaseConfig, type StepDefinition, type StepRunContext } from "./step.js"
@@ -9,12 +9,9 @@ import type { WorkflowDefinition } from "./workflow.js"
 
 export type StepAbortReason = "cancel" | "timeout" | "shutdown" | "lease_lost"
 
-export interface ExecuteStepParams<
-  TState extends Record<string, unknown>,
-  TAppCtx,
-  TStepIds extends readonly string[],
-> {
-  readonly workflow: WorkflowDefinition<TState, TAppCtx, TStepIds>
+export interface ExecuteStepParams<TState extends object, TAppCtx, TStepIds extends readonly string[]> {
+  // oxlint-disable-next-line typescript/no-explicit-any
+  readonly workflow: WorkflowDefinition<TState, TAppCtx, TStepIds, string, any, any>
   readonly step: StepDefinition<TState, TAppCtx, TStepIds[number], unknown>
   readonly machine: WorkflowMachineState<TState, TStepIds[number]>
   readonly runId: string
@@ -92,8 +89,15 @@ export function classifyStepFailure(params: {
   }
 
   const isTimeout = abortReason === "timeout"
-  const nonRetriable = !isTimeout && isNonRetriableError(error)
-  const code = isTimeout ? "step_timeout" : nonRetriable ? error.code : "uncaught_error"
+  const isDefinitionError = !isTimeout && error instanceof PipeError && error.code === "definition_error"
+  const nonRetriable = (!isTimeout && isNonRetriableError(error)) || isDefinitionError
+  const code = isTimeout
+    ? "step_timeout"
+    : isDefinitionError
+      ? "definition_error"
+      : !isTimeout && isNonRetriableError(error)
+        ? error.code
+        : "uncaught_error"
   const message = getErrorMessage(error)
   const maxAttempts = step.retryPolicy?.maximumAttempts ?? DEFAULT_STEP_RETRY_POLICY.maximumAttempts
 
@@ -118,11 +122,9 @@ export function classifyStepFailure(params: {
  * Catches user exceptions so `pipes` retains complete retry, `NonRetriableError`, and abort
  * classification independent of OpenWorkflow's internal error serialization.
  */
-export async function executeStepAttempt<
-  TState extends Record<string, unknown>,
-  TAppCtx,
-  TStepIds extends readonly string[],
->(params: ExecuteStepParams<TState, TAppCtx, TStepIds>): Promise<DurableStepOutcome<TState, TStepIds[number]>> {
+export async function executeStepAttempt<TState extends object, TAppCtx, TStepIds extends readonly string[]>(
+  params: ExecuteStepParams<TState, TAppCtx, TStepIds>
+): Promise<DurableStepOutcome<TState, TStepIds[number]>> {
   const { workflow, step, machine, runId, externalKey, ctx, logger, signal } = params
   const nowMs = params.nowMs ?? Date.now
   const startedAtMs = nowMs()

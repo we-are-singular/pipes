@@ -1,16 +1,17 @@
 import type { LoggerClass } from "@we-are-singular/logger"
-import { getErrorMessage, PipeError } from "../core/errors.js"
-import { PipeApi, type PipeApiAddress, type PipeApiListenOptions, type PipeApiOptions } from "../http/api.js"
-import type { RunError } from "../core/types.js"
-import type { WorkflowDefinition } from "../core/workflow.js"
-import { defineWorkflow, Worker, type Workflow as EngineWorkflow } from "openworkflow"
+import { defineWorkflow as defineEngineWorkflow, Worker, type Workflow as EngineWorkflow } from "openworkflow"
 import type { SerializedError } from "openworkflow/backend"
+import type { PipeContextDefinition, PipeContextInput, RegisteredAppCtx } from "../core/context.js"
+import { getErrorMessage, PipeError } from "../core/errors.js"
+import type { RunError } from "../core/types.js"
+import type { AnyWorkflowDefinition, WorkflowCtxCarrier } from "../core/workflow.js"
+import { PipeApi, type PipeApiAddress, type PipeApiListenOptions, type PipeApiOptions } from "../http/api.js"
 import { AbortRegistry } from "./abort-registry.js"
 import { RunAdmissionController } from "./admission.js"
 import { createPipeClient, type PipeClient } from "./client.js"
 import { openControlBus, PostgresNotifyControlBus, type ControlBus } from "./control-bus.js"
 import { parseDatabaseConfig, type DatabaseConfig, type ResolvedDatabaseConfig } from "./database.js"
-import { createRunDriver, type PipeCtxFactory, type RunInput, type RunResult } from "./driver/index.js"
+import { ContextLifecycle, createRunDriver, type AnyWorkflow, type RunInput, type RunResult } from "./driver/index.js"
 import {
   assertTransitionBudget,
   connectionEngine,
@@ -26,15 +27,23 @@ import { createPipeHooks, emitHook, runEventOf, type PipeHookRegistry, type Pipe
 import { flushLogger, resolveLogger, toEngineLogger, type PipeLogger } from "./logger.js"
 import { signalAddress, type RunRecord } from "./store.js"
 
-/**
- * Any executable workflow bound to `TAppCtx`, whatever its state type and step ids. The state type only
- * appears in contravariant positions (`concurrencyKey`, step contexts), so erasing it takes `any`.
- */
-// oxlint-disable-next-line typescript/no-explicit-any
-export type AnyWorkflowDefinition<TAppCtx> = WorkflowDefinition<any, TAppCtx, any>
+export type { AnyWorkflowDefinition }
 
-export interface PipeServerOptions<TAppCtx = Record<string, never>> {
-  readonly workflows: readonly AnyWorkflowDefinition<TAppCtx>[]
+/**
+ * Context input accepted by `PipeServerOptions.ctx`: a `defineContext(...)` definition or a raw static
+ * object, per-step factory, or two-tier memoized closure.
+ */
+export type PipeServerCtxValue<TAppCtx extends object> = PipeContextDefinition<TAppCtx> | PipeContextInput<TAppCtx>
+
+type ResolvedServerCtxValue<TAppCtx extends object> = [TAppCtx] extends [Record<string, never>]
+  ? PipeServerCtxValue<object>
+  : PipeServerCtxValue<TAppCtx>
+
+export interface PipeServerBaseOptions<
+  TAppCtx extends object = RegisteredAppCtx,
+  TWorkflows extends readonly AnyWorkflowDefinition<TAppCtx>[] = readonly AnyWorkflowDefinition<TAppCtx>[],
+> {
+  readonly workflows: TWorkflows & readonly WorkflowCtxCarrier<TAppCtx>[]
   readonly database?: DatabaseConfig
   /**
    * Refuse a second run with the same `(workflowId, externalKey)` while one exists. Retried runs are
@@ -42,8 +51,8 @@ export interface PipeServerOptions<TAppCtx = Record<string, never>> {
    * enforced across nodes. Default: `false`.
    */
   readonly uniqueExternalKey?: boolean
-  /** Builds the per-step application context. See `PipeCtxFactory` for the disposal contract. */
-  readonly ctx?: PipeCtxFactory<TAppCtx>
+  /** Application context definition (`defineContext(...)`) or raw static/factory/two-tier `ctx`. */
+  readonly ctx?: ResolvedServerCtxValue<NoInfer<TAppCtx>>
   readonly logger?: PipeLogger
   /** Handlers registered before the server starts. `server.hooks` accepts more at any time. */
   readonly hooks?: Partial<PipeHooks>
@@ -67,6 +76,15 @@ export interface PipeServerOptions<TAppCtx = Record<string, never>> {
    */
   readonly http?: false | PipeApiListenOptions
 }
+
+export type PipeServerCtxRequirement<TAppCtx extends object> = [Record<string, never>] extends [TAppCtx]
+  ? { readonly ctx?: ResolvedServerCtxValue<TAppCtx> }
+  : { readonly ctx: PipeServerCtxValue<TAppCtx> }
+
+export type PipeServerOptions<
+  TAppCtx extends object = RegisteredAppCtx,
+  TWorkflows extends readonly AnyWorkflowDefinition<TAppCtx>[] = readonly AnyWorkflowDefinition<TAppCtx>[],
+> = PipeServerBaseOptions<TAppCtx, TWorkflows> & PipeServerCtxRequirement<NoInfer<TAppCtx>>
 
 /** Engine-side bookkeeping that is not part of the public `PipeServerOptions`. */
 interface ResolvedWorkerOptions {
@@ -123,22 +141,27 @@ function engineErrorCode(error: SerializedError): string {
  * can share a PostgreSQL database: the engine hands each run to exactly one of them, and cancels travel
  * between them over the control bus.
  */
-export class PipeServer<TAppCtx = Record<string, never>> {
+export class PipeServer<
+  TAppCtx extends object = RegisteredAppCtx,
+  const TWorkflows extends readonly AnyWorkflowDefinition<TAppCtx>[] = readonly AnyWorkflowDefinition<TAppCtx>[],
+> {
   readonly hooks: PipeHookRegistry
   readonly logger: LoggerClass
 
-  readonly #options: PipeServerOptions<TAppCtx>
+  readonly #options: PipeServerOptions<TAppCtx, TWorkflows>
   readonly #config: ResolvedDatabaseConfig
   readonly #workerOptions: ResolvedWorkerOptions
+  readonly #ctxLifecycle: ContextLifecycle
   readonly #aborts = new AbortRegistry()
   readonly #admission: RunAdmissionController
-  readonly #apis = new Set<PipeApi>()
+  // oxlint-disable-next-line typescript/no-explicit-any
+  readonly #apis = new Set<PipeApi<any>>()
   #connection: PipeConnection | null = null
   #engine: RunEngine | null = null
   #worker: Worker | null = null
   #bus: ControlBus | null = null
-  #client: PipeClient | null = null
-  #api: PipeApi | null = null
+  #client: PipeClient<TWorkflows> | null = null
+  #api: PipeApi<TWorkflows> | null = null
   #state: ServerState = "created"
   #lifecycle: Promise<void> = Promise.resolve()
   #lastOpKind: "start" | "stop" | null = null
@@ -149,7 +172,7 @@ export class PipeServer<TAppCtx = Record<string, never>> {
   #timers: NodeJS.Timeout[] = []
   #signalHandler: ((signal: NodeJS.Signals) => void) | null = null
 
-  constructor(options: PipeServerOptions<TAppCtx>) {
+  constructor(options: PipeServerOptions<TAppCtx, TWorkflows>) {
     this.#config = parseDatabaseConfig(options.database)
     this.#workerOptions = {
       concurrency: positiveInteger(options.worker?.concurrency, DEFAULT_CONCURRENCY, "concurrency"),
@@ -171,6 +194,7 @@ export class PipeServer<TAppCtx = Record<string, never>> {
     this.#options = options
     this.hooks = createPipeHooks(options.hooks)
     this.logger = resolveLogger(options.logger)
+    this.#ctxLifecycle = new ContextLifecycle(options.ctx, this.logger)
     this.#admission = new RunAdmissionController({
       aborts: this.#aborts,
       leaseDurationMs: this.#workerOptions.leaseDurationMs,
@@ -196,7 +220,7 @@ export class PipeServer<TAppCtx = Record<string, never>> {
    * build without them. The API is not listening until you call `listen()` on it; the `http` option does
    * that at the end of `start()`.
    */
-  api(options: PipeApiOptions = {}): PipeApi {
+  api(options: PipeApiOptions = {}): PipeApi<TWorkflows> {
     const connection = this.#connection
     const client = this.#client
     if (!connection || !client) {
@@ -204,7 +228,7 @@ export class PipeServer<TAppCtx = Record<string, never>> {
         code: "server_not_started",
       })
     }
-    const api = new PipeApi({
+    const api = new PipeApi<TWorkflows>({
       ...options,
       client,
       logger: options.logger ?? this.logger,
@@ -221,7 +245,7 @@ export class PipeServer<TAppCtx = Record<string, never>> {
    * A client over this server's own connection. Cancels take effect on this node immediately.
    * Only available while the server is running.
    */
-  get client(): PipeClient {
+  get client(): PipeClient<TWorkflows> {
     if (!this.#client) {
       throw new PipeError("PipeServer.client is available after start() resolves.", { code: "server_not_started" })
     }
@@ -316,7 +340,7 @@ export class PipeServer<TAppCtx = Record<string, never>> {
       await worker.start()
       // The HTTP server binds last: it is the step most likely to fail (a taken port), and by then there
       // is a worker, a bus, and a connection to roll back.
-      let api: PipeApi | null = null
+      let api: PipeApi<TWorkflows> | null = null
       if (this.#options.http) {
         api = this.api(this.#options.http)
         await api.listen(this.#options.http)
@@ -343,6 +367,9 @@ export class PipeServer<TAppCtx = Record<string, never>> {
       }
       this.#aborts.abortAll("shutdown")
       await this.#drainWorker(worker)
+      if (worker) {
+        await this.#quietly("Context disposal failed during rollback", () => this.#ctxLifecycle.close())
+      }
       await this.#quietly("Control bus close failed during rollback", () => bus?.close())
       await this.#quietly("Connection close failed during rollback", () => connection?.close())
       this.#forgetResources()
@@ -374,6 +401,7 @@ export class PipeServer<TAppCtx = Record<string, never>> {
     const aborted = this.#aborts.abortAll("shutdown")
     this.logger.info("PipeServer stopping", { activeRuns: aborted })
     await this.#drainWorker(worker)
+    await this.#quietly("Context disposal failed", () => this.#ctxLifecycle.close())
 
     await this.#quietly("Control bus close failed", () => bus?.close())
     await this.#quietly("Connection close failed", () => connection.close())
@@ -446,16 +474,16 @@ export class PipeServer<TAppCtx = Record<string, never>> {
       onRunFailed: (runId, error) => void this.#onEngineFailed(connection, runId, error),
     }
     const workflows = this.#options.workflows.map(workflow =>
-      defineWorkflow<RunInput, RunResult, RunInput>(
+      defineEngineWorkflow<RunInput, RunResult, RunInput>(
         // OpenWorkflow must never retry a run on its own: pipes owns retries, and a thrown driver error
         // is a bug or an outage that replaying user code would only make worse.
         { name: workflow.id, version: workflow.version, retryPolicy: SINGLE_ATTEMPT_POLICY },
-        createRunDriver(workflow, {
+        createRunDriver(workflow as unknown as AnyWorkflow, {
           store: connection.store,
           hooks: this.hooks,
           logger: this.logger,
           aborts: this.#aborts,
-          ctx: this.#options.ctx,
+          ctx: this.#ctxLifecycle,
           stepTimeoutMs: this.#workerOptions.stepTimeoutMs,
           isShuttingDown: () => this.#stopping,
           onExecutionEnded: runId => this.#admission.release(runId),

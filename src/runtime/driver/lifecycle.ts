@@ -9,6 +9,7 @@ import type { AbortRegistry } from "../abort-registry.js"
 import { SINGLE_ATTEMPT_POLICY } from "../engine/budget.js"
 import { emitHook, type PipeHookRegistry, type RunEvent, type StepEvent } from "../hooks.js"
 import { isTerminalRun, type CommitResult, type PipeStore, type RunProjection, type StepFinalize } from "../store.js"
+import type { ContextLifecycle } from "./context-lifecycle.js"
 
 /** JSON input OpenWorkflow persists with the run and hands back on every replay. */
 export interface RunInput {
@@ -28,30 +29,12 @@ export interface RunResult {
   readonly transitionSeq: number
 }
 
-export interface PipeCtxInfo {
-  readonly runId: string
-  readonly workflowId: string
-  readonly stepId: string
-  readonly externalKey: string | null
-  /** Aborted on cancel, step timeout, shutdown, or a lost lease. */
-  readonly signal: AbortSignal
-  /** Step-scoped child logger bound with the workflow, step, and run identifiers. */
-  readonly logger: LoggerClass
-}
-
-/**
- * Builds the per-step application context. Return a resource with `[Symbol.asyncDispose]` to have it
- * released after the step, whether the step succeeded or threw. If the factory itself throws, it owns
- * cleaning up anything it already acquired.
- */
-export type PipeCtxFactory<TAppCtx> = (info: PipeCtxInfo) => TAppCtx | Promise<TAppCtx>
-
 export interface RunDriverDependencies {
   readonly store: PipeStore
   readonly hooks: PipeHookRegistry
   readonly logger: LoggerClass
   readonly aborts: AbortRegistry
-  readonly ctx?: PipeCtxFactory<unknown>
+  readonly ctx?: ContextLifecycle
   readonly stepTimeoutMs: number
   /** True once `stop()` began draining: steps yield instead of starting new work. */
   readonly isShuttingDown: () => boolean

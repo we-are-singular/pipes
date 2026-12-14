@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net"
 import { afterEach, describe, expect, it } from "vitest"
 import { mountPipeApi, pipesHonoApp } from "../../../src/http/hono.js"
 import { toNodeHandler } from "../../../src/http/node.js"
-import { createHttpPipeClient, PipeServer } from "../../../src/index.js"
+import { PipeClient, PipeServer } from "../../../src/index.js"
 import { defineClientParitySuite, type ClientHarness } from "../client/parity.js"
 import { AUTH, bearer, TOKEN, workerWorkflows } from "./helpers.js"
 
@@ -75,7 +75,7 @@ const harness: ClientHarness = {
   name: "over mounted Hono",
   async open(workflows) {
     const { url } = await startHono({ workflows, prefix: "/pipes" })
-    return createHttpPipeClient({ baseUrl: url, token: TOKEN })
+    return PipeClient.http({ baseUrl: url, token: TOKEN })
   },
   close: closeAll,
 }
@@ -135,7 +135,7 @@ describe("http/hono: pipesHonoApp and mountPipeApi", () => {
         })
       ).json()
     ).toEqual({ echoed: { root: true } })
-    const client = createHttpPipeClient({ baseUrl: root.url, token: TOKEN })
+    const client = PipeClient.http({ baseUrl: root.url, token: TOKEN })
     const { run } = await client.trigger("tally", { state: { n: 4 } })
     expect((await client.waitForRun(run.id)).state).toEqual({ n: 8 })
 

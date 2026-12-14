@@ -3,7 +3,7 @@ import type { Backend } from "openworkflow/backend"
 import { describe, expect, it, vi } from "vitest"
 import { z } from "zod"
 import { buildStepKey } from "../../../src/core/reducer.js"
-import { createPipes, PipeError, type WorkflowDefinition } from "../../../src/index.js"
+import { defineWorkflow, PipeError, type WorkflowDefinition } from "../../../src/index.js"
 import { AbortRegistry } from "../../../src/runtime/abort-registry.js"
 import { createRunDriver, type RunInput, type RunResult } from "../../../src/runtime/driver/index.js"
 import { isGoneOrFinished } from "../../../src/runtime/engine/guard.js"
@@ -173,24 +173,26 @@ const loseOnce = (name: string): ((candidate: string) => boolean) => {
 }
 
 describe("runtime/driver recovery", () => {
-  const pipes = createPipes()
   const counting = () => {
-    const wf = pipes.workflow({ id: "recovery", state: State, steps: ["count", "tail"] as const })
     const body: string[] = []
-    const workflow = wf.build([
-      wf.step("count", {
-        run: ({ next }) => {
-          body.push("count")
-          return next({ n: 1 })
-        },
-      }),
-      wf.step("tail", {
-        run: ({ next }) => {
-          body.push("tail")
-          return next()
-        },
-      }),
-    ])
+    const workflow = defineWorkflow({
+      id: "recovery",
+      state: State,
+      steps: ({ step }) => [
+        step("count", {
+          run: ({ next }) => {
+            body.push("count")
+            return next({ n: 1 })
+          },
+        }),
+        step("tail", {
+          run: ({ next }) => {
+            body.push("tail")
+            return next()
+          },
+        }),
+      ],
+    })
     return { workflow, body }
   }
 
@@ -230,8 +232,13 @@ describe("runtime/driver recovery", () => {
   })
 
   it("does not replay step hooks for an outcome it adopted from the ledger", async () => {
-    const wf = pipes.workflow({ id: "recovery", state: State, steps: ["count"] as const })
-    const h = await createHarness(wf.build([wf.step("count", { run: ({ next }) => next() })]))
+    const h = await createHarness(
+      defineWorkflow({
+        id: "recovery",
+        state: State,
+        steps: ({ step }) => [step("count", { run: ({ next }) => next() })],
+      })
+    )
     h.engine.loseNext = loseOnce(stepKey("count"))
 
     await h.execute()
@@ -287,14 +294,17 @@ describe("runtime/driver recovery", () => {
   })
 
   it("abandons a run that was canceled while it was parked, without overwriting the cancel", async () => {
-    const wf = pipes.workflow({ id: "recovery", state: State, steps: ["gate", "tail"] as const })
     const h = await createHarness(
-      wf.build([
-        wf.step("gate", {
-          run: ({ waitFor, signalName, next }) => (signalName === null ? waitFor("go") : next({ n: 1 })),
-        }),
-        wf.step("tail", { run: ({ next }) => next({ n: 9 }) }),
-      ])
+      defineWorkflow({
+        id: "recovery",
+        state: State,
+        steps: ({ step }) => [
+          step("gate", {
+            run: ({ waitFor, signalName, next }) => (signalName === null ? waitFor("go") : next({ n: 1 })),
+          }),
+          step("tail", { run: ({ next }) => next({ n: 9 }) }),
+        ],
+      })
     )
     expect(await h.execute()).toEqual({ kind: "parked", park: "wait" })
     // The engine woke the run with a signal, the worker died before resolving it, and the run was then canceled.
@@ -322,17 +332,20 @@ describe("runtime/driver recovery", () => {
   })
 
   it("takes a buffered signal during the wait's poll, so the run never parks", async () => {
-    const wf = pipes.workflow({ id: "recovery", state: State, steps: ["gate", "tail"] as const })
     const h = await createHarness(
-      wf.build([
-        wf.step("gate", {
-          run: ({ waitFor, signalName, signalData, next }) => {
-            const payload = signalData as { ok?: boolean } | null
-            return signalName === null ? waitFor("go") : next({ n: payload?.ok ? 1 : 0 })
-          },
-        }),
-        wf.step("tail", { run: ({ next }) => next() }),
-      ])
+      defineWorkflow({
+        id: "recovery",
+        state: State,
+        steps: ({ step }) => [
+          step("gate", {
+            run: ({ waitFor, signalName, signalData, next }) => {
+              const payload = signalData as { ok?: boolean } | null
+              return signalName === null ? waitFor("go") : next({ n: payload?.ok ? 1 : 0 })
+            },
+          }),
+          step("tail", { run: ({ next }) => next() }),
+        ],
+      })
     )
     // The signal was buffered before the run got anywhere near its wait.
     await h.store.enqueueSignal(
@@ -357,8 +370,11 @@ describe("runtime/driver recovery", () => {
   })
 
   it("preserves structured PipeError.code on pipes_runs when the driver fails with malformed input or step-level PipeError", async () => {
-    const wf = pipes.workflow({ id: "bad-input", state: State, steps: ["only"] as const })
-    const workflow: WorkflowDefinition<any, any, any> = wf.build([wf.step("only", { run: ({ next }) => next() })])
+    const workflow: WorkflowDefinition<any, any, any> = defineWorkflow({
+      id: "bad-input",
+      state: State,
+      steps: ({ step }) => [step("only", { run: ({ next }) => next() })],
+    })
     const store = new MemoryPipeStore({ namespace: "default" })
     await store.migrate()
     const runId = "run-malformed-1"
@@ -493,16 +509,19 @@ describe("runtime/driver recovery", () => {
 
   it("exits cleanly on lease_lost without calling parkStep or overwriting the run projection", async () => {
     const aborts = new AbortRegistry()
-    const wf = pipes.workflow({ id: "lease-lost", state: State, steps: ["work"] as const })
-    const workflow: WorkflowDefinition<any, any, any> = wf.build([
-      wf.step("work", {
-        run: async ({ runId, signal, next }) => {
-          aborts.abort(runId, "lease_lost")
-          signal.throwIfAborted()
-          return next({ n: 99 })
-        },
-      }),
-    ])
+    const workflow: WorkflowDefinition<any, any, any> = defineWorkflow({
+      id: "lease-lost",
+      state: State,
+      steps: ({ step }) => [
+        step("work", {
+          run: async ({ runId, signal, next }) => {
+            aborts.abort(runId, "lease_lost")
+            signal.throwIfAborted()
+            return next({ n: 99 })
+          },
+        }),
+      ],
+    })
     const h = await createHarness(workflow)
     const parkSpy = vi.spyOn(h.store, "parkStep")
     const drive = createRunDriver(workflow, {
@@ -530,13 +549,16 @@ describe("runtime/driver recovery", () => {
   })
 
   it("retries transient store errors on getStepAttempt, consumeSignal, and markSignalDelivered", async () => {
-    const wf = pipes.workflow({ id: "wait-retry", state: State, steps: ["gate"] as const })
     const h = await createHarness(
-      wf.build([
-        wf.step("gate", {
-          run: ({ waitFor, signalName, next }) => (signalName === null ? waitFor("go") : next({ n: 5 })),
-        }),
-      ])
+      defineWorkflow({
+        id: "wait-retry",
+        state: State,
+        steps: ({ step }) => [
+          step("gate", {
+            run: ({ waitFor, signalName, next }) => (signalName === null ? waitFor("go") : next({ n: 5 })),
+          }),
+        ],
+      })
     )
     await h.store.enqueueSignal(
       {
@@ -586,15 +608,18 @@ describe("runtime/driver recovery", () => {
   it("registers AbortRegistry before beginStep so a cancel during beginStep stops user code from running", async () => {
     const aborts = new AbortRegistry()
     const ran: string[] = []
-    const wf = pipes.workflow({ id: "early-abort", state: State, steps: ["only"] as const })
-    const workflow: WorkflowDefinition<any, any, any> = wf.build([
-      wf.step("only", {
-        run: ({ next }) => {
-          ran.push("only")
-          return next({ n: 1 })
-        },
-      }),
-    ])
+    const workflow: WorkflowDefinition<any, any, any> = defineWorkflow({
+      id: "early-abort",
+      state: State,
+      steps: ({ step }) => [
+        step("only", {
+          run: ({ next }) => {
+            ran.push("only")
+            return next({ n: 1 })
+          },
+        }),
+      ],
+    })
     const h = await createHarness(workflow)
     const origBegin = h.store.beginStep.bind(h.store)
     h.store.beginStep = async (runId, start) => {

@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto"
+import type { StandardSchemaV1 } from "@standard-schema/spec"
 import type { LoggerClass } from "@we-are-singular/logger"
+import { buildHttpPipeClient, type HttpPipeClientOptions } from "../client/http-client.js"
 import { getErrorMessage, PipeError } from "../core/errors.js"
 import { applyStatePatch, assertJsonSerializable, isPlainObject, validateInitialState } from "../core/state.js"
-import type { PipeRun, StepAttemptRecord, TransitionRecord, WorkflowGraph } from "../core/types.js"
-import type { AnyWorkflowSpec, WorkflowSpec } from "../core/workflow.js"
+import type { PipeRun, RunStatus, StepAttemptRecord, TransitionRecord, WorkflowGraph } from "../core/types.js"
+import type { AnyWorkflowDefinition, WorkflowDefinition } from "../core/workflow.js"
 import { openControlBus } from "./control-bus.js"
 import { parseDatabaseConfig, type DatabaseConfig } from "./database.js"
 import type { RunInput } from "./driver/index.js"
@@ -47,28 +49,29 @@ export interface WorkflowDetail extends WorkflowInfo {
   readonly counts: WorkflowRunCounts
 }
 
-export interface TriggerOptions {
+export interface TriggerOptions<TState = Record<string, unknown>, TStepId extends string = string> {
   /** Initial state, validated against the workflow's state schema. */
-  readonly state: Record<string, unknown>
+  readonly state: TState
   /** Free-form business key to find the run by later. */
   readonly externalKey?: string | null
   /** Step to start at instead of the first one. */
-  readonly startAt?: string | null
+  readonly startAt?: TStepId | null
   /** Replaying the same key returns the original run instead of creating a second one. */
   readonly idempotencyKey?: string | null
 }
 
-export interface TriggerResult {
-  readonly run: PipeRun
+// oxlint-disable-next-line typescript/no-explicit-any
+export interface TriggerResult<TRun extends PipeRun<any, any> = PipeRun> {
+  readonly run: TRun
   /** False when an earlier call with the same `idempotencyKey` had already created the run. */
   readonly created: boolean
 }
 
-export interface SignalOptions {
+export interface SignalOptions<TStatePatch = Record<string, unknown>, TStepId extends string = string> {
   /** Partial state object merged in when the signal is consumed. */
-  readonly patch?: Record<string, unknown>
+  readonly patch?: TStatePatch
   /** Step to jump to when the signal is consumed instead of resuming the waiting step. */
-  readonly goto?: string
+  readonly goto?: TStepId
   readonly note?: string
   /** Sending the same key twice delivers exactly once. */
   readonly idempotencyKey?: string | null
@@ -86,49 +89,266 @@ export interface SignalReceipt {
   readonly duplicate: boolean
 }
 
-export interface RetryOptions {
+export interface RetryOptions<TStatePatch = Record<string, unknown>, TStepId extends string = string> {
   /** Step the new run starts at (default: the step the source run stopped on). */
-  readonly startAt?: string | null
+  readonly startAt?: TStepId | null
   /** Partial state object applied to the source run's final state before the new run starts. */
-  readonly patch?: Record<string, unknown>
+  readonly patch?: TStatePatch
   readonly note?: string
 }
 
-export interface WaitForRunOptions {
+// oxlint-disable-next-line typescript/no-explicit-any
+export interface WaitForRunOptions<TRun extends PipeRun<any, any> = PipeRun> {
   /** Give up after this long (default: 5 minutes). */
   readonly timeoutMs?: number
   /** How often to re-read the run (default: 100ms). */
   readonly pollIntervalMs?: number
   /** Predicate checked after each poll; resolves once it returns `true` (default: run reaches a terminal status). */
-  readonly until?: (run: PipeRun) => boolean
+  readonly until?: (run: TRun) => boolean
 }
+
+type IsAny<T> = 0 extends 1 & T ? true : false
+
+// oxlint-disable-next-line typescript/no-explicit-any
+type IsWideWorkflows<TWorkflows extends readonly AnyWorkflowDefinition<any>[]> = [TWorkflows[number]] extends [never]
+  ? true
+  : string extends TWorkflows[number]["id"]
+    ? true
+    : false
+
+// oxlint-disable-next-line typescript/no-explicit-any
+export type WorkflowIdArg<TWorkflows extends readonly AnyWorkflowDefinition<any>[]> =
+  IsWideWorkflows<TWorkflows> extends true ? string : TWorkflows[number]["id"]
+
+// oxlint-disable-next-line typescript/no-explicit-any
+type WorkflowById<TWorkflows extends readonly AnyWorkflowDefinition<any>[], TId extends string> = Extract<
+  TWorkflows[number],
+  { readonly id: TId }
+>
+
+type RunOfSingleWorkflow<TWf> =
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWf extends WorkflowDefinition<infer TStateOut, any, infer TStepIds, any, any, any>
+    ? IsAny<TStateOut> extends true
+      ? PipeRun<Record<string, unknown>, string>
+      : PipeRun<TStateOut, TStepIds extends readonly string[] ? TStepIds[number] : string>
+    : PipeRun<Record<string, unknown>, string>
+
+export type RunForWorkflow<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWorkflows extends readonly AnyWorkflowDefinition<any>[],
+  TId extends string = WorkflowIdArg<TWorkflows>,
+> =
+  IsAny<TId> extends true
+    ? // oxlint-disable-next-line typescript/no-explicit-any
+      PipeRun<any, any>
+    : IsWideWorkflows<TWorkflows> extends true
+      ? PipeRun<Record<string, unknown>, string>
+      : RunOfSingleWorkflow<WorkflowById<TWorkflows, TId>>
+
+type TriggerOptionsOfSingle<TWf> =
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWf extends WorkflowDefinition<any, any, infer TStepIds, any, infer TStateIn, any>
+    ? TriggerOptions<
+        IsAny<TStateIn> extends true ? Record<string, unknown> : TStateIn,
+        TStepIds extends readonly string[] ? TStepIds[number] : string
+      >
+    : TriggerOptions<Record<string, unknown>, string>
+
+export type TriggerOptionsFor<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWorkflows extends readonly AnyWorkflowDefinition<any>[],
+  TId extends string = WorkflowIdArg<TWorkflows>,
+> =
+  IsAny<TId> extends true
+    ? // oxlint-disable-next-line typescript/no-explicit-any
+      TriggerOptions<any, string>
+    : IsWideWorkflows<TWorkflows> extends true
+      ? TriggerOptions<Record<string, unknown>, string>
+      : TriggerOptionsOfSingle<WorkflowById<TWorkflows, TId>>
+
+type StepIdsOfWorkflow<TWf> =
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWf extends WorkflowDefinition<any, any, infer TStepIds, any, any, any>
+    ? IsAny<TStepIds> extends true
+      ? string
+      : TStepIds extends readonly string[]
+        ? TStepIds[number]
+        : string
+    : string
+
+type StateOutOfWorkflow<TWf> =
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWf extends WorkflowDefinition<infer TStateOut, any, any, any, any, any>
+    ? IsAny<TStateOut> extends true
+      ? Record<string, unknown>
+      : TStateOut
+    : Record<string, unknown>
+
+export type ListRunsFilterFor<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWorkflows extends readonly AnyWorkflowDefinition<any>[],
+  TId extends WorkflowIdArg<TWorkflows> | undefined = undefined,
+> =
+  IsAny<TId> extends true
+    ? ListRunsFilter
+    : {
+        readonly workflowId?: TId
+        readonly status?: RunStatus
+        readonly step?: IsWideWorkflows<TWorkflows> extends true
+          ? string
+          : [TId] extends [WorkflowIdArg<TWorkflows>]
+            ? TId extends string
+              ? StepIdsOfWorkflow<WorkflowById<TWorkflows, TId>>
+              : StepIdsOfWorkflow<TWorkflows[number]>
+            : StepIdsOfWorkflow<TWorkflows[number]>
+        readonly externalKey?: string
+      }
+
+type SignalSchemaForInWorkflow<TWf, TSignal extends string> =
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWf extends WorkflowDefinition<any, any, any, any, any, infer TSignals>
+    ? IsAny<TSignals> extends true
+      ? never
+      : TSignals extends Readonly<Record<string, StandardSchemaV1>>
+        ? TSignal extends keyof TSignals
+          ? TSignals[TSignal] extends StandardSchemaV1
+            ? StandardSchemaV1.InferInput<TSignals[TSignal]>
+            : never
+          : never
+        : never
+    : never
+
+export type SignalPayloadFor<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWorkflows extends readonly AnyWorkflowDefinition<any>[],
+  TSignal extends string,
+> =
+  IsWideWorkflows<TWorkflows> extends true
+    ? unknown
+    : [SignalSchemaForInWorkflow<TWorkflows[number], TSignal>] extends [never]
+      ? unknown
+      : SignalSchemaForInWorkflow<TWorkflows[number], TSignal>
+
+type PartialOfEach<T> = T extends object ? Partial<T> : Record<string, unknown>
+
+// oxlint-disable-next-line typescript/no-explicit-any
+export type SignalOptionsFor<TWorkflows extends readonly AnyWorkflowDefinition<any>[]> =
+  IsWideWorkflows<TWorkflows> extends true
+    ? SignalOptions
+    : SignalOptions<PartialOfEach<StateOutOfWorkflow<TWorkflows[number]>>, StepIdsOfWorkflow<TWorkflows[number]>>
+
+// oxlint-disable-next-line typescript/no-explicit-any
+export type RetryOptionsFor<TWorkflows extends readonly AnyWorkflowDefinition<any>[]> =
+  IsWideWorkflows<TWorkflows> extends true
+    ? RetryOptions
+    : RetryOptions<PartialOfEach<StateOutOfWorkflow<TWorkflows[number]>>, StepIdsOfWorkflow<TWorkflows[number]>>
 
 /**
- * Control plane over workflow runs. `createHttpPipeClient` exposes the very same methods over HTTP, so
+ * Unwraps a `PipeServer`, `PipeApi`, `TestPipeServer`, `PipeClient`, workflow tuple, or single
+ * `WorkflowDefinition` into a `readonly AnyWorkflowDefinition[]` tuple for `PipeClient.http<TSource>()`.
+ */
+export type ExtractWorkflows<TSource> = TSource extends { readonly client: PipeClient<infer TWorkflows> }
+  ? TWorkflows
+  : TSource extends PipeClient<infer TWorkflows>
+    ? TWorkflows
+    : // oxlint-disable-next-line typescript/no-explicit-any
+      TSource extends readonly AnyWorkflowDefinition<any>[]
+      ? TSource
+      : // oxlint-disable-next-line typescript/no-explicit-any
+        TSource extends AnyWorkflowDefinition<any>
+        ? readonly [TSource]
+        : // oxlint-disable-next-line typescript/no-explicit-any
+          readonly AnyWorkflowDefinition<any>[]
+
+/**
+ * Infers the trigger input state shape (`z.input<...>`) for workflow `TId` from any `TSource` accepted by
+ * `PipeClient.http<TSource>()` (`typeof server`, `typeof api`, `TestPipeServer`, `PipeClient`, workflow tuple,
+ * or single workflow).
+ */
+export type InferWorkflowStateInput<
+  TSource,
+  TId extends WorkflowIdArg<ExtractWorkflows<TSource>> = WorkflowIdArg<ExtractWorkflows<TSource>>,
+> = TriggerOptionsFor<ExtractWorkflows<TSource>, TId>["state"]
+
+/**
+ * Infers the frozen `DeepReadonly` snapshot state shape (`PipeRun["state"]`) for workflow `TId` from any
+ * `TSource` accepted by `PipeClient.http<TSource>()`.
+ */
+export type InferWorkflowState<
+  TSource,
+  TId extends WorkflowIdArg<ExtractWorkflows<TSource>> = WorkflowIdArg<ExtractWorkflows<TSource>>,
+> = RunForWorkflow<ExtractWorkflows<TSource>, TId>["state"]
+
+/**
+ * Infers the input payload type for signal `TSignal` from any `TSource` accepted by `PipeClient.http<TSource>()`.
+ * Returns `unknown` for undeclared/ad-hoc signals or untyped sources.
+ */
+export type InferSignalPayload<TSource, TSignal extends string> = SignalPayloadFor<ExtractWorkflows<TSource>, TSignal>
+
+/** Type-only phantom brand preserving `TWorkflows` across `PipeClient` subtypes such as `OwnedPipeClient`. */
+declare const PIPE_CLIENT_WORKFLOWS_BRAND: unique symbol
+
+/**
+ * Control plane over workflow runs. `PipeClient.http` exposes the exact same typed methods over HTTP, so
  * code written against this interface runs unchanged against a remote deployment.
  */
-export interface PipeClient {
+export interface PipeClient<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWorkflows extends readonly AnyWorkflowDefinition<any>[] = readonly AnyWorkflowDefinition<any>[],
+> {
+  readonly [PIPE_CLIENT_WORKFLOWS_BRAND]?: TWorkflows
   listWorkflows(): Promise<readonly WorkflowInfo[]>
   /** The workflow's graph plus its run counts by status and current step. */
-  getWorkflow(workflowId: string): Promise<WorkflowDetail>
+  getWorkflow(workflowId: WorkflowIdArg<TWorkflows>): Promise<WorkflowDetail>
   /** Run counts by status and current step. */
-  getWorkflowSummary(workflowId: string): Promise<WorkflowRunCounts>
-  trigger(workflowId: string, options: TriggerOptions): Promise<TriggerResult>
-  getRun(runId: string): Promise<PipeRun>
-  listRuns(filter?: ListRunsFilter, page?: PageRequest): Promise<Page<PipeRun>>
+  getWorkflowSummary(workflowId: WorkflowIdArg<TWorkflows>): Promise<WorkflowRunCounts>
+  trigger<TId extends WorkflowIdArg<TWorkflows>>(
+    workflowId: TId,
+    options: TriggerOptionsFor<TWorkflows, TId>
+  ): Promise<TriggerResult<RunForWorkflow<TWorkflows, TId>>>
+  getRun<TId extends WorkflowIdArg<TWorkflows> = WorkflowIdArg<TWorkflows>>(
+    runId: string
+  ): Promise<RunForWorkflow<TWorkflows, TId>>
+  listRuns<TId extends WorkflowIdArg<TWorkflows> | undefined = undefined>(
+    filter?: ListRunsFilterFor<TWorkflows, TId>,
+    page?: PageRequest
+  ): Promise<
+    Page<
+      [TId] extends [WorkflowIdArg<TWorkflows>]
+        ? TId extends WorkflowIdArg<TWorkflows>
+          ? RunForWorkflow<TWorkflows, TId>
+          : RunForWorkflow<TWorkflows, WorkflowIdArg<TWorkflows>>
+        : RunForWorkflow<TWorkflows, WorkflowIdArg<TWorkflows>>
+    >
+  >
   listSteps(runId: string, page?: PageRequest): Promise<Page<StepAttemptRecord>>
   listHistory(runId: string, page?: PageRequest): Promise<Page<TransitionRecord>>
-  signal(runId: string, name: string, data?: unknown, options?: SignalOptions): Promise<SignalReceipt>
-  cancel(runId: string): Promise<PipeRun>
-  retry(runId: string, options?: RetryOptions): Promise<PipeRun>
+  signal<const TSignal extends string = string>(
+    runId: string,
+    name: TSignal,
+    data?: SignalPayloadFor<TWorkflows, NoInfer<TSignal>>,
+    options?: SignalOptionsFor<TWorkflows>
+  ): Promise<SignalReceipt>
+  cancel(runId: string): Promise<RunForWorkflow<TWorkflows, WorkflowIdArg<TWorkflows>>>
+  retry(
+    runId: string,
+    options?: RetryOptionsFor<TWorkflows>
+  ): Promise<RunForWorkflow<TWorkflows, WorkflowIdArg<TWorkflows>>>
   /** Resolve with the run once `options.until` returns true, or once it is `completed`, `failed`, or `canceled` by default. */
-  waitForRun(runId: string, options?: WaitForRunOptions): Promise<PipeRun>
+  waitForRun<TId extends WorkflowIdArg<TWorkflows> = WorkflowIdArg<TWorkflows>>(
+    runId: string,
+    options?: WaitForRunOptions<RunForWorkflow<TWorkflows, TId>>
+  ): Promise<RunForWorkflow<TWorkflows, TId>>
 }
 
-export interface PipeClientDependencies {
+export interface PipeClientDependencies<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWorkflows extends readonly AnyWorkflowDefinition<any>[] = readonly AnyWorkflowDefinition<any>[],
+> {
   readonly store: PipeStore
   /** Workflows this process knows about. Anything else fails with `workflow_not_found`. */
-  readonly workflows: readonly AnyWorkflowSpec[]
+  readonly workflows: TWorkflows
   readonly engine: RunEngine
   readonly hooks?: PipeHookRegistry
   readonly logger?: LoggerClass
@@ -140,6 +360,9 @@ export interface PipeClientDependencies {
   readonly onCanceled?: (run: RunRecord) => Promise<void>
 }
 
+// oxlint-disable-next-line typescript/no-explicit-any
+type ErasedWorkflow = WorkflowDefinition<Record<string, unknown>, any, readonly string[], string, any, any>
+
 /** The parts of a signal that an `idempotencyKey` stays bound to. */
 type SignalContent = Pick<SignalEnvelope, "signalName" | "payload" | "patch" | "gotoStep" | "note">
 
@@ -147,7 +370,7 @@ function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-function infoOf(spec: WorkflowSpec): WorkflowInfo {
+function infoOf(spec: ErasedWorkflow): WorkflowInfo {
   return {
     id: spec.id,
     version: spec.version,
@@ -212,7 +435,7 @@ function sameSignalContent(a: SignalContent, b: SignalContent): boolean {
   )
 }
 
-function resolveStartStep(spec: WorkflowSpec, startAt: string | null | undefined): string {
+function resolveStartStep(spec: ErasedWorkflow, startAt: string | null | undefined): string {
   if (startAt === undefined || startAt === null) {
     const first = spec.steps[0]
     if (first === undefined) throw fail("invalid_config", `Workflow "${spec.id}" declares no steps.`, 500)
@@ -234,23 +457,24 @@ class RunService implements PipeClient {
   readonly #logger: LoggerClass
   readonly #now: () => string
   readonly #onCanceled: ((run: RunRecord) => Promise<void>) | undefined
-  readonly #specs: ReadonlyMap<string, WorkflowSpec>
+  readonly #specs: ReadonlyMap<string, ErasedWorkflow>
 
-  constructor(deps: PipeClientDependencies) {
+  // oxlint-disable-next-line typescript/no-explicit-any
+  constructor(deps: PipeClientDependencies<readonly AnyWorkflowDefinition<any>[]>) {
     this.#store = deps.store
     this.#engine = deps.engine
     this.#hooks = deps.hooks ?? createPipeHooks()
     this.#logger = deps.logger ?? resolveLogger({ level: "silent" })
     this.#now = deps.now ?? (() => new Date().toISOString())
     this.#onCanceled = deps.onCanceled
-    this.#specs = new Map(deps.workflows.map(spec => [spec.id, spec]))
+    this.#specs = new Map(deps.workflows.map(spec => [spec.id, spec as ErasedWorkflow]))
   }
 
   #warn(message: string, error: unknown, runId: string): void {
     this.#logger.warn(message, { runId, error: getErrorMessage(error) })
   }
 
-  #spec(workflowId: string): WorkflowSpec {
+  #spec(workflowId: string): ErasedWorkflow {
     const spec = this.#specs.get(workflowId)
     if (!spec) throw fail("workflow_not_found", `Workflow "${workflowId}" is not registered.`, 404, { workflowId })
     return spec
@@ -340,7 +564,7 @@ class RunService implements PipeClient {
    * executes a run that `pipes_runs` cannot see.
    */
   async #insertRun(params: {
-    readonly spec: WorkflowSpec
+    readonly spec: ErasedWorkflow
     readonly input: RunInput
     readonly externalKey: string | null
     readonly retriedFromRunId: string | null
@@ -634,14 +858,15 @@ export function runWaitTimeoutError(
  * one read (even when `timeoutMs <= 0`) and hands `read` the remaining wait budget in milliseconds so
  * remote transports can cap each request to the deadline.
  */
-export async function pollUntilFinished(
-  read: (remainingMs: number) => Promise<PipeRun>,
-  options: WaitForRunOptions
-): Promise<PipeRun> {
+// oxlint-disable-next-line typescript/no-explicit-any
+export async function pollUntilFinished<TRun extends PipeRun<any, any> = PipeRun>(
+  read: (remainingMs: number) => Promise<TRun>,
+  options: WaitForRunOptions<TRun>
+): Promise<TRun> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_RUN_TIMEOUT_MS
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_WAIT_RUN_POLL_MS
   const hasCustomCondition = options.until !== undefined
-  const done = options.until ?? ((run: PipeRun) => isTerminalRun(run.status))
+  const done = options.until ?? ((run: TRun) => isTerminalRun(run.status))
   const deadline = Date.now() + timeoutMs
   for (;;) {
     const remainingBeforeRead = Math.max(0, deadline - Date.now())
@@ -662,13 +887,19 @@ export async function pollUntilFinished(
  * Build a `PipeClient` on top of a store and an engine. `PipeServer` shares its own connection this way;
  * a stateless `PipeApi` process builds one over a connection it opens itself.
  */
-export function createPipeClient(deps: PipeClientDependencies): PipeClient {
-  return new RunService(deps)
+// oxlint-disable-next-line typescript/no-explicit-any
+export function createPipeClient<const TWorkflows extends readonly AnyWorkflowDefinition<any>[]>(
+  deps: PipeClientDependencies<TWorkflows>
+): PipeClient<TWorkflows> {
+  return new RunService(deps) as unknown as PipeClient<TWorkflows>
 }
 
-export interface PipeClientOptions {
-  /** Specs of the workflows this client may trigger, signal, and retry. */
-  readonly workflows: readonly AnyWorkflowSpec[]
+export interface PipeClientOptions<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWorkflows extends readonly AnyWorkflowDefinition<any>[] = readonly AnyWorkflowDefinition<any>[],
+> {
+  /** Definitions of the workflows this client may trigger, signal, and retry. */
+  readonly workflows: TWorkflows
   readonly database?: DatabaseConfig
   readonly uniqueExternalKey?: boolean
   readonly logger?: PipeLogger
@@ -676,18 +907,19 @@ export interface PipeClientOptions {
 }
 
 /** A `PipeClient` that opened its own database connection, and therefore has to close it. */
-export interface OwnedPipeClient extends PipeClient {
+export interface OwnedPipeClient<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWorkflows extends readonly AnyWorkflowDefinition<any>[] = readonly AnyWorkflowDefinition<any>[],
+> extends PipeClient<TWorkflows> {
   /** Verify the database answers, rejecting when it cannot be reached. */
   ping(): Promise<void>
   close(): Promise<void>
 }
 
-/**
- * Open a database connection and return a `PipeClient` over it, without starting a worker. This is what
- * a standalone `PipeApi` runs on: it can trigger, signal, cancel, and retry runs that other processes
- * execute.
- */
-export async function openPipeClient(options: PipeClientOptions): Promise<OwnedPipeClient> {
+// oxlint-disable-next-line typescript/no-explicit-any
+async function openDirectPipeClient<const TWorkflows extends readonly AnyWorkflowDefinition<any>[]>(
+  options: PipeClientOptions<TWorkflows>
+): Promise<OwnedPipeClient<TWorkflows>> {
   const logger = resolveLogger(options.logger)
   const connection = await openPipeConnection(parseDatabaseConfig(options.database), {
     uniqueExternalKey: options.uniqueExternalKey ?? false,
@@ -715,4 +947,23 @@ export async function openPipeClient(options: PipeClientOptions): Promise<OwnedP
       await connection.close()
     },
   })
+}
+
+/**
+ * Factory namespace merged with the `PipeClient<TWorkflows>` interface:
+ * - `PipeClient.open({ workflows, database })`: direct database control client without starting a worker.
+ * - `PipeClient.http<TSource>({ baseUrl, token })`: remote HTTP control client with zero runtime engine state.
+ */
+export const PipeClient: {
+  // oxlint-disable-next-line typescript/no-explicit-any
+  open<const TWorkflows extends readonly AnyWorkflowDefinition<any>[]>(
+    options: PipeClientOptions<TWorkflows>
+  ): Promise<OwnedPipeClient<TWorkflows>>
+  // oxlint-disable-next-line typescript/no-explicit-any
+  http<TSource = readonly AnyWorkflowDefinition<any>[]>(
+    options: HttpPipeClientOptions
+  ): PipeClient<ExtractWorkflows<TSource>>
+} = {
+  open: openDirectPipeClient,
+  http: buildHttpPipeClient,
 }

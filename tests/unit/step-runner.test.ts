@@ -4,7 +4,7 @@ import { z } from "zod"
 import { createInitialMachineState, reduceStepOutcome, reduceWaitTimeout } from "../../src/core/reducer.js"
 import { validateInitialState } from "../../src/core/state.js"
 import { executeStepAttempt, type StepAbortReason } from "../../src/core/step-runner.js"
-import { NonRetriableError, createPipes } from "../../src/index.js"
+import { NonRetriableError, PipeError, defineStep, defineWorkflow } from "../../src/index.js"
 
 const State = z.object({
   id: z.string(),
@@ -14,9 +14,9 @@ const State = z.object({
 
 describe("core/step-runner", () => {
   it("evaluates run -> decide -> Immer -> Standard Schema and aggregates generic metrics cleanly", async () => {
-    const pipes = createPipes<{ multiplier: number }>()
-    const wf = pipes.workflow({ id: "calc", state: State, steps: ["compute", "finish"] as const })
-    const compute = wf.step("compute", {
+    const step = defineStep<z.infer<typeof State>, { multiplier: number }>()
+    const compute = step({
+      id: "compute",
       output: z.object({ doubled: z.number() }),
       run: async ({ state, ctx, recordMetrics }) => {
         recordMetrics({
@@ -38,13 +38,14 @@ describe("core/step-runner", () => {
         })
       },
     })
-    const built = wf.build([compute, wf.step("finish", { run: () => {} })])
+    const finish = step({ id: "finish", run: () => {} })
+    const built = defineWorkflow({ id: "calc", state: State, steps: [compute, finish] })
     const init = await validateInitialState(State, { id: "r1", value: 7 })
     const machine = createInitialMachineState(built, init)
 
     const outcome = await executeStepAttempt({
       workflow: built,
-      step: compute,
+      step: built.stepMap.compute,
       machine,
       runId: "run_1",
       externalKey: "r1",
@@ -66,23 +67,26 @@ describe("core/step-runner", () => {
   })
 
   it("handles direct steps returning partial state patches, void, and rejects invalid outputs/directives", async () => {
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "direct", state: State, steps: ["patch", "badOut", "badDirect"] as const })
-    const patchStep = wf.step("patch", { run: () => ({ value: 42 }) })
-    const badOutStep = wf.step("badOut", {
-      output: z.object({ ok: z.boolean() }),
-      run: () => ({ ok: "nope" as unknown as boolean }),
-      decide: ({ next }) => next(),
+    const built = defineWorkflow({
+      id: "direct",
+      state: State,
+      steps: ({ step }) => [
+        step("patch", { run: () => ({ value: 42 }) }),
+        step("badOut", {
+          output: z.object({ ok: z.boolean() }),
+          run: () => ({ ok: "nope" as unknown as boolean }),
+          decide: ({ next }) => next(),
+        }),
+        step("badDirect", {
+          run: () => 123 as unknown as void,
+        }),
+      ],
     })
-    const badDirectStep = wf.step("badDirect", {
-      run: () => 123 as unknown as void,
-    })
-    const built = wf.build([patchStep, badOutStep, badDirectStep])
     const init = await validateInitialState(State, { id: "r1" })
 
     const okRes = await executeStepAttempt({
       workflow: built,
-      step: patchStep,
+      step: built.stepMap.patch,
       machine: createInitialMachineState(built, init, { startAt: "patch" }),
       runId: "run_1",
       externalKey: null,
@@ -94,7 +98,7 @@ describe("core/step-runner", () => {
 
     const badOutRes = await executeStepAttempt({
       workflow: built,
-      step: badOutStep,
+      step: built.stepMap.badOut,
       machine: createInitialMachineState(built, init, { startAt: "badOut" }),
       runId: "run_1",
       externalKey: null,
@@ -106,7 +110,7 @@ describe("core/step-runner", () => {
 
     const badDirectRes = await executeStepAttempt({
       workflow: built,
-      step: badDirectStep,
+      step: built.stepMap.badDirect,
       machine: createInitialMachineState(built, init, { startAt: "badDirect" }),
       runId: "run_1",
       externalKey: null,
@@ -117,27 +121,36 @@ describe("core/step-runner", () => {
     expect(badDirectRes).toMatchObject({ kind: "failed", error: { code: "invalid_directive", retryable: false } })
   })
 
-  it("owns retries via retryPolicy and aborts retries immediately on NonRetriableError", async () => {
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "retry-test", state: State, steps: ["flaky", "fatal"] as const })
-    const flaky = wf.step("flaky", {
-      retryPolicy: { maximumAttempts: 3, initialIntervalMs: 500, backoffCoefficient: 2 },
-      run: () => {
-        throw new Error("upstream 503")
-      },
+  it("owns retries via retryPolicy and aborts retries immediately on NonRetriableError or definition_error", async () => {
+    const built = defineWorkflow({
+      id: "retry-test",
+      state: State,
+      steps: ({ step }) => [
+        step("flaky", {
+          retryPolicy: { maximumAttempts: 3, initialIntervalMs: 500, backoffCoefficient: 2 },
+          run: () => {
+            throw new Error("upstream 503")
+          },
+        }),
+        step("fatal", {
+          retryPolicy: { maximumAttempts: 3, initialIntervalMs: 500 },
+          run: () => {
+            throw new NonRetriableError("Lead does not exist", { code: "not_found" })
+          },
+        }),
+        step("defErr", {
+          retryPolicy: { maximumAttempts: 3, initialIntervalMs: 500 },
+          run: () => {
+            throw new PipeError("Bad context definition", { code: "definition_error" })
+          },
+        }),
+      ],
     })
-    const fatal = wf.step("fatal", {
-      retryPolicy: { maximumAttempts: 3, initialIntervalMs: 500 },
-      run: () => {
-        throw new NonRetriableError("Lead does not exist", { code: "not_found" })
-      },
-    })
-    const built = wf.build([flaky, fatal])
     const init = await validateInitialState(State, { id: "r1" })
 
     const out1 = await executeStepAttempt({
       workflow: built,
-      step: flaky,
+      step: built.stepMap.flaky,
       machine: createInitialMachineState(built, init, { startAt: "flaky" }),
       runId: "run_1",
       externalKey: null,
@@ -149,7 +162,7 @@ describe("core/step-runner", () => {
 
     const outFatal = await executeStepAttempt({
       workflow: built,
-      step: fatal,
+      step: built.stepMap.fatal,
       machine: createInitialMachineState(built, init, { startAt: "fatal" }),
       runId: "run_1",
       externalKey: null,
@@ -158,18 +171,33 @@ describe("core/step-runner", () => {
       signal: new AbortController().signal,
     })
     expect(outFatal).toMatchObject({ kind: "failed", error: { code: "not_found", retryable: false } })
+
+    const outDefErr = await executeStepAttempt({
+      workflow: built,
+      step: built.stepMap.defErr,
+      machine: createInitialMachineState(built, init, { startAt: "defErr" }),
+      runId: "run_1",
+      externalKey: null,
+      ctx: {},
+      logger: createNoopLogger(),
+      signal: new AbortController().signal,
+    })
+    expect(outDefErr).toMatchObject({ kind: "failed", error: { code: "definition_error", retryable: false } })
   })
 
   it("classifies shutdown, cancel, lease_lost, and timeout aborts accurately", async () => {
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "abort-test", state: State, steps: ["work"] as const })
-    const work = wf.step("work", {
-      retryPolicy: { maximumAttempts: 2, initialIntervalMs: 100 },
-      run: async ({ signal }) => {
-        signal.throwIfAborted()
-      },
+    const built = defineWorkflow({
+      id: "abort-test",
+      state: State,
+      steps: ({ step }) => [
+        step("work", {
+          retryPolicy: { maximumAttempts: 2, initialIntervalMs: 100 },
+          run: async ({ signal }) => {
+            signal.throwIfAborted()
+          },
+        }),
+      ],
     })
-    const built = wf.build([work])
     const init = await validateInitialState(State, { id: "r1" })
     const machine = createInitialMachineState(built, init)
 
@@ -178,7 +206,7 @@ describe("core/step-runner", () => {
       controller.abort(new Error(reason))
       return executeStepAttempt({
         workflow: built,
-        step: work,
+        step: built.stepMap.work,
         machine,
         runId: "run_1",
         externalKey: null,
@@ -199,36 +227,35 @@ describe("core/step-runner", () => {
   })
 
   it("fails immediately without infra_retry on invalid directive arguments or non-JSON wait meta", async () => {
-    const pipes = createPipes()
-    const wf = pipes.workflow({
+    const retryPolicy = { maximumAttempts: 3, initialIntervalMs: 100 }
+    const built = defineWorkflow({
       id: "directive-errors",
       state: State,
-      steps: ["badRetry", "badWaitTimeout", "badSleep", "badMeta"] as const,
+      steps: ({ step }) => [
+        step("badRetry", { retryPolicy, run: ({ retry }) => retry({ delayMs: -1 }) }),
+        step("badWaitTimeout", {
+          retryPolicy,
+          run: ({ waitFor }) => waitFor("approval", { timeoutMs: 1e16 }),
+        }),
+        step("badSleep", { retryPolicy, run: ({ sleep }) => sleep(-10) }),
+        step("badMeta", {
+          retryPolicy,
+          run: ({ waitFor }) => waitFor("approval", { meta: { at: new Date() } }),
+        }),
+      ],
     })
-    const retryPolicy = { maximumAttempts: 3, initialIntervalMs: 100 }
-    const badRetry = wf.step("badRetry", { retryPolicy, run: ({ retry }) => retry({ delayMs: -1 }) })
-    const badWaitTimeout = wf.step("badWaitTimeout", {
-      retryPolicy,
-      run: ({ waitFor }) => waitFor("approval", { timeoutMs: 1e16 }),
-    })
-    const badSleep = wf.step("badSleep", { retryPolicy, run: ({ sleep }) => sleep(-10) })
-    const badMeta = wf.step("badMeta", {
-      retryPolicy,
-      run: ({ waitFor }) => waitFor("approval", { meta: { at: new Date() } }),
-    })
-    const built = wf.build([badRetry, badWaitTimeout, badSleep, badMeta])
     const init = await validateInitialState(State, { id: "r1" })
 
-    for (const [step, expectedCode] of [
-      [badRetry, "invalid_directive"],
-      [badWaitTimeout, "invalid_directive"],
-      [badSleep, "invalid_directive"],
-      [badMeta, "state_not_serializable"],
+    for (const [stepId, expectedCode] of [
+      ["badRetry", "invalid_directive"],
+      ["badWaitTimeout", "invalid_directive"],
+      ["badSleep", "invalid_directive"],
+      ["badMeta", "state_not_serializable"],
     ] as const) {
       const outcome = await executeStepAttempt({
         workflow: built,
-        step,
-        machine: createInitialMachineState(built, init, { startAt: step.id }),
+        step: built.stepMap[stepId],
+        machine: createInitialMachineState(built, init, { startAt: stepId }),
         runId: "run_1",
         externalKey: null,
         ctx: {},
@@ -240,30 +267,33 @@ describe("core/step-runner", () => {
   })
 
   it("threads timedOutSignal into both step.run() and step.decide()", async () => {
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "timeout-ctx", state: State, steps: ["gate"] as const })
     const observed: {
       phase: "run" | "decide"
       signalName: string | null
       timedOutSignal: string | null
     }[] = []
-    const gate = wf.step("gate", {
-      run: ({ signalName, timedOutSignal }) => {
-        observed.push({ phase: "run", signalName, timedOutSignal })
-        return { timedOut: timedOutSignal !== null }
-      },
-      decide: ({ output, signalName, timedOutSignal, next }) => {
-        observed.push({ phase: "decide", signalName, timedOutSignal })
-        return next({ note: output.timedOut ? `timed_out:${timedOutSignal}` : "fresh" })
-      },
+    const built = defineWorkflow({
+      id: "timeout-ctx",
+      state: State,
+      steps: ({ step }) => [
+        step("gate", {
+          run: ({ signalName, timedOutSignal }) => {
+            observed.push({ phase: "run", signalName, timedOutSignal })
+            return { timedOut: timedOutSignal !== null }
+          },
+          decide: ({ output, signalName, timedOutSignal, next }) => {
+            observed.push({ phase: "decide", signalName, timedOutSignal })
+            return next({ note: output.timedOut ? `timed_out:${timedOutSignal}` : "fresh" })
+          },
+        }),
+      ],
     })
-    const built = wf.build([gate])
     const init = await validateInitialState(State, { id: "r1" })
     const initialMachine = createInitialMachineState(built, init)
 
     const initialOutcome = await executeStepAttempt({
       workflow: built,
-      step: gate,
+      step: built.stepMap.gate,
       machine: initialMachine,
       runId: "run_1",
       externalKey: null,
@@ -289,7 +319,7 @@ describe("core/step-runner", () => {
 
     const retryOutcome = await executeStepAttempt({
       workflow: built,
-      step: gate,
+      step: built.stepMap.gate,
       machine: timedOutMachine,
       runId: "run_1",
       externalKey: null,

@@ -3,7 +3,10 @@ import { NonRetriableError } from "./errors.js"
 import type { StatePatch, WaitTimeoutPolicy } from "./types.js"
 
 /** Authoring-only brand distinguishing returned control directives from plain state patches or outputs. */
-const PIPE_DIRECTIVE_BRAND = Symbol.for("pipes/directive")
+export const PIPE_DIRECTIVE_BRAND = Symbol.for("pipes/directive")
+
+/** Type-only phantom key carrying literal `goto` targets captured inside `step.run()` and `step.decide()`. */
+export const PIPE_GOTO_BRAND = Symbol.for("pipes/directive-goto")
 
 /** Default human/external signal wait timeout: 14 days in milliseconds. */
 export const DEFAULT_WAIT_TIMEOUT_MS = 14 * 24 * 60 * 60 * 1000
@@ -13,13 +16,25 @@ export const MAX_WAIT_TIMEOUT_MS = 100 * 365 * 24 * 60 * 60 * 1000
 
 /** Branded control directive returned by `step.run()` or `step.decide()`. */
 export type StepDirective<
-  TState extends Record<string, unknown> = Record<string, unknown>,
+  TState extends object = Record<string, unknown>,
   TStepId extends string = string,
+  TGoto extends string = TStepId,
 > =
-  | { readonly [PIPE_DIRECTIVE_BRAND]: true; readonly kind: "next"; readonly patch?: StatePatch<TState> }
-  | { readonly [PIPE_DIRECTIVE_BRAND]: true; readonly kind: "done"; readonly patch?: StatePatch<TState> }
   | {
       readonly [PIPE_DIRECTIVE_BRAND]: true
+      readonly [PIPE_GOTO_BRAND]?: readonly [TGoto]
+      readonly kind: "next"
+      readonly patch?: StatePatch<TState>
+    }
+  | {
+      readonly [PIPE_DIRECTIVE_BRAND]: true
+      readonly [PIPE_GOTO_BRAND]?: readonly [TGoto]
+      readonly kind: "done"
+      readonly patch?: StatePatch<TState>
+    }
+  | {
+      readonly [PIPE_DIRECTIVE_BRAND]: true
+      readonly [PIPE_GOTO_BRAND]?: readonly [TGoto]
       readonly kind: "goto"
       readonly to: TStepId
       readonly patch?: StatePatch<TState>
@@ -27,6 +42,7 @@ export type StepDirective<
     }
   | {
       readonly [PIPE_DIRECTIVE_BRAND]: true
+      readonly [PIPE_GOTO_BRAND]?: readonly [TGoto]
       readonly kind: "retry"
       readonly patch?: StatePatch<TState>
       readonly note?: string
@@ -34,11 +50,12 @@ export type StepDirective<
     }
   | {
       readonly [PIPE_DIRECTIVE_BRAND]: true
+      readonly [PIPE_GOTO_BRAND]?: readonly [TGoto]
       readonly kind: "wait"
       readonly signal: string
       /**
-       * @deprecated Ignored at runtime. Declare signal schemas on `workflow({ signals })` or
-       * `step({ signals })` instead so every worker validates payloads deterministically on resume.
+       * @deprecated Ignored at runtime. Declare signal schemas on `defineWorkflow({ signals })` or
+       * `defineStep({ signals })` instead so every worker validates payloads deterministically on resume.
        */
       readonly schema?: StandardSchemaV1
       readonly patch?: StatePatch<TState>
@@ -48,6 +65,7 @@ export type StepDirective<
     }
   | {
       readonly [PIPE_DIRECTIVE_BRAND]: true
+      readonly [PIPE_GOTO_BRAND]?: readonly [TGoto]
       readonly kind: "sleep"
       readonly durationMs: number
       readonly patch?: StatePatch<TState>
@@ -56,39 +74,42 @@ export type StepDirective<
 export type StepDirectiveKind = StepDirective["kind"]
 
 /** Branded functional control helpers exposed on `StepRunContext` and `StepDecideContext`. */
-export interface StepHelpers<TState extends Record<string, unknown>, TStepId extends string> {
+export interface StepHelpers<TState extends object = Record<string, unknown>, TAllowedStepId extends string = string> {
   /** Merge optional patch and advance to the next step (completes run after the final step). */
-  next(patch?: StatePatch<TState>): StepDirective<TState, TStepId>
+  next(patch?: StatePatch<TState>): StepDirective<TState, TAllowedStepId, never>
   /** Merge optional patch and complete the workflow run immediately. */
-  done(patch?: StatePatch<TState>): StepDirective<TState, TStepId>
+  done(patch?: StatePatch<TState>): StepDirective<TState, TAllowedStepId, never>
   /** Jump forward or backward to a named step in this workflow. */
-  goto(
-    to: TStepId,
+  goto<const TTo extends TAllowedStepId>(
+    to: TTo,
     opts?: { readonly patch?: StatePatch<TState>; readonly note?: string }
-  ): StepDirective<TState, TStepId>
+  ): StepDirective<TState, TAllowedStepId, TTo>
   /** Re-run the current step (up to `maxAttempts`; escalates via `onExhausted`). */
   retry(opts?: {
     readonly patch?: StatePatch<TState>
     readonly note?: string
     readonly delayMs?: number
-  }): StepDirective<TState, TStepId>
+  }): StepDirective<TState, TAllowedStepId, never>
   /** Pause in `waiting` (0 worker slots) until `client.signal(runId, name, data)` arrives. */
-  waitFor(
+  waitFor<const TTo extends TAllowedStepId = never>(
     signal: string,
     opts?: {
       /**
-       * @deprecated Ignored at runtime. Declare signal schemas on `workflow({ signals })` or
-       * `step({ signals })` instead so every worker validates payloads deterministically on resume.
+       * @deprecated Ignored at runtime. Declare signal schemas on `defineWorkflow({ signals })` or
+       * `defineStep({ signals })` instead so every worker validates payloads deterministically on resume.
        */
       readonly schema?: StandardSchemaV1
       readonly patch?: StatePatch<TState>
       readonly meta?: Readonly<Record<string, unknown>>
       readonly timeoutMs?: number
-      readonly onTimeout?: WaitTimeoutPolicy<TStepId>
+      readonly onTimeout?: WaitTimeoutPolicy<TTo>
     }
-  ): StepDirective<TState, TStepId>
+  ): StepDirective<TState, TAllowedStepId, TTo>
   /** Park durably for `durationMs` (0 worker slots), then advance to the next step. */
-  sleep(durationMs: number, opts?: { readonly patch?: StatePatch<TState> }): StepDirective<TState, TStepId>
+  sleep(
+    durationMs: number,
+    opts?: { readonly patch?: StatePatch<TState> }
+  ): StepDirective<TState, TAllowedStepId, never>
 }
 
 const VALID_KINDS: ReadonlySet<string> = new Set<StepDirectiveKind>(["next", "done", "goto", "retry", "wait", "sleep"])
@@ -99,21 +120,29 @@ export interface BrandedPipeDirective {
   readonly kind: StepDirectiveKind
 }
 
+/** Extract phantom `TGoto` targets from any directive union returned by `run()` or `decide()`. */
+export type ExtractDirectiveGoto<T> = T extends BrandedPipeDirective & {
+  readonly [PIPE_GOTO_BRAND]?: readonly [string]
+}
+  ? NonNullable<T[typeof PIPE_GOTO_BRAND]>[0]
+  : never
+
 /** Type guard recognizing branded directives returned by `StepHelpers`. */
 export function isPipeDirective<
-  TState extends Record<string, unknown> = Record<string, unknown>,
+  TState extends object = Record<string, unknown>,
   TStepId extends string = string,
->(value: unknown): value is StepDirective<TState, TStepId> {
+  TGoto extends string = TStepId,
+>(value: unknown): value is StepDirective<TState, TStepId, TGoto> {
   if (typeof value !== "object" || value === null || Reflect.get(value, PIPE_DIRECTIVE_BRAND) !== true) return false
   const kind = Reflect.get(value, "kind")
   return typeof kind === "string" && VALID_KINDS.has(kind)
 }
 
 /** Construct pipeline-typed transition helpers for one step execution. */
-export function createStepHelpers<TState extends Record<string, unknown>, TStepId extends string>(): StepHelpers<
-  TState,
-  TStepId
-> {
+export function createStepHelpers<
+  TState extends object = Record<string, unknown>,
+  TAllowedStepId extends string = string,
+>(): StepHelpers<TState, TAllowedStepId> {
   return {
     next: patch => ({ [PIPE_DIRECTIVE_BRAND]: true, kind: "next", ...(patch !== undefined ? { patch } : {}) }),
     done: patch => ({ [PIPE_DIRECTIVE_BRAND]: true, kind: "done", ...(patch !== undefined ? { patch } : {}) }),

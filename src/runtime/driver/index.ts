@@ -11,6 +11,7 @@ import type { RunError } from "../../core/types.js"
 import { SINGLE_ATTEMPT_POLICY } from "../engine/budget.js"
 import { emitHook, runEventOf } from "../hooks.js"
 import { signalAddress, type SignalEnvelope } from "../store.js"
+import { ContextLifecycle } from "./context-lifecycle.js"
 import {
   commitTransition,
   durable,
@@ -21,8 +22,6 @@ import {
   stepEventOf,
   type AnyWorkflow,
   type Machine,
-  type PipeCtxFactory,
-  type PipeCtxInfo,
   type Reduced,
   type RunDriverDependencies,
   type RunInput,
@@ -33,7 +32,8 @@ import {
 import { executeStep, finalizeOfStep, type StepCapture, type StepProduced } from "./step-execution.js"
 import { failedWaitFinalize, reduceWait, resolveWait, type WaitProduced } from "./wait-resolution.js"
 
-export type { PipeCtxFactory, PipeCtxInfo, RunDriverDependencies, RunInput, RunResult }
+export { ContextLifecycle }
+export type { AnyWorkflow, RunDriverDependencies, RunInput, RunResult }
 
 /** Unwrap a `PipeError` thrown directly or via OpenWorkflow's `StepError.cause`; returns `null` for unwind errors. */
 function extractPipeError(error: unknown): PipeError | null {

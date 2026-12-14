@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
-import { createPipes, PipeServer } from "../../../src/index.js"
+import { defineWorkflow, PipeServer, type PipeClient } from "../../../src/index.js"
 import { createPipeClient } from "../../../src/runtime/client.js"
 import type { RunEngine } from "../../../src/runtime/engine/index.js"
 import { MemoryPipeStore } from "../../../src/runtime/stores/memory.js"
@@ -9,37 +9,42 @@ import { CounterState, deferred, expectPipeError, waitForStatus } from "./helper
 vi.setConfig({ testTimeout: 30_000 })
 
 describe("runtime/PipeClient", () => {
-  let server: PipeServer<any> | null = null
+  let server: PipeServer<any, any> | null = null
 
   afterEach(async () => {
     await server?.stop()
     server = null
   })
 
-  async function startServer(): Promise<PipeServer<any>> {
-    const pipes = createPipes()
-    const tally = pipes.workflow({ id: "tally", state: CounterState, steps: ["count", "record"] as const })
-    // A second workflow whose first step only ends when the test says so, to hold a run in `running`.
-    const held = pipes.workflow({ id: "held", state: CounterState, steps: ["block"] as const })
+  async function startServer(): Promise<PipeServer<any, any>> {
     server = new PipeServer({
       logger: { level: "silent" },
       workflows: [
-        tally.build([
-          tally.step("count", {
-            run: ({ externalKey, next }) => next({ trace: [externalKey ?? "anonymous"] }),
-          }),
-          tally.step("record", {
-            run: ({ next }) =>
-              next(draft => {
-                draft.n += 1
-              }),
-          }),
-        ]),
-        held.build([
-          held.step("block", {
-            run: ({ next }) => next({ n: 1 }),
-          }),
-        ]),
+        defineWorkflow({
+          id: "tally",
+          state: CounterState,
+          steps: ({ step }) => [
+            step("count", {
+              run: ({ externalKey, next }) => next({ trace: [externalKey ?? "anonymous"] }),
+            }),
+            step("record", {
+              run: ({ next }) =>
+                next(draft => {
+                  draft.n += 1
+                }),
+            }),
+          ],
+        }),
+        // A second workflow whose first step only ends when the test says so, to hold a run in `running`.
+        defineWorkflow({
+          id: "held",
+          state: CounterState,
+          steps: ({ step }) => [
+            step("block", {
+              run: ({ next }) => next({ n: 1 }),
+            }),
+          ],
+        }),
       ],
     })
     await server.start()
@@ -48,25 +53,30 @@ describe("runtime/PipeClient", () => {
 
   it("lists workflows with their graph and reports run counts by status and by step", async () => {
     const gate = deferred()
-    const pipes = createPipes()
-    const tally = pipes.workflow({ id: "tally", state: CounterState, steps: ["count", "record"] as const })
-    // A workflow whose step ends only when the test says so, which holds its run in `running`.
-    const held = pipes.workflow({ id: "held", state: CounterState, steps: ["block"] as const })
     server = new PipeServer({
       logger: { level: "silent" },
       workflows: [
-        tally.build([
-          tally.step("count", { run: ({ next }) => next() }),
-          tally.step("record", { run: ({ next }) => next() }),
-        ]),
-        held.build([
-          held.step("block", {
-            run: async ({ next }) => {
-              await gate.promise
-              return next()
-            },
-          }),
-        ]),
+        defineWorkflow({
+          id: "tally",
+          state: CounterState,
+          steps: ({ step }) => [
+            step("count", { run: ({ next }) => next() }),
+            step("record", { run: ({ next }) => next() }),
+          ],
+        }),
+        // A workflow whose step ends only when the test says so, which holds its run in `running`.
+        defineWorkflow({
+          id: "held",
+          state: CounterState,
+          steps: ({ step }) => [
+            step("block", {
+              run: async ({ next }) => {
+                await gate.promise
+                return next()
+              },
+            }),
+          ],
+        }),
       ],
     })
     await server.start()
@@ -104,11 +114,13 @@ describe("runtime/PipeClient", () => {
     })
     expect((await server.client.getWorkflow("held")).counts).toEqual(await server.client.getWorkflowSummary("held"))
 
-    await expect(server.client.getWorkflow("unknown")).rejects.toMatchObject({
+    await expect((server.client as PipeClient).getWorkflow("unknown")).rejects.toMatchObject({
       code: "workflow_not_found",
       status: 404,
     })
-    await expect(server.client.getWorkflowSummary("unknown")).rejects.toMatchObject({ code: "workflow_not_found" })
+    await expect((server.client as PipeClient).getWorkflowSummary("unknown")).rejects.toMatchObject({
+      code: "workflow_not_found",
+    })
 
     gate.resolve()
     expect((await server.client.waitForRun(active)).status).toBe("completed")
@@ -133,21 +145,23 @@ describe("runtime/PipeClient", () => {
   })
 
   it("rejects trigger idempotency replays with different state, startAt, or externalKey, while ignoring key order", async () => {
-    const pipes = createPipes()
     const ShapeState = z.object({
       a: z.number().default(1),
       b: z.number().default(2),
       meta: z.object({ x: z.string(), y: z.string() }).optional(),
     })
-    const wf = pipes.workflow({ id: "shaped", state: ShapeState, steps: ["first", "second"] as const })
     server = new PipeServer({
       logger: { level: "silent" },
       workflows: [
-        wf.build([
-          // Mutates state and advances step so we also verify replays compare against original trigger input.
-          wf.step("first", { run: ({ next }) => next({ a: 999 }) }),
-          wf.step("second", { run: ({ next }) => next() }),
-        ]),
+        defineWorkflow({
+          id: "shaped",
+          state: ShapeState,
+          steps: ({ step }) => [
+            // Mutates state and advances step so we also verify replays compare against original trigger input.
+            step("first", { run: ({ next }) => next({ a: 999 }) }),
+            step("second", { run: ({ next }) => next() }),
+          ],
+        }),
       ],
     })
     await server.start()
@@ -220,8 +234,11 @@ describe("runtime/PipeClient", () => {
   })
 
   it("marks signal delivered when the run parks during the 200ms wake window so immediate replays report delivered: true", async () => {
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "wake-window", state: CounterState, steps: ["gate"] as const })
+    const wf = defineWorkflow({
+      id: "wake-window",
+      state: CounterState,
+      steps: ({ step }) => [step("gate", { run: () => {} })],
+    })
     const store = new MemoryPipeStore({ namespace: "default" })
     await store.migrate()
 
@@ -309,7 +326,7 @@ describe("runtime/PipeClient", () => {
     expect(done.state).toEqual({ n: 1, trace: [] })
     expect(done.stepVisits).toEqual({ record: 1 })
 
-    const failure = await server.client
+    const failure = await (server.client as PipeClient)
       .trigger("tally", { state: {}, startAt: "nonexistent" })
       .catch((error: unknown) => error)
     expectPipeError(failure, "invalid_request", 400)
@@ -318,10 +335,12 @@ describe("runtime/PipeClient", () => {
   it("refuses to trigger with a state that fails the workflow's schema, or for an unknown workflow", async () => {
     server = await startServer()
 
-    const invalid = await server.client.trigger("held", { state: { n: "many" } }).catch((error: unknown) => error)
+    const invalid = await (server.client as PipeClient)
+      .trigger("held", { state: { n: "many" } })
+      .catch((error: unknown) => error)
     expectPipeError(invalid, "state_validation_failed")
 
-    const unknown = await server.client.trigger("nope", { state: {} }).catch((error: unknown) => error)
+    const unknown = await (server.client as PipeClient).trigger("nope", { state: {} }).catch((error: unknown) => error)
     expectPipeError(unknown, "workflow_not_found", 404)
     // Nothing was created on the engine side either: the list stays empty.
     expect((await server.client.listRuns()).data).toHaveLength(0)
@@ -383,12 +402,16 @@ describe("runtime/PipeClient", () => {
   })
 
   it("refuses a second run for an external key while the first one exists", async () => {
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "single", state: CounterState, steps: ["only"] as const })
     server = new PipeServer({
       uniqueExternalKey: true,
       logger: { level: "silent" },
-      workflows: [wf.build([wf.step("only", { run: ({ next }) => next() })])],
+      workflows: [
+        defineWorkflow({
+          id: "single",
+          state: CounterState,
+          steps: ({ step }) => [step("only", { run: ({ next }) => next() })],
+        }),
+      ],
     })
     await server.start()
 

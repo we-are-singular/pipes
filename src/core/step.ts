@@ -1,6 +1,8 @@
 import type { StandardSchemaV1 } from "@standard-schema/spec"
 import type { LoggerClass } from "@we-are-singular/logger"
-import type { BrandedPipeDirective, StepDirective, StepHelpers } from "./directives.js"
+import type { Draft } from "immer"
+import type { RegisteredAppCtx } from "./context.js"
+import type { BrandedPipeDirective, ExtractDirectiveGoto, StepDirective, StepHelpers } from "./directives.js"
 import { PipeError } from "./errors.js"
 import type { DeepReadonly, ExhaustedPolicy, SignalSchemas, StatePatch, StepMetrics, StepRetryPolicy } from "./types.js"
 
@@ -12,19 +14,23 @@ export const DEFAULT_STEP_RETRY_POLICY: Readonly<Required<StepRetryPolicy>> = {
   maximumIntervalMs: 60_000,
 }
 
+/** Type-only phantom key carrying literal `goto` targets captured across a step definition. */
+export const PIPE_STEP_GOTO_BRAND = Symbol.for("pipes/step-goto")
+
 /** Per-step execution context exposed to `step.run()`. */
 export interface StepRunContext<
-  TState extends Record<string, unknown>,
-  TAppCtx,
-  TStepId extends string,
+  TState extends object = Record<string, unknown>,
+  TAppCtx = RegisteredAppCtx,
+  TStepId extends string = string,
+  TCurrentStepId extends string = TStepId,
 > extends StepHelpers<TState, TStepId> {
   readonly runId: string
   readonly workflowId: string
   readonly externalKey: string | null
-  readonly stepId: TStepId
+  readonly stepId: TCurrentStepId
   /** Deeply readonly, Immer-frozen workflow state. */
   readonly state: DeepReadonly<TState>
-  /** Dynamic per-step context returned by `PipeServer`'s `ctx()` factory. */
+  /** Dynamic per-step context resolved by `PipeServer`'s `ctx` definition. */
   readonly ctx: TAppCtx
   /** Scoped `@we-are-singular/logger` child bound with `{ workflowId, stepId, runId, attempt, visit }`. */
   readonly logger: LoggerClass
@@ -48,16 +54,17 @@ export interface StepRunContext<
 
 /** Per-step evaluation context exposed to `step.decide()`, carrying typed `output` from `run()`. */
 export interface StepDecideContext<
-  TState extends Record<string, unknown>,
-  TAppCtx,
-  TOutput,
-  TStepId extends string,
-> extends StepRunContext<TState, TAppCtx, TStepId> {
+  TState extends object = Record<string, unknown>,
+  TAppCtx = RegisteredAppCtx,
+  TOutput = unknown,
+  TStepId extends string = string,
+  TCurrentStepId extends string = TStepId,
+> extends StepRunContext<TState, TAppCtx, TStepId, TCurrentStepId> {
   readonly output: TOutput
 }
 
 /** Common configuration fields shared across all step overloads. */
-export interface StepBaseConfig<TStepId extends string> {
+export interface StepBaseConfig<TStepId extends string = string> {
   readonly label?: string
   readonly meta?: Readonly<Record<string, unknown>>
   /** Max total semantic attempts per step visit, including the initial run (default: workflow default or 3). */
@@ -77,61 +84,82 @@ export interface StepBaseConfig<TStepId extends string> {
   readonly signals?: SignalSchemas
 }
 
+export type StepGotoUnion<TRunResult, TDecideResult, TExhaustedGoto extends string> =
+  | ExtractDirectiveGoto<Awaited<TRunResult>>
+  | ExtractDirectiveGoto<Awaited<TDecideResult>>
+  | TExhaustedGoto
+
 export interface SchemaDecidedStepConfig<
-  TState extends Record<string, unknown>,
+  TState extends object,
   TAppCtx,
   TStepId extends string,
   TOutputSchema extends StandardSchemaV1,
-> extends StepBaseConfig<TStepId> {
-  readonly output: TOutputSchema
-  readonly run: (
-    args: StepRunContext<TState, TAppCtx, TStepId>
-  ) =>
+  TRunResult =
     | Promise<StandardSchemaV1.InferInput<TOutputSchema> | StepDirective<TState, TStepId>>
     | StandardSchemaV1.InferInput<TOutputSchema>
-    | StepDirective<TState, TStepId>
+    | StepDirective<TState, TStepId>,
+  TDecideResult = Promise<StepDirective<TState, TStepId>> | StepDirective<TState, TStepId>,
+  TExhaustedGoto extends TStepId = TStepId,
+  TCurrentStepId extends string = TStepId,
+> extends StepBaseConfig<TExhaustedGoto> {
+  readonly output: TOutputSchema
+  readonly run: (args: StepRunContext<TState, TAppCtx, TStepId, TCurrentStepId>) => TRunResult
   readonly decide: (
-    args: StepDecideContext<TState, TAppCtx, StandardSchemaV1.InferOutput<TOutputSchema>, TStepId>
-  ) => Promise<StepDirective<TState, TStepId>> | StepDirective<TState, TStepId>
+    args: StepDecideContext<TState, TAppCtx, StandardSchemaV1.InferOutput<TOutputSchema>, TStepId, TCurrentStepId>
+  ) => TDecideResult
 }
 
 export interface DecidedStepConfig<
-  TState extends Record<string, unknown>,
+  TState extends object,
   TAppCtx,
   TStepId extends string,
   TRunResult,
-> extends StepBaseConfig<TStepId> {
+  TDecideResult = Promise<StepDirective<TState, TStepId>> | StepDirective<TState, TStepId>,
+  TExhaustedGoto extends TStepId = TStepId,
+  TCurrentStepId extends string = TStepId,
+> extends StepBaseConfig<TExhaustedGoto> {
   readonly output?: undefined
-  readonly run: (args: StepRunContext<TState, TAppCtx, TStepId>) => TRunResult
+  readonly run: (args: StepRunContext<TState, TAppCtx, TStepId, TCurrentStepId>) => TRunResult
   readonly decide: (
-    args: StepDecideContext<TState, TAppCtx, Exclude<Awaited<NoInfer<TRunResult>>, BrandedPipeDirective>, TStepId>
-  ) => Promise<StepDirective<TState, TStepId>> | StepDirective<TState, TStepId>
+    args: StepDecideContext<
+      TState,
+      TAppCtx,
+      Exclude<Awaited<NoInfer<TRunResult>>, BrandedPipeDirective>,
+      TStepId,
+      TCurrentStepId
+    >
+  ) => TDecideResult
 }
 
 export interface DirectStepConfig<
-  TState extends Record<string, unknown>,
+  TState extends object,
   TAppCtx,
   TStepId extends string,
-> extends StepBaseConfig<TStepId> {
-  readonly output?: undefined
-  readonly decide?: undefined
-  readonly run: (
-    args: StepRunContext<TState, TAppCtx, TStepId>
-  ) =>
+  TRunResult =
     | Promise<StepDirective<TState, TStepId> | StatePatch<TState> | void>
     | StepDirective<TState, TStepId>
     | StatePatch<TState>
-    | void
+    | void,
+  TExhaustedGoto extends TStepId = TStepId,
+  TCurrentStepId extends string = TStepId,
+> extends StepBaseConfig<TExhaustedGoto> {
+  readonly output?: undefined
+  readonly decide?: undefined
+  readonly run: (
+    args: StepRunContext<TState, TAppCtx, TStepId, TCurrentStepId>
+  ) => TRunResult | ((draft: Draft<TState>) => void | TState) | Promise<(draft: Draft<TState>) => void | TState>
 }
 
 /** Normalized runtime representation of a declared workflow step. */
 export interface StepDefinition<
-  TState extends Record<string, unknown> = Record<string, unknown>,
-  TAppCtx = unknown,
+  TState extends object = Record<string, unknown>,
+  TAppCtx = RegisteredAppCtx,
   TStepId extends string = string,
   TOutput = unknown,
   TId extends TStepId = TStepId,
+  TGoto extends string = string,
 > extends StepBaseConfig<TStepId> {
+  readonly [PIPE_STEP_GOTO_BRAND]?: readonly [TGoto]
   readonly id: TId
   readonly output?: StandardSchemaV1<unknown, TOutput>
   run(args: StepRunContext<TState, TAppCtx, TStepId>): unknown
@@ -140,73 +168,79 @@ export interface StepDefinition<
   ): Promise<StepDirective<TState, TStepId>> | StepDirective<TState, TStepId>
 }
 
-/** Shared callable interface for `defineStep` bound to a fixed `TAppCtx`. */
-export interface BoundDefineStep<TAppCtx> {
+/** Bound step builder produced by `defineStep<TState>()` (or `defineStep<TState, TAppCtx>()`). */
+export interface BoundStateStep<TState extends object = Record<string, unknown>, TAppCtx = RegisteredAppCtx> {
   <
-    TStateSchema extends StandardSchemaV1<unknown, Record<string, unknown>>,
-    const TId extends string = string,
-    TOutputSchema extends StandardSchemaV1 = never,
-  >(
-    config: { readonly id: TId; readonly state: TStateSchema } & SchemaDecidedStepConfig<
-      StandardSchemaV1.InferOutput<TStateSchema>,
-      TAppCtx,
-      string,
-      TOutputSchema
-    >
-  ): StepDefinition<
-    StandardSchemaV1.InferOutput<TStateSchema>,
-    TAppCtx,
-    string,
-    StandardSchemaV1.InferOutput<TOutputSchema>,
-    TId
-  >
-  <
-    TStateSchema extends StandardSchemaV1<unknown, Record<string, unknown>>,
-    const TId extends string = string,
-    TRunResult = unknown,
-  >(
-    config: { readonly id: TId; readonly state: TStateSchema } & DecidedStepConfig<
-      StandardSchemaV1.InferOutput<TStateSchema>,
-      TAppCtx,
-      string,
-      TRunResult
-    >
-  ): StepDefinition<
-    StandardSchemaV1.InferOutput<TStateSchema>,
-    TAppCtx,
-    string,
-    Exclude<Awaited<TRunResult>, BrandedPipeDirective>,
-    TId
-  >
-  <TStateSchema extends StandardSchemaV1<unknown, Record<string, unknown>>, const TId extends string = string>(
-    config: { readonly id: TId; readonly state: TStateSchema } & DirectStepConfig<
-      StandardSchemaV1.InferOutput<TStateSchema>,
-      TAppCtx,
-      string
-    >
-  ): StepDefinition<StandardSchemaV1.InferOutput<TStateSchema>, TAppCtx, string, void, TId>
-  <
-    TState extends Record<string, unknown> = Record<string, unknown>,
-    const TId extends string = string,
-    TOutputSchema extends StandardSchemaV1 = StandardSchemaV1,
+    const TId extends string,
+    TOutputSchema extends StandardSchemaV1,
+    TRunResult extends
+      | Promise<StandardSchemaV1.InferInput<TOutputSchema> | StepDirective<TState, string>>
+      | StandardSchemaV1.InferInput<TOutputSchema>
+      | StepDirective<TState, string>,
+    TDecideResult extends Promise<StepDirective<TState, string>> | StepDirective<TState, string>,
+    const TExhaustedGoto extends string = never,
   >(
     config: { readonly id: TId; readonly state?: undefined } & SchemaDecidedStepConfig<
       TState,
       TAppCtx,
       string,
-      TOutputSchema
+      TOutputSchema,
+      TRunResult,
+      TDecideResult,
+      TExhaustedGoto,
+      TId
     >
-  ): StepDefinition<TState, TAppCtx, string, StandardSchemaV1.InferOutput<TOutputSchema>, TId>
+  ): StepDefinition<
+    TState,
+    TAppCtx,
+    string,
+    StandardSchemaV1.InferOutput<TOutputSchema>,
+    TId,
+    NoInfer<StepGotoUnion<TRunResult, TDecideResult, TExhaustedGoto>>
+  >
+
   <
-    TState extends Record<string, unknown> = Record<string, unknown>,
-    const TId extends string = string,
-    TRunResult = unknown,
+    const TId extends string,
+    TRunResult,
+    TDecideResult extends Promise<StepDirective<TState, string>> | StepDirective<TState, string>,
+    const TExhaustedGoto extends string = never,
   >(
-    config: { readonly id: TId; readonly state?: undefined } & DecidedStepConfig<TState, TAppCtx, string, TRunResult>
-  ): StepDefinition<TState, TAppCtx, string, Exclude<Awaited<TRunResult>, BrandedPipeDirective>, TId>
-  <TState extends Record<string, unknown> = Record<string, unknown>, const TId extends string = string>(
-    config: { readonly id: TId; readonly state?: undefined } & DirectStepConfig<TState, TAppCtx, string>
-  ): StepDefinition<TState, TAppCtx, string, void, TId>
+    config: { readonly id: TId; readonly state?: undefined } & DecidedStepConfig<
+      TState,
+      TAppCtx,
+      string,
+      TRunResult,
+      TDecideResult,
+      TExhaustedGoto,
+      TId
+    >
+  ): StepDefinition<
+    TState,
+    TAppCtx,
+    string,
+    Exclude<Awaited<TRunResult>, BrandedPipeDirective>,
+    TId,
+    NoInfer<StepGotoUnion<TRunResult, TDecideResult, TExhaustedGoto>>
+  >
+
+  <
+    const TId extends string,
+    TRunResult extends
+      | Promise<StepDirective<TState, string> | StatePatch<TState> | void>
+      | StepDirective<TState, string>
+      | StatePatch<TState>
+      | void = void,
+    const TExhaustedGoto extends string = never,
+  >(
+    config: { readonly id: TId; readonly state?: undefined } & DirectStepConfig<
+      TState,
+      TAppCtx,
+      string,
+      TRunResult,
+      TExhaustedGoto,
+      TId
+    >
+  ): StepDefinition<TState, TAppCtx, string, void, TId, NoInfer<StepGotoUnion<TRunResult, never, TExhaustedGoto>>>
 }
 
 const STEP_ID_RE = /^[a-z0-9][a-z0-9._-]{0,119}$/i
@@ -276,16 +310,204 @@ export function validateStepConfig(id: string, config: StepBaseConfig<string> & 
   validateSignalSchemas(config.signals, `Step "${id}"`)
 }
 
-/**
- * Define a standalone step for single-file workflows. Pass `state: StateSchema` to infer `state`
- * and patches without angle brackets; prefer `workflow.step(...)` for typed `goto()` step IDs.
- */
-export const defineStep: BoundDefineStep<Record<string, never>> = ((
-  config: StepDefinition<Record<string, unknown>, unknown, string, unknown, string>
-): StepDefinition<Record<string, unknown>, unknown, string, unknown, string> => {
-  validateStepConfig(config.id, config)
-  return {
-    ...config,
-    ...(config.onExhausted !== undefined ? { onExhausted: normalizeExhaustedPolicy(config.onExhausted) } : {}),
+/** Validate and normalize a raw step configuration into a `StepDefinition`. */
+export function createStepDefinition(
+  raw: StepDefinition<object, unknown, string, unknown, string, string>
+): StepDefinition<object, unknown, string, unknown, string, string> {
+  if (typeof raw !== "object" || raw === null) {
+    throw defError("Step configuration must be an object.")
   }
-}) as BoundDefineStep<Record<string, never>>
+  validateStepConfig(raw.id, raw)
+  return {
+    ...raw,
+    ...(raw.onExhausted !== undefined ? { onExhausted: normalizeExhaustedPolicy(raw.onExhausted) } : {}),
+  }
+}
+
+/**
+ * Define a workflow step in one of three forms:
+ * 1. `const step = defineStep<TicketState>()` (0-arg generic binder for multi-file steps)
+ * 2. `defineStep({ id, state: TicketStateSchema, ... })` (1-arg with Standard Schema)
+ * 3. `defineStep({ id, run: ... })` (1-arg stateless step)
+ */
+export function defineStep<
+  TState extends object = Record<string, unknown>,
+  TAppCtx = RegisteredAppCtx,
+>(): BoundStateStep<TState, TAppCtx>
+export function defineStep<
+  TStateSchema extends StandardSchemaV1<unknown, object>,
+  const TId extends string,
+  TOutputSchema extends StandardSchemaV1,
+  TRunResult extends
+    | Promise<
+        StandardSchemaV1.InferInput<TOutputSchema> | StepDirective<StandardSchemaV1.InferOutput<TStateSchema>, string>
+      >
+    | StandardSchemaV1.InferInput<TOutputSchema>
+    | StepDirective<StandardSchemaV1.InferOutput<TStateSchema>, string>,
+  TDecideResult extends
+    | Promise<StepDirective<StandardSchemaV1.InferOutput<TStateSchema>, string>>
+    | StepDirective<StandardSchemaV1.InferOutput<TStateSchema>, string>,
+  const TExhaustedGoto extends string = never,
+>(
+  config: { readonly id: TId; readonly state: TStateSchema } & SchemaDecidedStepConfig<
+    StandardSchemaV1.InferOutput<TStateSchema>,
+    RegisteredAppCtx,
+    string,
+    TOutputSchema,
+    TRunResult,
+    TDecideResult,
+    TExhaustedGoto,
+    TId
+  >
+): StepDefinition<
+  StandardSchemaV1.InferOutput<TStateSchema>,
+  RegisteredAppCtx,
+  string,
+  StandardSchemaV1.InferOutput<TOutputSchema>,
+  TId,
+  NoInfer<StepGotoUnion<TRunResult, TDecideResult, TExhaustedGoto>>
+>
+export function defineStep<
+  TStateSchema extends StandardSchemaV1<unknown, object>,
+  const TId extends string,
+  TRunResult,
+  TDecideResult extends
+    | Promise<StepDirective<StandardSchemaV1.InferOutput<TStateSchema>, string>>
+    | StepDirective<StandardSchemaV1.InferOutput<TStateSchema>, string>,
+  const TExhaustedGoto extends string = never,
+>(
+  config: { readonly id: TId; readonly state: TStateSchema } & DecidedStepConfig<
+    StandardSchemaV1.InferOutput<TStateSchema>,
+    RegisteredAppCtx,
+    string,
+    TRunResult,
+    TDecideResult,
+    TExhaustedGoto,
+    TId
+  >
+): StepDefinition<
+  StandardSchemaV1.InferOutput<TStateSchema>,
+  RegisteredAppCtx,
+  string,
+  Exclude<Awaited<TRunResult>, BrandedPipeDirective>,
+  TId,
+  NoInfer<StepGotoUnion<TRunResult, TDecideResult, TExhaustedGoto>>
+>
+export function defineStep<
+  TStateSchema extends StandardSchemaV1<unknown, object>,
+  const TId extends string,
+  TRunResult extends
+    | Promise<
+        | StepDirective<StandardSchemaV1.InferOutput<TStateSchema>, string>
+        | StatePatch<StandardSchemaV1.InferOutput<TStateSchema>>
+        | void
+      >
+    | StepDirective<StandardSchemaV1.InferOutput<TStateSchema>, string>
+    | StatePatch<StandardSchemaV1.InferOutput<TStateSchema>>
+    | void = void,
+  const TExhaustedGoto extends string = never,
+>(
+  config: { readonly id: TId; readonly state: TStateSchema } & DirectStepConfig<
+    StandardSchemaV1.InferOutput<TStateSchema>,
+    RegisteredAppCtx,
+    string,
+    TRunResult,
+    TExhaustedGoto,
+    TId
+  >
+): StepDefinition<
+  StandardSchemaV1.InferOutput<TStateSchema>,
+  RegisteredAppCtx,
+  string,
+  void,
+  TId,
+  NoInfer<StepGotoUnion<TRunResult, never, TExhaustedGoto>>
+>
+export function defineStep<
+  const TId extends string,
+  TOutputSchema extends StandardSchemaV1,
+  TRunResult extends
+    | Promise<StandardSchemaV1.InferInput<TOutputSchema> | StepDirective<Record<string, unknown>, string>>
+    | StandardSchemaV1.InferInput<TOutputSchema>
+    | StepDirective<Record<string, unknown>, string>,
+  TDecideResult extends
+    | Promise<StepDirective<Record<string, unknown>, string>>
+    | StepDirective<Record<string, unknown>, string>,
+  const TExhaustedGoto extends string = never,
+>(
+  config: { readonly id: TId; readonly state?: undefined } & SchemaDecidedStepConfig<
+    Record<string, unknown>,
+    RegisteredAppCtx,
+    string,
+    TOutputSchema,
+    TRunResult,
+    TDecideResult,
+    TExhaustedGoto,
+    TId
+  >
+): StepDefinition<
+  Record<string, unknown>,
+  RegisteredAppCtx,
+  string,
+  StandardSchemaV1.InferOutput<TOutputSchema>,
+  TId,
+  NoInfer<StepGotoUnion<TRunResult, TDecideResult, TExhaustedGoto>>
+>
+export function defineStep<
+  const TId extends string,
+  TRunResult,
+  TDecideResult extends
+    | Promise<StepDirective<Record<string, unknown>, string>>
+    | StepDirective<Record<string, unknown>, string>,
+  const TExhaustedGoto extends string = never,
+>(
+  config: { readonly id: TId; readonly state?: undefined } & DecidedStepConfig<
+    Record<string, unknown>,
+    RegisteredAppCtx,
+    string,
+    TRunResult,
+    TDecideResult,
+    TExhaustedGoto,
+    TId
+  >
+): StepDefinition<
+  Record<string, unknown>,
+  RegisteredAppCtx,
+  string,
+  Exclude<Awaited<TRunResult>, BrandedPipeDirective>,
+  TId,
+  NoInfer<StepGotoUnion<TRunResult, TDecideResult, TExhaustedGoto>>
+>
+export function defineStep<
+  const TId extends string,
+  TRunResult extends
+    | Promise<StepDirective<Record<string, unknown>, string> | StatePatch<Record<string, unknown>> | void>
+    | StepDirective<Record<string, unknown>, string>
+    | StatePatch<Record<string, unknown>>
+    | void = void,
+  const TExhaustedGoto extends string = never,
+>(
+  config: { readonly id: TId; readonly state?: undefined } & DirectStepConfig<
+    Record<string, unknown>,
+    RegisteredAppCtx,
+    string,
+    TRunResult,
+    TExhaustedGoto,
+    TId
+  >
+): StepDefinition<
+  Record<string, unknown>,
+  RegisteredAppCtx,
+  string,
+  void,
+  TId,
+  NoInfer<StepGotoUnion<TRunResult, never, TExhaustedGoto>>
+>
+export function defineStep(
+  ...args: readonly [StepDefinition<object, unknown, string, unknown, string, string>?]
+): unknown {
+  if (args.length === 0) {
+    return (config: StepDefinition<object, unknown, string, unknown, string, string>) => createStepDefinition(config)
+  }
+  return createStepDefinition(args[0]!)
+}

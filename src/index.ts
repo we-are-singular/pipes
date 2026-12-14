@@ -1,4 +1,14 @@
-// Public Functional Core API (Slice 1)
+// Public Functional Core API
+export {
+  defineContext,
+  type InferContext,
+  type PipeContextDefinition,
+  type PipeContextInput,
+  type PipeCtxFactory,
+  type PipeCtxInfo,
+  type PipeRegister,
+  type RegisteredAppCtx,
+} from "./core/context.js"
 export {
   DEFAULT_WAIT_TIMEOUT_MS,
   isPipeDirective,
@@ -10,6 +20,11 @@ export { NonRetriableError, PipeError, isNonRetriableError } from "./core/errors
 export {
   DEFAULT_STEP_RETRY_POLICY,
   defineStep,
+  type BoundStateStep,
+  type DecidedStepConfig,
+  type DirectStepConfig,
+  type SchemaDecidedStepConfig,
+  type StepBaseConfig,
   type StepDecideContext,
   type StepDefinition,
   type StepRunContext,
@@ -38,36 +53,42 @@ export {
   DEFAULT_MAX_ATTEMPTS,
   DEFAULT_MAX_TRANSITIONS,
   DEFAULT_MAX_VISITS,
-  definePipeWorkflowSpec,
   defineWorkflow,
-  type InlineWorkflowOptions,
-  type AnyWorkflowSpec,
-  type WorkflowBuilder,
+  type AnyWorkflowDefinition,
   type WorkflowDefaults,
   type WorkflowDefinition,
-  type WorkflowSpec,
-  type WorkflowSpecOptions,
+  type WorkflowInlineHelpers,
+  type WorkflowInlineStep,
+  type WorkflowOptions,
 } from "./core/workflow.js"
 
-// Durable Runtime (Slice 2)
-export { createPipes } from "./runtime/builder.js"
-export { createHttpPipeClient, type HttpPipeClientOptions } from "./client/http-client.js"
+// Durable Runtime & Client
+export type { HttpPipeClientOptions } from "./client/http-client.js"
 export {
-  openPipeClient,
+  PipeClient,
+  type ExtractWorkflows,
+  type InferSignalPayload,
+  type InferWorkflowState,
+  type InferWorkflowStateInput,
+  type ListRunsFilterFor,
   type OwnedPipeClient,
-  type PipeClient,
   type PipeClientOptions,
   type RetryOptions,
+  type RetryOptionsFor,
+  type RunForWorkflow,
   type SignalOptions,
+  type SignalOptionsFor,
+  type SignalPayloadFor,
   type SignalReceipt,
   type TriggerOptions,
   type TriggerResult,
+  type TriggerOptionsFor,
   type WaitForRunOptions,
   type WorkflowDetail,
+  type WorkflowIdArg,
   type WorkflowInfo,
 } from "./runtime/client.js"
 export type { DatabaseConfig } from "./runtime/database.js"
-export type { PipeCtxFactory, PipeCtxInfo } from "./runtime/driver/index.js"
 export type {
   PipeHookName,
   PipeHookRegistry,
@@ -78,14 +99,20 @@ export type {
 } from "./runtime/hooks.js"
 export type { Page, PageRequest } from "./runtime/pagination.js"
 export type { PipeLogger } from "./runtime/logger.js"
-export { PipeServer, type AnyWorkflowDefinition, type PipeServerOptions } from "./runtime/server.js"
+export {
+  PipeServer,
+  type PipeServerBaseOptions,
+  type PipeServerCtxValue,
+  type PipeServerOptions,
+} from "./runtime/server.js"
 export type { ListRunsFilter, WorkflowRunCounts } from "./runtime/store.js"
 
-// HTTP Control Plane (Slice 3)
+// HTTP Control Plane
 export type { BearerAuth, PipeApiAuthOptions, PipeAuth, VerifyAuth } from "./http/auth.js"
 export {
   PipeApi,
   type PipeApiAddress,
+  type PipeApiBindOptions,
   type PipeApiDeps,
   type PipeApiListenOptions,
   type PipeApiOptions,

@@ -3,8 +3,9 @@ import postgres from "postgres"
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
 import {
-  createPipes,
-  openPipeClient,
+  defineStep,
+  defineWorkflow,
+  PipeClient,
   PipeServer,
   type DatabaseConfig,
   type PipeServerOptions,
@@ -86,9 +87,13 @@ describePostgres("PostgreSQL multi-node", () => {
   }
 
   it("boots several nodes at once on one fresh schema without migration errors", async () => {
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "boot", state: JobState, steps: ["only"] as const })
-    const workflows = [wf.build([wf.step("only", { run: ({ next }) => next() })])]
+    const workflows = [
+      defineWorkflow({
+        id: "boot",
+        state: JobState,
+        steps: ({ step }) => [step("only", { run: ({ next }) => next() })],
+      }),
+    ]
     const shared = database("boot")
 
     const nodes = await Promise.all(
@@ -105,19 +110,23 @@ describePostgres("PostgreSQL multi-node", () => {
 
   it("hands every run to exactly one node", async () => {
     const executions: string[] = []
-    const pipes = createPipes<{ readonly node: string }>()
-    const wf = pipes.workflow({ id: "job", state: JobState, steps: ["work"] as const })
+    const step = defineStep<z.infer<typeof JobState>, { readonly node: string }>()
     const workflows = [
-      wf.build([
-        wf.step("work", {
-          run: async ({ ctx, externalKey, next }) => {
-            executions.push(`${ctx.node}:${externalKey}`)
-            // Long enough for both nodes to be claiming at the same time.
-            await new Promise(resolve => setTimeout(resolve, 60))
-            return next()
-          },
-        }),
-      ]),
+      defineWorkflow({
+        id: "job",
+        state: JobState,
+        steps: [
+          step({
+            id: "work",
+            run: async ({ ctx, externalKey, next }) => {
+              executions.push(`${ctx.node}:${externalKey}`)
+              // Long enough for both nodes to be claiming at the same time.
+              await new Promise(resolve => setTimeout(resolve, 60))
+              return next()
+            },
+          }),
+        ],
+      }),
     ]
     const shared = database("claim")
     await start(shared, { workflows, ctx: () => ({ node: "a" }), worker: { concurrency: 3 } })
@@ -137,23 +146,27 @@ describePostgres("PostgreSQL multi-node", () => {
   it("stops a run executing on another node within a second of being canceled", async () => {
     const started = deferred()
     let abortedAt = 0
-    const pipes = createPipes<{ readonly node: string }>()
-    const wf = pipes.workflow({ id: "endless", state: JobState, steps: ["work"] as const })
+    const step = defineStep<z.infer<typeof JobState>, { readonly node: string }>()
     const workflows = [
-      wf.build([
-        wf.step("work", {
-          run: async ({ signal, next }) => {
-            started.resolve()
-            try {
-              await rejectOnAbort(signal)
-            } finally {
-              // The abort rejects the step, so this is the only place its moment can be recorded.
-              abortedAt = Date.now()
-            }
-            return next()
-          },
-        }),
-      ]),
+      defineWorkflow({
+        id: "endless",
+        state: JobState,
+        steps: [
+          step({
+            id: "work",
+            run: async ({ signal, next }) => {
+              started.resolve()
+              try {
+                await rejectOnAbort(signal)
+              } finally {
+                // The abort rejects the step, so this is the only place its moment can be recorded.
+                abortedAt = Date.now()
+              }
+              return next()
+            },
+          }),
+        ],
+      }),
     ]
     const shared = database("cancel")
     // The run has to end up on `b`: it is the only node when the run is triggered.
@@ -176,11 +189,13 @@ describePostgres("PostgreSQL multi-node", () => {
   it("stops a run just as fast when the cancel comes from a process that has no worker", async () => {
     const started = deferred()
     let abortedAt = 0
-    const pipes = createPipes<{ readonly node: string }>()
-    const wf = pipes.workflow({ id: "endless", state: JobState, steps: ["work"] as const })
-    const workflows = [
-      wf.build([
-        wf.step("work", {
+    const step = defineStep<z.infer<typeof JobState>, { readonly node: string }>()
+    const wf = defineWorkflow({
+      id: "endless",
+      state: JobState,
+      steps: [
+        step({
+          id: "work",
           run: async ({ signal, next }) => {
             started.resolve()
             try {
@@ -191,15 +206,15 @@ describePostgres("PostgreSQL multi-node", () => {
             return next()
           },
         }),
-      ]),
-    ]
+      ],
+    })
+    const workflows = [wf]
     const shared = database("api")
     const worker = await start(shared, { workflows, ctx: () => ({ node: "worker" }), worker: { concurrency: 1 } })
     const { run } = await worker.client.trigger("endless", { state: {} })
     await started.promise
     // What a standalone `PipeApi` runs on: a client with a connection of its own and nothing executing.
-    // It knows the workflow's contract only, the way an API process imports it.
-    const api = await openPipeClient({ workflows: [wf], database: shared, logger: { level: "silent" } })
+    const api = await PipeClient.open({ workflows: [wf], database: shared, logger: { level: "silent" } })
 
     try {
       const canceledAt = Date.now()
@@ -215,17 +230,21 @@ describePostgres("PostgreSQL multi-node", () => {
   })
 
   it("delivers a signal sent from one node to a run parked on another", async () => {
-    const pipes = createPipes<{ readonly node: string }>()
-    const wf = pipes.workflow({ id: "gated", state: JobState, steps: ["gate"] as const })
+    const step = defineStep<z.infer<typeof JobState>, { readonly node: string }>()
     const workflows = [
-      wf.build([
-        wf.step("gate", {
-          run: ({ waitFor, signalName, signalData, ctx, done }) =>
-            signalName === null
-              ? waitFor("go")
-              : done({ i: (signalData as { i: number }).i + (ctx.node === "b" ? 100 : 0) }),
-        }),
-      ]),
+      defineWorkflow({
+        id: "gated",
+        state: JobState,
+        steps: [
+          step({
+            id: "gate",
+            run: ({ waitFor, signalName, signalData, ctx, done }) =>
+              signalName === null
+                ? waitFor("go")
+                : done({ i: (signalData as { i: number }).i + (ctx.node === "b" ? 100 : 0) }),
+          }),
+        ],
+      }),
     ]
     const shared = database("signal")
     const b = await start(shared, { workflows, ctx: () => ({ node: "b" }), worker: { concurrency: 1 } })
@@ -248,27 +267,27 @@ describePostgres("PostgreSQL multi-node", () => {
     const inFlight = new Map<string, number>()
     const executions: string[] = []
     let peak = 0
-    const pipes = createPipes<{ readonly node: string }>()
-    const wf = pipes.workflow({
-      id: "site-job",
-      state: SiteState,
-      steps: ["work"] as const,
-      concurrencyKey: state => state.site,
-    })
+    const step = defineStep<z.infer<typeof SiteState>, { readonly node: string }>()
     const workflows = [
-      wf.build([
-        wf.step("work", {
-          run: async ({ state, ctx, next }) => {
-            const running = (inFlight.get(state.site) ?? 0) + 1
-            inFlight.set(state.site, running)
-            peak = Math.max(peak, running)
-            executions.push(ctx.node)
-            await new Promise(resolve => setTimeout(resolve, 120))
-            inFlight.set(state.site, running - 1)
-            return next()
-          },
-        }),
-      ]),
+      defineWorkflow({
+        id: "site-job",
+        state: SiteState,
+        concurrencyKey: state => state.site,
+        steps: [
+          step({
+            id: "work",
+            run: async ({ state, ctx, next }) => {
+              const running = (inFlight.get(state.site) ?? 0) + 1
+              inFlight.set(state.site, running)
+              peak = Math.max(peak, running)
+              executions.push(ctx.node)
+              await new Promise(resolve => setTimeout(resolve, 120))
+              inFlight.set(state.site, running - 1)
+              return next()
+            },
+          }),
+        ],
+      }),
     ]
     const shared = database("lock")
     await start(shared, { workflows, ctx: () => ({ node: "a" }), worker: { concurrency: 4 } })
@@ -287,23 +306,25 @@ describePostgres("PostgreSQL multi-node", () => {
   it("still stops a run on another node when LISTEN/NOTIFY is turned off, by polling", async () => {
     const started = deferred()
     let abortedAt = 0
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "endless", state: JobState, steps: ["work"] as const })
     const workflows = [
-      wf.build([
-        wf.step("work", {
-          run: async ({ signal, next }) => {
-            started.resolve()
-            try {
-              await rejectOnAbort(signal)
-            } finally {
-              // The abort rejects the step, so this is the only place its moment can be recorded.
-              abortedAt = Date.now()
-            }
-            return next()
-          },
-        }),
-      ]),
+      defineWorkflow({
+        id: "endless",
+        state: JobState,
+        steps: ({ step }) => [
+          step("work", {
+            run: async ({ signal, next }) => {
+              started.resolve()
+              try {
+                await rejectOnAbort(signal)
+              } finally {
+                // The abort rejects the step, so this is the only place its moment can be recorded.
+                abortedAt = Date.now()
+              }
+              return next()
+            },
+          }),
+        ],
+      }),
     ]
     // Behind a transaction pooler there is no `LISTEN`: the durable cancel and the fallback poll carry it.
     const shared = database("poll", { listen: false })
@@ -327,23 +348,21 @@ describePostgres("PostgreSQL multi-node", () => {
       by: z.string().default("anonymous"),
     })
     const ApprovalState = z.object({ summary: z.string().optional() })
-    const pipes = createPipes()
-    const wf = pipes.workflow({
-      id: "cross-node-schema",
-      state: ApprovalState,
-      steps: ["gate"] as const,
-      signals: { approval: Approval },
-    })
     const workflows = [
-      wf.build([
-        wf.step("gate", {
-          run: ({ waitFor, signalName, signalData, done }) => {
-            if (signalName === null) return waitFor("approval")
-            const approval = signalData as { decision: string; by: string }
-            return done({ summary: `${approval.decision} by ${approval.by}` })
-          },
-        }),
-      ]),
+      defineWorkflow({
+        id: "cross-node-schema",
+        state: ApprovalState,
+        signals: { approval: Approval },
+        steps: ({ step }) => [
+          step("gate", {
+            run: ({ waitFor, signalName, signalData, done }) => {
+              if (signalName === null) return waitFor("approval")
+              const approval = signalData as { decision: string; by: string }
+              return done({ summary: `${approval.decision} by ${approval.by}` })
+            },
+          }),
+        ],
+      }),
     ]
     const shared = database("schema")
 
@@ -373,19 +392,20 @@ describePostgres("PostgreSQL multi-node", () => {
   it("emits workflow:cancel on the worker node when a remote client cancels an active run", async () => {
     const started = deferred()
     const workerCancelEvents: string[] = []
-    const pipes = createPipes()
-    const wf = pipes.workflow({ id: "remote-cancel-hook", state: JobState, steps: ["work"] as const })
-    const workflows = [
-      wf.build([
-        wf.step("work", {
+    const wf = defineWorkflow({
+      id: "remote-cancel-hook",
+      state: JobState,
+      steps: ({ step }) => [
+        step("work", {
           run: async ({ signal, next }) => {
             started.resolve()
             await rejectOnAbort(signal)
             return next()
           },
         }),
-      ]),
-    ]
+      ],
+    })
+    const workflows = [wf]
     const shared = database("cancelhook")
     const worker = await start(shared, {
       workflows,
@@ -399,7 +419,7 @@ describePostgres("PostgreSQL multi-node", () => {
     const { run } = await worker.client.trigger("remote-cancel-hook", { state: {} })
     await started.promise
 
-    const api = await openPipeClient({ workflows: [wf], database: shared, logger: { level: "silent" } })
+    const api = await PipeClient.open({ workflows: [wf], database: shared, logger: { level: "silent" } })
     try {
       await api.cancel(run.id)
       await until(() => workerCancelEvents.length > 0, 5_000)

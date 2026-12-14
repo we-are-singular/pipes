@@ -1,12 +1,6 @@
 import { connect } from "node:net"
 import { z } from "zod"
-import {
-  createPipes,
-  definePipeWorkflowSpec,
-  NonRetriableError,
-  type AnyWorkflowSpec,
-  type WorkflowDefinition,
-} from "../../../src/index.js"
+import { defineWorkflow, NonRetriableError, type AnyWorkflowDefinition } from "../../../src/index.js"
 
 export const ApiState = z.object({
   n: z.number().int().default(0),
@@ -19,13 +13,29 @@ export const AUTH = { type: "bearer", token: TOKEN } as const
 
 export const bearer = (token: string = TOKEN): Record<string, string> => ({ Authorization: `Bearer ${token}` })
 
-/** The step ids and state schema, with none of the step code: all an API process needs. */
-export function apiSpecs(): readonly AnyWorkflowSpec[] {
+/** Workflow definitions with no-op steps for standalone API/client processes that never execute steps. */
+export function apiSpecs(): readonly AnyWorkflowDefinition[] {
   return [
-    definePipeWorkflowSpec({ id: "tally", state: ApiState, steps: ["count", "record"] }),
-    definePipeWorkflowSpec({ id: "gated", state: ApiState, steps: ["gate"] }),
-    definePipeWorkflowSpec({ id: "failing", state: ApiState, steps: ["boom"] }),
-    definePipeWorkflowSpec({ id: "holder", state: ApiState, steps: ["hold"] }),
+    defineWorkflow({
+      id: "tally",
+      state: ApiState,
+      steps: ({ step }) => [step("count", { run: () => {} }), step("record", { run: () => {} })],
+    }),
+    defineWorkflow({
+      id: "gated",
+      state: ApiState,
+      steps: ({ step }) => [step("gate", { run: () => {} })],
+    }),
+    defineWorkflow({
+      id: "failing",
+      state: ApiState,
+      steps: ({ step }) => [step("boom", { run: () => {} })],
+    }),
+    defineWorkflow({
+      id: "holder",
+      state: ApiState,
+      steps: ({ step }) => [step("hold", { run: () => {} })],
+    }),
   ]
 }
 
@@ -36,46 +46,59 @@ export function apiSpecs(): readonly AnyWorkflowSpec[] {
  * - `failing` always fails,
  * - `holder` runs until its run is canceled.
  */
-export function workerWorkflows(): readonly WorkflowDefinition<any, any, any>[] {
-  const pipes = createPipes()
-  const tally = pipes.workflow({ id: "tally", state: ApiState, steps: ["count", "record"] as const })
-  const gated = pipes.workflow({ id: "gated", state: ApiState, steps: ["gate"] as const })
-  const failing = pipes.workflow({ id: "failing", state: ApiState, steps: ["boom"] as const })
-  const holder = pipes.workflow({ id: "holder", state: ApiState, steps: ["hold"] as const })
+export function workerWorkflows(): readonly AnyWorkflowDefinition[] {
   return [
-    tally.build([
-      tally.step("count", {
-        run: ({ next }) =>
-          next(draft => {
-            draft.n *= 2
-          }),
-      }),
-      tally.step("record", { run: ({ next }) => next() }),
-    ]),
-    gated.build([
-      gated.step("gate", {
-        run: ({ waitFor, signalName, signalData, done }) =>
-          signalName === null ? waitFor("approval") : done({ decision: (signalData as { decision: string }).decision }),
-      }),
-    ]),
-    failing.build([
-      failing.step("boom", {
-        run: () => {
-          throw new NonRetriableError("Payment declined.", { code: "payment_declined" })
-        },
-      }),
-    ]),
-    holder.build([
-      holder.step("hold", {
-        // Ends only when the run is canceled, the way a cancellable unit of work does.
-        run: async ({ signal, next }) => {
-          await new Promise<never>((_, reject) => {
-            signal.addEventListener("abort", () => reject(signal.reason), { once: true })
-          })
-          return next()
-        },
-      }),
-    ]),
+    defineWorkflow({
+      id: "tally",
+      state: ApiState,
+      steps: ({ step }) => [
+        step("count", {
+          run: ({ next }) =>
+            next(draft => {
+              draft.n *= 2
+            }),
+        }),
+        step("record", { run: ({ next }) => next() }),
+      ],
+    }),
+    defineWorkflow({
+      id: "gated",
+      state: ApiState,
+      steps: ({ step }) => [
+        step("gate", {
+          run: ({ waitFor, signalName, signalData, done }) =>
+            signalName === null
+              ? waitFor("approval")
+              : done({ decision: (signalData as { decision: string }).decision }),
+        }),
+      ],
+    }),
+    defineWorkflow({
+      id: "failing",
+      state: ApiState,
+      steps: ({ step }) => [
+        step("boom", {
+          run: () => {
+            throw new NonRetriableError("Payment declined.", { code: "payment_declined" })
+          },
+        }),
+      ],
+    }),
+    defineWorkflow({
+      id: "holder",
+      state: ApiState,
+      steps: ({ step }) => [
+        step("hold", {
+          // Ends only when the run is canceled, the way a cancellable unit of work does.
+          run: async ({ signal, next }) => {
+            await new Promise<never>((_, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+            })
+            return next()
+          },
+        }),
+      ],
+    }),
   ]
 }
 

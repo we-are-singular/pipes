@@ -1,6 +1,6 @@
 import Fastify, { type FastifyInstance } from "fastify"
 import { afterEach, describe, expect, it } from "vitest"
-import { createHttpPipeClient, PipeServer } from "../../../src/index.js"
+import { PipeClient, PipeServer } from "../../../src/index.js"
 import { pipesFastifyPlugin } from "../../../src/http/fastify.js"
 import { AUTH, bearer, sendRaw, TOKEN, workerWorkflows } from "../http/helpers.js"
 import { defineClientParitySuite, type ClientHarness } from "./parity.js"
@@ -38,7 +38,7 @@ const harness: ClientHarness = {
   name: "over Fastify v5",
   async open(workflows) {
     const { url } = await start(workflows)
-    return createHttpPipeClient({ baseUrl: url, token: TOKEN })
+    return PipeClient.http({ baseUrl: url, token: TOKEN })
   },
   async close() {
     await Promise.all(apps.splice(0).map(app => app.close()))
@@ -111,7 +111,7 @@ describe("pipesFastifyPlugin", () => {
     const { url } = await start(workerWorkflows(), {})
 
     expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/v1$/)
-    const client = createHttpPipeClient({ baseUrl: url, token: TOKEN })
+    const client = PipeClient.http({ baseUrl: url, token: TOKEN })
     const { run } = await client.trigger("tally", { state: { n: 2 } })
     expect((await client.waitForRun(run.id)).state).toEqual({ n: 4 })
   })
@@ -154,11 +154,11 @@ describe("pipesFastifyPlugin", () => {
     await app.listen({ port: 0, host: "127.0.0.1" })
     const { port } = app.server.address() as { port: number }
 
-    const directClient = createHttpPipeClient({ baseUrl: `http://127.0.0.1:${port}/pipes/v1`, token: TOKEN })
+    const directClient = PipeClient.http({ baseUrl: `http://127.0.0.1:${port}/pipes/v1`, token: TOKEN })
     const directRun = await directClient.trigger("tally", { state: { n: 3 } })
     expect((await directClient.waitForRun(directRun.run.id)).state).toEqual({ n: 6 })
 
-    const nestedClient = createHttpPipeClient({ baseUrl: `http://127.0.0.1:${port}/api/pipes/v1`, token: TOKEN })
+    const nestedClient = PipeClient.http({ baseUrl: `http://127.0.0.1:${port}/api/pipes/v1`, token: TOKEN })
     const nestedRun = await nestedClient.trigger("tally", { state: { n: 4 } })
     expect((await nestedClient.waitForRun(nestedRun.run.id)).state).toEqual({ n: 8 })
 

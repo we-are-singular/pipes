@@ -3,7 +3,7 @@ import type { Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { afterEach, describe, expect, it } from "vitest"
 import { pipesExpressErrorHandler, pipesExpressMiddleware } from "../../../src/http/express.js"
-import { createHttpPipeClient, PipeServer } from "../../../src/index.js"
+import { PipeClient, PipeServer } from "../../../src/index.js"
 import { defineClientParitySuite, type ClientHarness } from "../client/parity.js"
 import { AUTH, bearer, sendRaw, TOKEN, workerWorkflows } from "./helpers.js"
 
@@ -77,7 +77,7 @@ const rawHarness: ClientHarness = {
   name: "over Express (raw stream)",
   async open(workflows) {
     const { url } = await startExpress({ workflows, useExpressJson: false })
-    return createHttpPipeClient({ baseUrl: url, token: TOKEN })
+    return PipeClient.http({ baseUrl: url, token: TOKEN })
   },
   close: closeAll,
 }
@@ -86,7 +86,7 @@ const jsonHarness: ClientHarness = {
   name: "over Express (behind express.json())",
   async open(workflows) {
     const { url } = await startExpress({ workflows, useExpressJson: true })
-    return createHttpPipeClient({ baseUrl: url, token: TOKEN })
+    return PipeClient.http({ baseUrl: url, token: TOKEN })
   },
   close: closeAll,
 }
@@ -209,7 +209,7 @@ describe("pipesExpressMiddleware", () => {
     expect(await (await fetch(`${url}/health`)).json()).toEqual({ status: "ok" })
 
     const root = await startExpress({ prefix: "" })
-    const client = createHttpPipeClient({ baseUrl: root.url, token: TOKEN })
+    const client = PipeClient.http({ baseUrl: root.url, token: TOKEN })
     const { run } = await client.trigger("tally", { state: { n: 3 } })
     expect((await client.waitForRun(run.id)).state).toEqual({ n: 6 })
   })

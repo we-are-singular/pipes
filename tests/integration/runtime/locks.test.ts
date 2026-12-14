@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
-import { createPipes, PipeServer } from "../../../src/index.js"
+import { defineStep, defineWorkflow, PipeServer } from "../../../src/index.js"
 import { waitForStatus } from "./helpers.js"
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -11,7 +11,7 @@ const SiteState = z.object({ site: z.string() })
 const STEP_MS = 250
 
 describe("runtime/entity locks", () => {
-  let server: PipeServer<any> | null = null
+  let server: PipeServer<any, any> | null = null
 
   afterEach(async () => {
     await server?.stop()
@@ -23,22 +23,15 @@ describe("runtime/entity locks", () => {
    * overlapped. With `gate: true` the middle step parks on a `release` signal.
    */
   function buildSiteJob(options: { readonly gate?: boolean } = {}) {
-    const pipes = createPipes()
-    const wf = pipes.workflow({
-      id: "site-job",
-      state: SiteState,
-      steps: options.gate ? ["first", "gate", "second"] : ["first", "second"],
-      concurrencyKey: state => state.site,
-    })
     const inFlight = new Map<string, number>()
     const sitePeak = new Map<string, number>()
     const executions: string[] = []
     let peak = 0
-    const work = async (site: string, step: string) => {
+    const work = async (site: string, stepName: string) => {
       const running = (inFlight.get(site) ?? 0) + 1
       inFlight.set(site, running)
       sitePeak.set(site, Math.max(sitePeak.get(site) ?? 0, running))
-      executions.push(`${site}:${step}`)
+      executions.push(`${site}:${stepName}`)
       peak = Math.max(
         peak,
         [...inFlight.values()].reduce((total, count) => total + count, 0)
@@ -46,28 +39,32 @@ describe("runtime/entity locks", () => {
       await new Promise(resolve => setTimeout(resolve, STEP_MS))
       inFlight.set(site, running - 1)
     }
+    const step = defineStep<z.infer<typeof SiteState>>()
+    const first = step({
+      id: "first",
+      run: async ({ state, next }) => {
+        await work(state.site, "first")
+        return next()
+      },
+    })
+    const gateStep = step({
+      id: "gate",
+      run: ({ waitFor, signalName, next }) => (signalName === null ? waitFor("release") : next()),
+    })
+    const second = step({
+      id: "second",
+      run: async ({ state, next }) => {
+        await work(state.site, "second")
+        return next()
+      },
+    })
     const workflows = [
-      wf.build([
-        wf.step("first", {
-          run: async ({ state, next }) => {
-            await work(state.site, "first")
-            return next()
-          },
-        }),
-        ...(options.gate
-          ? [
-              wf.step("gate", {
-                run: ({ waitFor, signalName, next }) => (signalName === null ? waitFor("release") : next()),
-              }),
-            ]
-          : []),
-        wf.step("second", {
-          run: async ({ state, next }) => {
-            await work(state.site, "second")
-            return next()
-          },
-        }),
-      ]),
+      defineWorkflow({
+        id: "site-job",
+        state: SiteState,
+        concurrencyKey: state => state.site,
+        steps: options.gate ? [first, gateStep, second] : [first, second],
+      }),
     ]
     return {
       workflows,

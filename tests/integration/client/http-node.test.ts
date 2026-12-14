@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { createHttpPipeClient, type PipeApi, PipeServer } from "../../../src/index.js"
+import { PipeClient, type PipeApi, PipeServer } from "../../../src/index.js"
 import { AUTH, TOKEN, workerWorkflows } from "../http/helpers.js"
 import { defineClientParitySuite, type ClientHarness } from "./parity.js"
 
@@ -27,7 +27,7 @@ const harness: ClientHarness = {
   name: "over the Node adapter",
   async open(workflows) {
     const api = await start(workflows)
-    return createHttpPipeClient({ baseUrl: api.address!.url, token: TOKEN })
+    return PipeClient.http({ baseUrl: api.address!.url, token: TOKEN })
   },
   async close() {
     await Promise.all(apis.splice(0).map(api => api.close()))
@@ -37,15 +37,15 @@ const harness: ClientHarness = {
 
 defineClientParitySuite(harness)
 
-describe("createHttpPipeClient", () => {
+describe("PipeClient.http", () => {
   it("reports an API it cannot reach, and a response that is not the API's", async () => {
-    const unreachable = createHttpPipeClient({ baseUrl: "http://127.0.0.1:1/v1", token: TOKEN, fetch })
+    const unreachable = PipeClient.http({ baseUrl: "http://127.0.0.1:1/v1", token: TOKEN, fetch })
     const failure = await unreachable.listWorkflows().catch((error: unknown) => error)
 
     expect(failure).toMatchObject({ name: "PipeError", code: "api_unreachable" })
 
     // Something answers on that address, but with a page of its own rather than the API's envelope.
-    const other = createHttpPipeClient({
+    const other = PipeClient.http({
       baseUrl: "http://127.0.0.1:1/v1",
       fetch: async () => new Response("<html>Bad Gateway</html>", { status: 502, statusText: "Bad Gateway" }),
     })
@@ -60,7 +60,7 @@ describe("createHttpPipeClient", () => {
   it("sends the bearer token, extra headers, and the idempotency key where the API expects them", async () => {
     const api = await start()
     const calls: { url: string; method: string; headers: Headers; body: string }[] = []
-    const client = createHttpPipeClient({
+    const client = PipeClient.http({
       baseUrl: `${api.address!.url}/`,
       token: TOKEN,
       headers: () => ({ "x-request-id": "req-1" }),
@@ -93,7 +93,7 @@ describe("createHttpPipeClient", () => {
   it("encodes identifiers and query values instead of trusting them", async () => {
     const api = await start()
     const urls: string[] = []
-    const client = createHttpPipeClient({
+    const client = PipeClient.http({
       baseUrl: api.address!.url,
       token: TOKEN,
       fetch: async (input, init) => {
@@ -121,7 +121,7 @@ describe("createHttpPipeClient", () => {
     running.push(server)
     const api = await server.api({ auth: AUTH, basePath: "control" }).listen({ port: 0 })
     apis.push(api)
-    const client = createHttpPipeClient({ baseUrl: api.address!.url, token: TOKEN })
+    const client = PipeClient.http({ baseUrl: api.address!.url, token: TOKEN })
 
     const { run } = await client.trigger("tally", { state: { n: 2 } })
 

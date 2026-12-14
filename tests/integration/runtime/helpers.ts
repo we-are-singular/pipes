@@ -3,7 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, expect } from "vitest"
 import { z } from "zod"
-import { PipeError, type PipeClient, type PipeRun } from "../../../src/index.js"
+import { PipeError, type PipeRun } from "../../../src/index.js"
 
 /** Workflow state used by most runtime tests: a counter plus a trace of every step execution. */
 export const CounterState = z.object({
@@ -66,12 +66,12 @@ export async function pollUntil<T>(
 }
 
 /** Poll until the run satisfies `predicate`, failing the test if it never does. */
-export function waitForStatus(
-  client: PipeClient,
+export function waitForStatus<TRun extends PipeRun<any, any> = PipeRun>(
+  client: { getRun(runId: string): Promise<TRun> },
   runId: string,
-  predicate: (run: PipeRun) => boolean,
+  predicate: (run: TRun) => boolean,
   timeoutMs = 10_000
-): Promise<PipeRun> {
+): Promise<TRun> {
   return pollUntil(() => client.getRun(runId), predicate, {
     subject: `Run ${runId}`,
     describe: run => `status "${run.status}", step "${String(run.currentStep)}"`,

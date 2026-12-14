@@ -3,7 +3,7 @@ import { createServer as createNetServer } from "node:net"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
 import {
-  createPipes,
+  defineWorkflow,
   NonRetriableError,
   PipeApi,
   PipeServer,
@@ -581,25 +581,23 @@ describe("http/PipeApi", () => {
     })
 
     it("preserves three-way startAt semantics on POST /v1/runs/:runId/retry", async () => {
-      const pipes = createPipes()
-      const staged = pipes.workflow({
+      const stagedWorkflow = defineWorkflow({
         id: "staged",
         state: z.object({ prepared: z.number().int().default(0) }),
-        steps: ["prepare", "charge"] as const,
+        steps: ({ step }) => [
+          step("prepare", {
+            run: ({ next }) =>
+              next(draft => {
+                draft.prepared += 1
+              }),
+          }),
+          step("charge", {
+            run: () => {
+              throw new NonRetriableError("Charge failed.", { code: "charge_failed" })
+            },
+          }),
+        ],
       })
-      const stagedWorkflow = staged.build([
-        staged.step("prepare", {
-          run: ({ next }) =>
-            next(draft => {
-              draft.prepared += 1
-            }),
-        }),
-        staged.step("charge", {
-          run: () => {
-            throw new NonRetriableError("Charge failed.", { code: "charge_failed" })
-          },
-        }),
-      ])
       const api = apiWithBearer(await startWorker(undefined, [...workerWorkflows(), stagedWorkflow]))
       const call = async (path: string, body?: unknown) => {
         const response = await api.request(path, post(body, bearer()))

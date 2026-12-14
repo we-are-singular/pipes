@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest"
-import { openPipeClient, PipeServer, type OwnedPipeClient } from "../../../src/index.js"
+import { PipeClient, PipeServer, type OwnedPipeClient } from "../../../src/index.js"
 import { tempSqliteFile } from "../runtime/helpers.js"
 import { apiSpecs, workerWorkflows } from "../http/helpers.js"
 import { defineClientParitySuite, type ClientHarness } from "./parity.js"
@@ -25,7 +25,7 @@ const harness: ClientHarness = {
 
 defineClientParitySuite(harness)
 
-describe("in-process: openPipeClient", () => {
+describe("in-process: PipeClient.open", () => {
   let client: OwnedPipeClient | null = null
 
   afterEach(async () => {
@@ -45,7 +45,7 @@ describe("in-process: openPipeClient", () => {
     running.push(worker)
 
     // Only the pure specs: this process creates and reads runs, and never executes a step.
-    client = await openPipeClient({
+    client = await PipeClient.open({
       workflows: apiSpecs(),
       database: { sqlite: database },
       logger: { level: "silent" },
@@ -59,7 +59,7 @@ describe("in-process: openPipeClient", () => {
   })
 
   it("refuses a database configuration it cannot use before opening anything", async () => {
-    const failure = await openPipeClient({ workflows: apiSpecs(), database: "nonsense://db" }).catch(
+    const failure = await PipeClient.open({ workflows: apiSpecs(), database: "nonsense://db" }).catch(
       (error: unknown) => error
     )
 

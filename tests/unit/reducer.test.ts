@@ -16,7 +16,7 @@ import {
 } from "../../src/core/reducer.js"
 import { validateInitialState } from "../../src/core/state.js"
 import type { ExhaustedPolicy } from "../../src/core/types.js"
-import { createPipes } from "../../src/index.js"
+import { defineWorkflow } from "../../src/index.js"
 
 const State = z.object({
   id: z.string(),
@@ -31,23 +31,21 @@ function makeWorkflow(overrides?: {
   writeMaxVisits?: number
   onExhausted?: ExhaustedPolicy<"research" | "write" | "review">
 }) {
-  const pipes = createPipes()
-  const wf = pipes.workflow({
+  return defineWorkflow({
     id: "news",
     state: State,
-    steps: ["research", "write", "review"] as const,
     maxTransitions: overrides?.maxTransitions ?? 20,
+    steps: ({ step }) => [
+      step("research", { run: ({ next }) => next() }),
+      step("write", {
+        maxAttempts: overrides?.writeMaxAttempts ?? 2,
+        maxVisits: overrides?.writeMaxVisits ?? 3,
+        onExhausted: overrides?.onExhausted ?? "fail",
+        run: ({ next }) => next(),
+      }),
+      step("review", { run: ({ next }) => next() }),
+    ],
   })
-  return wf.build([
-    wf.step("research", { run: ({ next }) => next() }),
-    wf.step("write", {
-      maxAttempts: overrides?.writeMaxAttempts ?? 2,
-      maxVisits: overrides?.writeMaxVisits ?? 3,
-      onExhausted: overrides?.onExhausted ?? "fail",
-      run: ({ next }) => next(),
-    }),
-    wf.step("review", { run: ({ next }) => next() }),
-  ])
 }
 
 describe("core/reducer", () => {
@@ -390,12 +388,11 @@ describe("core/reducer", () => {
       id: z.string(),
       nested: z.object({ items: z.array(z.number()) }),
     })
-    const pipes = createPipes()
-    const spec = pipes.workflow({ id: "freeze-test", state: NestedState, steps: ["a", "b"] as const })
-    const wf = spec.build([
-      spec.step("a", { run: ({ next }) => next() }),
-      spec.step("b", { run: ({ next }) => next() }),
-    ])
+    const wf = defineWorkflow({
+      id: "freeze-test",
+      state: NestedState,
+      steps: ({ step }) => [step("a", { run: ({ next }) => next() }), step("b", { run: ({ next }) => next() })],
+    })
     const init = await validateInitialState(NestedState, { id: "r1", nested: { items: [1] } })
     const m0 = createInitialMachineState(wf, init)
 
@@ -437,16 +434,18 @@ describe("core/reducer", () => {
   })
 
   it("attributes maxVisits escalation policy and stepId to targetStep, not currentStep", async () => {
-    const pipes = createPipes()
-    const spec = pipes.workflow({ id: "visits", state: State, steps: ["a", "b"] as const })
-    const wfWait = spec.build([
-      spec.step("a", { onExhausted: "fail", run: ({ next }) => next() }),
-      spec.step("b", {
-        maxVisits: 1,
-        onExhausted: { waitFor: "  help  ", meta: { team: "ops" } },
-        run: ({ next }) => next(),
-      }),
-    ])
+    const wfWait = defineWorkflow({
+      id: "visits",
+      state: State,
+      steps: ({ step }) => [
+        step("a", { onExhausted: "fail", run: ({ next }) => next() }),
+        step("b", {
+          maxVisits: 1,
+          onExhausted: { waitFor: "  help  ", meta: { team: "ops" } },
+          run: ({ next }) => next(),
+        }),
+      ],
+    })
     const init = await validateInitialState(State, { id: "a1" })
     const m0 = createInitialMachineState(wfWait, init) // a: visit 1
     const m1 = reduceStepOutcome(
@@ -475,10 +474,14 @@ describe("core/reducer", () => {
     expect(escalated.machine.waiting?.meta).toMatchObject({ team: "ops", exhausted: true })
 
     // Conversely, if a has waitFor escalation and b has "fail", b's "fail" policy applies with stepId "b".
-    const wfFail = spec.build([
-      spec.step("a", { onExhausted: { waitFor: "wrong_signal" }, run: ({ next }) => next() }),
-      spec.step("b", { maxVisits: 1, onExhausted: "fail", run: ({ next }) => next() }),
-    ])
+    const wfFail = defineWorkflow({
+      id: "visits",
+      state: State,
+      steps: ({ step }) => [
+        step("a", { onExhausted: { waitFor: "wrong_signal" }, run: ({ next }) => next() }),
+        step("b", { maxVisits: 1, onExhausted: "fail", run: ({ next }) => next() }),
+      ],
+    })
     const f1 = reduceStepOutcome(
       wfFail,
       createInitialMachineState(wfFail, init),
@@ -532,12 +535,14 @@ describe("core/reducer", () => {
     expect(badTimeoutGoto.machine.error?.code).toBe("invalid_directive")
 
     // Step IDs colliding with Object.prototype keys must still enforce maxVisits.
-    const pipes = createPipes()
-    const protoSpec = pipes.workflow({ id: "proto-names", state: State, steps: ["start", "toString"] as const })
-    const protoWf = protoSpec.build([
-      protoSpec.step("start", { run: ({ next }) => next() }),
-      protoSpec.step("toString", { maxVisits: 1, run: ({ next }) => next() }),
-    ])
+    const protoWf = defineWorkflow({
+      id: "proto-names",
+      state: State,
+      steps: ({ step }) => [
+        step("start", { run: ({ next }) => next() }),
+        step("toString", { maxVisits: 1, run: ({ next }) => next() }),
+      ],
+    })
     const p0 = createInitialMachineState(protoWf, init)
     const p1 = reduceStepOutcome(
       protoWf,

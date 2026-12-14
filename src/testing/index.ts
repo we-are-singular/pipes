@@ -1,8 +1,25 @@
-import type { PipeRun, RunStatus } from "../core/types.js"
-import type { PipeClient, RetryOptions, SignalOptions, SignalReceipt, TriggerOptions } from "../runtime/client.js"
+import type { RegisteredAppCtx } from "../core/context.js"
+import type { RunStatus } from "../core/types.js"
+import type { AnyWorkflowDefinition } from "../core/workflow.js"
+import type {
+  PipeClient,
+  RetryOptionsFor,
+  RunForWorkflow,
+  SignalOptionsFor,
+  SignalPayloadFor,
+  SignalReceipt,
+  TriggerOptions,
+  TriggerOptionsFor,
+  WorkflowIdArg,
+} from "../runtime/client.js"
 import { PIPE_HOOK_NAMES, type PipeHookName, type PipeHooks, type PipeHookRegistry } from "../runtime/hooks.js"
 import { resolveLogger, type PipeLogger } from "../runtime/logger.js"
-import { PipeServer, type PipeServerOptions } from "../runtime/server.js"
+import {
+  PipeServer,
+  type PipeServerBaseOptions,
+  type PipeServerCtxRequirement,
+  type PipeServerOptions,
+} from "../runtime/server.js"
 
 export type HookArgs<K extends PipeHookName> = Parameters<PipeHooks[K]>
 
@@ -29,10 +46,10 @@ export interface HookWaitOptions {
   readonly timeoutMs?: number
 }
 
-export type TestServerOptions<TAppCtx = Record<string, never>> = Omit<
-  PipeServerOptions<TAppCtx>,
-  "database" | "handleSignals" | "hooks" | "logger"
-> & {
+export type TestServerOptions<
+  TAppCtx extends object = RegisteredAppCtx,
+  TWorkflows extends readonly AnyWorkflowDefinition<TAppCtx>[] = readonly AnyWorkflowDefinition<TAppCtx>[],
+> = Omit<PipeServerBaseOptions<TAppCtx, TWorkflows>, "database" | "handleSignals" | "hooks" | "logger"> & {
   /**
    * `":memory:"` (the default) starts every test from nothing. Pass a file path to keep the data across a
    * `stop()` and a restart, for example to test recovery.
@@ -40,10 +57,22 @@ export type TestServerOptions<TAppCtx = Record<string, never>> = Omit<
   readonly database?: string
   /** Silent unless you ask otherwise. */
   readonly logger?: PipeLogger
-}
+} & PipeServerCtxRequirement<NoInfer<TAppCtx>>
 
 /** What `trigger` takes besides the state, which it takes on its own. */
-export type TestTriggerOptions = Omit<TriggerOptions, "state">
+export type TestTriggerOptions<TStepId extends string = string> = Omit<TriggerOptions<unknown, TStepId>, "state">
+
+type TestTriggerStateFor<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWorkflows extends readonly AnyWorkflowDefinition<any>[],
+  TId extends WorkflowIdArg<TWorkflows>,
+> = TriggerOptionsFor<TWorkflows, TId>["state"]
+
+type TestTriggerOptionsFor<
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWorkflows extends readonly AnyWorkflowDefinition<any>[],
+  TId extends WorkflowIdArg<TWorkflows>,
+> = Omit<TriggerOptionsFor<TWorkflows, TId>, "state">
 
 /** How a waiting test is answered: with the delivery it waited for, or with why it never came. */
 type WaiterOutcome = { readonly event: HookEvent } | { readonly error: Error }
@@ -66,12 +95,15 @@ const RUN_POLL_MS = 25
  *
  * Waiting is done by polling on real timers, so do not use fake timers in a test that waits.
  */
-class TestPipeServer<TAppCtx = Record<string, never>> {
-  readonly server: PipeServer<TAppCtx>
+class TestPipeServer<
+  TAppCtx extends object = RegisteredAppCtx,
+  const TWorkflows extends readonly AnyWorkflowDefinition<TAppCtx>[] = readonly AnyWorkflowDefinition<TAppCtx>[],
+> {
+  readonly server: PipeServer<TAppCtx, TWorkflows>
   readonly #log: HookEvent[] = []
   readonly #waiters = new Set<HookWaiter>()
 
-  constructor(server: PipeServer<TAppCtx>) {
+  constructor(server: PipeServer<TAppCtx, TWorkflows>) {
     this.server = server
     // One handler per hook records the delivery, then tells any test waiting for it. The registry is
     // read through a looser type: every hook gets the same recorder, whatever its payload.
@@ -84,7 +116,7 @@ class TestPipeServer<TAppCtx = Record<string, never>> {
   }
 
   /** This server's client. */
-  get client(): PipeClient {
+  get client(): PipeClient<TWorkflows> {
     return this.server.client
   }
 
@@ -99,33 +131,46 @@ class TestPipeServer<TAppCtx = Record<string, never>> {
   }
 
   /** Start a run and resolve with it in its pending state. */
-  async trigger(
-    workflowId: string,
-    state: Record<string, unknown>,
-    options: TestTriggerOptions = {}
-  ): Promise<PipeRun> {
-    return (await this.client.trigger(workflowId, { state, ...options })).run
+  async trigger<TId extends WorkflowIdArg<TWorkflows>>(
+    workflowId: TId,
+    state: TestTriggerStateFor<TWorkflows, TId>,
+    options?: TestTriggerOptionsFor<TWorkflows, TId>
+  ): Promise<RunForWorkflow<TWorkflows, TId>> {
+    const triggerOpts = { state, ...options } as TriggerOptionsFor<TWorkflows, TId>
+    return (await this.client.trigger(workflowId, triggerOpts)).run
   }
 
   /** Send a signal, exactly as `PipeClient.signal` does. */
-  signal(runId: string, name: string, data?: unknown, options?: SignalOptions): Promise<SignalReceipt> {
+  signal<const TSignal extends string = string>(
+    runId: string,
+    name: TSignal,
+    data?: SignalPayloadFor<TWorkflows, NoInfer<TSignal>>,
+    options?: SignalOptionsFor<TWorkflows>
+  ): Promise<SignalReceipt> {
     return this.client.signal(runId, name, data, options)
   }
 
   /** Cancel a run, exactly as `PipeClient.cancel` does. */
-  cancel(runId: string): Promise<PipeRun> {
+  cancel(runId: string): Promise<RunForWorkflow<TWorkflows, WorkflowIdArg<TWorkflows>>> {
     return this.client.cancel(runId)
   }
 
   /** Retry a failed or canceled run, exactly as `PipeClient.retry` does. */
-  retry(runId: string, options?: RetryOptions): Promise<PipeRun> {
+  retry(
+    runId: string,
+    options?: RetryOptionsFor<TWorkflows>
+  ): Promise<RunForWorkflow<TWorkflows, WorkflowIdArg<TWorkflows>>> {
     return this.client.retry(runId, options)
   }
 
   /** Resolve with the run as soon as it reaches `target` status or satisfies `target(run)`. */
-  waitFor(runId: string, target: RunStatus | ((run: PipeRun) => boolean), options: WaitOptions = {}): Promise<PipeRun> {
-    const until = typeof target === "string" ? (run: PipeRun) => run.status === target : target
-    return this.client.waitForRun(runId, {
+  waitFor<TId extends WorkflowIdArg<TWorkflows> = WorkflowIdArg<TWorkflows>>(
+    runId: string,
+    target: RunStatus | ((run: RunForWorkflow<TWorkflows, TId>) => boolean),
+    options: WaitOptions = {}
+  ): Promise<RunForWorkflow<TWorkflows, TId>> {
+    const until = typeof target === "string" ? (run: RunForWorkflow<TWorkflows, TId>) => run.status === target : target
+    return this.client.waitForRun<TId>(runId, {
       until,
       timeoutMs: options.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS,
       pollIntervalMs: RUN_POLL_MS,
@@ -133,8 +178,11 @@ class TestPipeServer<TAppCtx = Record<string, never>> {
   }
 
   /** Resolve once the run is `completed`, `failed`, or `canceled`, with its final state. */
-  waitForEnd(runId: string, options?: WaitOptions): Promise<PipeRun> {
-    return this.client.waitForRun(runId, {
+  waitForEnd<TId extends WorkflowIdArg<TWorkflows> = WorkflowIdArg<TWorkflows>>(
+    runId: string,
+    options?: WaitOptions
+  ): Promise<RunForWorkflow<TWorkflows, TId>> {
+    return this.client.waitForRun<TId>(runId, {
       timeoutMs: options?.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS,
       pollIntervalMs: RUN_POLL_MS,
     })
@@ -205,17 +253,17 @@ export type { TestPipeServer }
  * Start a `TestPipeServer`: a `PipeServer` on an in-memory database, with waiting helpers for tests.
  * Resolves once its worker is polling.
  */
-export async function createTestServer<TAppCtx = Record<string, never>>(
-  options: TestServerOptions<TAppCtx>
-): Promise<TestPipeServer<TAppCtx>> {
+export async function createTestServer<
+  TAppCtx extends object = RegisteredAppCtx,
+  const TWorkflows extends readonly AnyWorkflowDefinition<TAppCtx>[] = readonly AnyWorkflowDefinition<TAppCtx>[],
+>(options: TestServerOptions<TAppCtx, TWorkflows>): Promise<TestPipeServer<TAppCtx, TWorkflows>> {
   const { database = ":memory:", logger, ...rest } = options
-  const test = new TestPipeServer(
-    new PipeServer<TAppCtx>({
-      ...rest,
-      database: { sqlite: database },
-      logger: resolveLogger(logger ?? { level: "silent" }),
-    })
-  )
+  const serverOptions = {
+    ...rest,
+    database: { sqlite: database },
+    logger: resolveLogger(logger ?? { level: "silent" }),
+  } as unknown as PipeServerOptions<TAppCtx, TWorkflows>
+  const test = new TestPipeServer<TAppCtx, TWorkflows>(new PipeServer<TAppCtx, TWorkflows>(serverOptions))
   // Recording is attached before the server starts, so `server:ready` is in `events` like every other
   // delivery.
   await test.server.start()
