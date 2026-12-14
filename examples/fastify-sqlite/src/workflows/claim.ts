@@ -1,4 +1,4 @@
-import { defineWorkflow, NonRetriableError } from "@we-are-singular/pipes"
+import { defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 import { PaymentDeclined } from "../adapters/gateway.js"
 
@@ -14,16 +14,61 @@ export const Decision = z.object({
 
 export type Decision = z.infer<typeof Decision>
 
-/** The whole run's state, which is also what the app accepts as a new claim. Pipes fills the defaults. */
-export const Claim = z.object({
+/** Immutable primer `input` submitted when creating a claim (`POST /claims` -> `screen.input`). */
+export const ClaimSubmission = z.object({
   id: z.string(),
   employeeId: z.string(),
   employeeEmail: z.string(),
   amountCents: z.number().int().positive(),
   purpose: z.string().min(3, "Say what the claim was for."),
-  status: z.enum(["screening", "awaiting_approval", "approved", "rejected", "paid"]).default("screening"),
+})
+
+export type ClaimSubmission = z.infer<typeof ClaimSubmission>
+
+/** Output of `screen` handed linearly into `approve.input`. */
+export const ScreeningResult = z.object({
+  claim: ClaimSubmission,
+  needsManager: z.boolean(),
+  policyViolation: z.string().nullable(),
+})
+
+export type ScreeningResult = z.infer<typeof ScreeningResult>
+
+/** Approved payment order handed from `approve.output` (or `screen`'s `goto`) into `pay.input`. */
+export const PaymentOrder = z.object({
+  claim: ClaimSubmission,
+  summary: z.string(),
+})
+
+export type PaymentOrder = z.infer<typeof PaymentOrder>
+
+/** Structured result of one payment attempt, handed linearly from `pay.output` into `notify.input`. */
+export const PaymentAttempt = z.object({
+  claim: ClaimSubmission,
+  receiptId: z.string().nullable(),
+  outcome: z.enum(["paid", "declined", "transient_error"]),
+  reason: z.string().optional(),
+})
+
+export type PaymentAttempt = z.infer<typeof PaymentAttempt>
+
+/** Final workflow output produced by `notify` and persisted on `PipeRun.output`. */
+export const NotificationReceipt = z.object({
+  claimId: z.string(),
+  recipient: z.string(),
+  receiptId: z.string().nullable(),
+  status: z.string(),
+})
+
+export type NotificationReceipt = z.infer<typeof NotificationReceipt>
+
+/** Mutable workflow state: tracks employee lock key and derived lifecycle fields. */
+export const Claim = z.object({
+  employeeId: z.string(),
+  status: z.enum(["screening", "awaiting_approval", "approved", "rejected", "declined", "paid"]).default("screening"),
   decisions: z.array(Decision).default([]),
   paymentAttempts: z.number().int().nonnegative().default(0),
+  receiptId: z.string().optional(),
 })
 
 export type Claim = z.infer<typeof Claim>
@@ -41,17 +86,28 @@ export const claimWorkflow = defineWorkflow({
   maxTransitions: 20,
   steps: ({ step }) => [
     step("screen", {
-      run: ({ state }) => {
-        if (state.employeeEmail.endsWith("@payroll.test")) {
-          // Nothing about this changes with time, so there is nothing to retry: the run fails here.
-          throw new NonRetriableError("Employees are paid through payroll, not expenses.", { code: "not_payable" })
+      input: ClaimSubmission,
+      output: ScreeningResult,
+      run: ({ input }) => ({
+        claim: input,
+        needsManager: input.amountCents > AUTO_APPROVE_LIMIT_CENTS,
+        policyViolation: input.employeeEmail.endsWith("@payroll.test")
+          ? "Employees are paid through payroll, not expenses."
+          : null,
+      }),
+      pipe: ({ output, next, goto, fail }) => {
+        if (output.policyViolation) {
+          // Commit the terminal rejection status and fail immediately; `output` stays on the attempt record.
+          return fail(output.policyViolation, {
+            code: "not_payable",
+            patch: { status: "rejected" },
+            note: "Rejected by payroll policy",
+          })
         }
-        return { needsManager: state.amountCents > AUTO_APPROVE_LIMIT_CENTS }
-      },
-      decide: ({ output, next, goto }) => {
         if (output.needsManager) return next({ status: "awaiting_approval" })
-        // Small enough to pay as asked: skip `approve`, and record why on the way past.
+        // Small enough to pay as asked: jump straight to `pay` with a compile-time checked `PaymentOrder`.
         return goto("pay", {
+          input: { claim: output.claim, summary: "Auto-approved within policy limit" },
           note: "Within the automatic limit",
           patch: { status: "approved", decisions: [{ by: "policy", approved: true }] },
         })
@@ -59,12 +115,26 @@ export const claimWorkflow = defineWorkflow({
     }),
 
     step("approve", {
-      run: ({ signalName, signalData, waitFor, next, done, logger }) => {
-        // A step that waits runs twice. The first time it parks; the second, it wakes with the signal.
-        if (signalName !== "manager_decision") {
-          return waitFor("manager_decision", { patch: { status: "awaiting_approval" } })
+      input: ScreeningResult,
+      output: PaymentOrder,
+      run: ({ input, recordMetrics }) => {
+        // Executes once before `pipe` parks on `waitFor("manager_decision")`. Waking with a signal
+        // re-enters `pipe` directly with this saved `output` instead of re-running `run`.
+        recordMetrics({ counters: { approvalRequests: 1 } })
+        const dollars = (input.claim.amountCents / 100).toFixed(2)
+        return {
+          claim: input.claim,
+          summary: `$${dollars} for "${input.claim.purpose}"`,
         }
-        // The payload was checked against the schema before this run started. Parsing again only types it.
+      },
+      pipe: ({ output, signalName, signalData, waitFor, next, done, logger }) => {
+        if (signalName !== "manager_decision") {
+          return waitFor("manager_decision", {
+            patch: { status: "awaiting_approval" },
+            meta: { summary: output.summary },
+          })
+        }
+        // The payload was validated against the workflow signal schema before resume. Parsing types it.
         const decision = Decision.parse(signalData)
         logger.info("Manager decided", { by: decision.by, approved: decision.approved })
         const recorded = {
@@ -72,7 +142,7 @@ export const claimWorkflow = defineWorkflow({
           approved: decision.approved,
           ...(decision.note ? { note: decision.note } : {}),
         }
-        // A draft recipe edits state in place; Immer records exactly what changed.
+        // A draft recipe edits state in place; Immer records RFC-6902 patches for the transition log.
         return decision.approved
           ? next(draft => {
               draft.status = "approved"
@@ -86,51 +156,91 @@ export const claimWorkflow = defineWorkflow({
     }),
 
     step("pay", {
+      input: PaymentOrder,
+      output: PaymentAttempt,
       maxAttempts: 3,
       // Three failed attempts in a row park the claim until someone looks into it and says to carry on.
       onExhausted: { waitFor: "payment_resumed" },
-      run: async ({ state, ctx, attempt, signalName, signal, next, retry, recordMetrics, logger }) => {
-        if (signalName === "payment_resumed") logger.info("Trying the payment again after a nudge")
+      run: async ({ input, ctx, signal, recordMetrics }) => {
         const startedAt = performance.now()
         try {
           const receipt = await ctx.payments.send(
-            { reference: state.id, amountCents: state.amountCents },
+            { reference: input.claim.id, amountCents: input.claim.amountCents },
             // Aborted when the run is canceled, the step times out, or the worker shuts down.
             { signal }
           )
           recordMetrics({
-            counters: { centsPaid: state.amountCents, payments: 1 },
+            counters: { centsPaid: input.claim.amountCents, payments: 1 },
             spans: [{ name: "payments.send", durationMs: Math.round(performance.now() - startedAt) }],
             meta: { receiptId: receipt.receiptId },
           })
-          return next(draft => {
-            draft.status = "paid"
-            draft.paymentAttempts += 1
-          })
+          return { claim: input.claim, receiptId: receipt.receiptId, outcome: "paid" as const }
         } catch (error) {
+          // Let cancel/shutdown/timeout aborts propagate to Pipes instead of classifying them as payment blips.
+          if (signal.aborted) throw error
           if (error instanceof PaymentDeclined) {
-            // The provider said no. Waiting will not change the answer, so stop here.
-            throw new NonRetriableError(`Payment declined: ${error.message}`, { code: "payment_declined" })
+            return {
+              claim: input.claim,
+              receiptId: null,
+              outcome: "declined" as const,
+              reason: error.message,
+            }
           }
-          // Anything else may be a blip at the provider. Ask to run this step again in a second. `maxAttempts`
-          // above bounds how many times that is allowed before `onExhausted` takes over.
+          return {
+            claim: input.claim,
+            receiptId: null,
+            outcome: "transient_error" as const,
+            reason: error instanceof Error ? error.message : String(error),
+          }
+        }
+      },
+      pipe: ({ output, attempt, signalName, next, retry, fail, logger }) => {
+        if (signalName === "payment_resumed") {
+          logger.info("Trying the payment again after a nudge")
+          return retry({ note: "Retrying payment after manual resume" })
+        }
+        if (output.outcome === "declined") {
+          // Commit the declined state and attempt count atomically while failing the run immediately.
+          return fail(`Payment declined: ${output.reason ?? "declined"}`, {
+            code: "payment_declined",
+            note: output.reason,
+            patch: draft => {
+              draft.status = "declined"
+              draft.paymentAttempts += 1
+            },
+          })
+        }
+        if (output.outcome === "transient_error") {
+          // Provider blip: re-run this step after 1s (`maxAttempts` bounds retries before `onExhausted`).
           return retry({
-            note: `Payment attempt ${attempt} failed: ${error instanceof Error ? error.message : String(error)}`,
+            note: `Payment attempt ${attempt} failed: ${output.reason ?? "transient error"}`,
             delayMs: 1_000,
             patch: draft => {
               draft.paymentAttempts += 1
             },
           })
         }
+        return next(draft => {
+          draft.status = "paid"
+          draft.paymentAttempts += 1
+          draft.receiptId = output.receiptId ?? undefined
+        })
       },
     }),
 
     step("notify", {
-      run: async ({ state, ctx, next }) => {
-        const amount = (state.amountCents / 100).toFixed(2)
-        await ctx.notify(state.employeeEmail, `Claim ${state.id} is ${state.status}: $${amount}.`)
-        // Past the last step, `next` completes the run.
-        return next()
+      input: PaymentAttempt,
+      output: NotificationReceipt,
+      // Omitting `pipe` defaults to `next()`, completing the run and persisting this return value as `run.output`.
+      run: async ({ input, state, ctx }) => {
+        const amount = (input.claim.amountCents / 100).toFixed(2)
+        await ctx.notify(input.claim.employeeEmail, `Claim ${input.claim.id} is ${state.status}: $${amount}.`)
+        return {
+          claimId: input.claim.id,
+          recipient: input.claim.employeeEmail,
+          receiptId: input.receiptId,
+          status: state.status,
+        }
       },
     }),
   ],

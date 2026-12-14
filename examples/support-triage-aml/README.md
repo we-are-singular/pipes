@@ -13,35 +13,44 @@ A help-desk and knowledge-base drafting pipeline whose three stages are each an 
 
 ## What it shows
 
-| File                                            | Knows about | Shows                                                                                                                                                           |
-| ----------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/workflows/state.ts`                        | zod         | `TriageState` and stage output schemas (`TriagePlan`, `SpecialistHelp`, `ReviewVerdict`)                                                                        |
-| `src/workflows/steps/{intake,draft,review}.tsx` | pipes, JSX  | Multi-file `.tsx` steps bound via `const step = defineStep<TriageState>()`, evaluating AML JSX components, checklist retries, and QA `goto("draft")` send-backs |
-| `src/workflows/triage.ts`                       | pipes       | `defineWorkflow({ id: "support-triage", state: TriageState, steps: [intake, draft, review] })` with compile-time `goto` target validation                       |
-| `src/components/agents.tsx`                     | AML         | Reusable AML JSX components (`IntakeAgent`, `DraftAgent`, `ReviewAgent`) kept separate from step logic                                                          |
-| `src/adapters/aml.ts`                           | AML, pipes  | Glue opening one disposable AML session per step attempt and recording its trace as `StepMetrics`                                                               |
-| `src/adapters/fake-provider.ts`                 | AML         | A scripted provider that answers without a model                                                                                                                |
-| `src/server.ts`                                 | pipes       | `defineContext` + `PipeRegister` opening an AML session per attempt and disposing it via `[Symbol.asyncDispose]`                                                |
-| `src/main.ts`                                   | pipes       | Runs one support ticket from the command line                                                                                                                   |
-| `src/smoke.ts`                                  | pipes       | Automated walk-through across all five paths plus session disposal checks                                                                                       |
+| File                                            | Knows about | Shows                                                                                                                                                                                                    |
+| ----------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/workflows/state.ts`                        | zod         | `TriageState`, structural state slices (`IntakeSlice`, `DraftSlice`, `ReviewSlice`), and step `input`/`output` schemas (`TicketInput`, `TriagePlan`, `DraftInput`, `DraftResult`, `ReviewVerdict`)       |
+| `src/workflows/steps/{intake,draft,review}.tsx` | pipes, JSX  | Multi-file `.tsx` steps bound via `defineStep<Slice>()`, strict `run` + `pipe`, typed `history.last(intake)` lookup, checklist retries, `fail()` on invalid specialist advice, and `goto("draft")` loops |
+| `src/workflows/triage.ts`                       | pipes       | `defineWorkflow({ id: "support-triage", meta, state: TriageState, steps: [intake, draft, review] })` with compile-time slice, linear handoff, and `goto` validation                                      |
+| `src/components/agents.tsx`                     | AML         | Reusable AML JSX components (`IntakeAgent`, `DraftAgent`, `ReviewAgent`) kept separate from step logic                                                                                                   |
+| `src/adapters/aml.ts`                           | AML, pipes  | Glue opening one disposable AML session per step attempt and recording its trace as `StepMetrics`                                                                                                        |
+| `src/adapters/fake-provider.ts`                 | AML         | A scripted provider that answers without a model                                                                                                                                                         |
+| `src/server.ts`                                 | pipes       | `defineContext` + `PipeRegister` (`ctx`, `meta`, `stepMeta`) opening an AML session per attempt and disposing it via `[Symbol.asyncDispose]`                                                             |
+| `src/main.ts`                                   | pipes       | Runs one support ticket from the command line                                                                                                                                                            |
+| `src/smoke.ts`                                  | pipes       | Automated walk-through across all five paths, metadata introspection, `PipeRun.input`/`output`, clean `StepAttemptRecord.input`/`output`, and session disposal checks                                    |
 
-Each `.tsx` step binds `TriageState` once with `defineStep<TriageState>()`, renders an AML component, and passes it to `ctx.aml.evaluate`:
+Each `.tsx` step binds only the state slice it needs via `defineStep<Slice>()`, produces structured output in `run`, and owns state updates and routing in `pipe`:
 
 ```tsx
-const step = defineStep<TriageState>()
+const step = defineStep<ReviewSlice>()
 
 export const review = step({
   id: "review",
-  run: async ({ state, ctx, signal, recordMetrics }) => {
-    const { text, telemetry } = await ctx.aml.evaluate(
-      <ReviewAgent summary={state.summary ?? ""} draft={state.draft ?? ""} />,
-      signal
-    )
+  meta: { stage: "qa" },
+  input: ReviewInput,
+  output: ReviewVerdict,
+  run: async ({ input, history, ctx, signal, recordMetrics }) => {
+    const triaged = history.last(intake)
+    const summary = triaged?.ok ? triaged.output.summary : ""
+    const { text, telemetry } = await ctx.aml.evaluate(<ReviewAgent summary={summary} draft={input.draft} />, signal)
     recordMetrics(telemetry)
     return ReviewVerdict.parse(JSON.parse(text))
   },
-  decide: ({ output, done, goto }) =>
-    output.approved ? done({ status: "approved" }) : goto("draft", { note: output.feedback }),
+  pipe: ({ output, done, goto }) =>
+    output.approved
+      ? done({ status: "approved" })
+      : goto("draft", {
+          note: output.feedback,
+          patch: state => {
+            state.feedback.push(output.feedback)
+          },
+        }),
 })
 ```
 

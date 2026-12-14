@@ -27,6 +27,8 @@ function createTriageContext(adapter: AmlAdapter) {
 declare module "@we-are-singular/pipes" {
   interface PipeRegister {
     ctx: InferContext<ReturnType<typeof createTriageContext>>
+    meta: { readonly team: string; readonly domain: string }
+    stepMeta: { readonly stage: "triage" | "author" | "qa" }
   }
 }
 

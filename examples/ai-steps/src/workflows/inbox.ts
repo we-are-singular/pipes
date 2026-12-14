@@ -1,6 +1,14 @@
 import { defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 
+/** Immutable primer `input` submitted for a new bug report (`triage.input`). */
+export const ReportInput = z.object({
+  id: z.string(),
+  text: z.string().min(1, "The report is empty."),
+})
+
+export type ReportInput = z.infer<typeof ReportInput>
+
 /** What a model decides about a report. */
 export const Triage = z.object({
   severity: z.enum(["low", "high"]),
@@ -10,19 +18,34 @@ export const Triage = z.object({
 
 export type Triage = z.infer<typeof Triage>
 
-/** The line a change adds to the changelog. */
+/** Output of `triage` handed linearly into `fix.input`. */
+export const TriageResult = Triage.extend({
+  id: z.string(),
+})
+
+export type TriageResult = z.infer<typeof TriageResult>
+
+/** Output of `fix` handed linearly into `changelog.input`. */
+export const FixResult = z.object({
+  change: z.string(),
+})
+
+export type FixResult = z.infer<typeof FixResult>
+
+/** The line a change adds to the changelog (also the final `PipeRun.output` when a fix runs). */
 export const Entry = z.object({
   entry: z.string(),
 })
 
-/** One support report, from what the customer wrote to what was done about it. */
+export type Entry = z.infer<typeof Entry>
+
+/** Durable workflow state tracking what has been decided and changed for a report. */
 export const Report = z.object({
-  id: z.string(),
-  text: z.string().min(1, "The report is empty."),
+  id: z.string().default(""),
+  text: z.string().default(""),
   severity: z.enum(["low", "high"]).optional(),
   area: z.string().optional(),
   change: z.string().optional(),
-  changelog: z.string().optional(),
   status: z.enum(["received", "triaged", "fixed", "answered"]).default("received"),
 })
 
@@ -41,32 +64,51 @@ export const inboxWorkflow = defineWorkflow({
       // The model is called with retries turned off (`src/adapters/sdks.ts`), so a failed call is this step's
       // to retry, on the schedule kept here, with every attempt on the run's ledger.
       retryPolicy: { maximumAttempts: 3, initialIntervalMs: 200 },
-      output: Triage,
-      run: async ({ state, ctx, recordMetrics }) => {
-        const { answer, telemetry } = await ctx.ask(Triage, `Support report:\n${state.text}`)
+      input: ReportInput,
+      output: TriageResult,
+      run: async ({ input, ctx, recordMetrics }) => {
+        const { answer, telemetry } = await ctx.ask(Triage, `Support report:\n${input.text}`)
         recordMetrics(telemetry)
-        return answer
+        return { id: input.id, ...answer }
       },
-      decide: ({ output, next, done }) =>
+      pipe: ({ input, output, next, done }) =>
         output.needsCodeChange
-          ? next({ severity: output.severity, area: output.area, status: "triaged" })
-          : // Nothing to change in the code: a support reply is the answer, and the run ends here.
-            done({ severity: output.severity, area: output.area, status: "answered" }),
+          ? next({
+              id: input.id,
+              text: input.text,
+              severity: output.severity,
+              area: output.area,
+              status: "triaged",
+            })
+          : // Nothing to change in the code: complete immediately with `output` persisted as `run.output`.
+            done({
+              id: input.id,
+              text: input.text,
+              severity: output.severity,
+              area: output.area,
+              status: "answered",
+            }),
     }),
 
     step("fix", {
-      run: async ({ state, ctx, next, recordMetrics }) => {
-        const { change, telemetry } = await ctx.fix({ title: state.id, area: state.area ?? "unknown" })
+      input: TriageResult,
+      output: FixResult,
+      run: async ({ input, ctx, recordMetrics }) => {
+        const { change, telemetry } = await ctx.fix({ title: input.id, area: input.area })
         recordMetrics(telemetry)
-        return next({ change, status: "fixed" })
+        return { change }
       },
+      pipe: ({ output, next }) => next({ change: output.change, status: "fixed" }),
     }),
 
     step("changelog", {
-      run: async ({ state, ctx, next, recordMetrics }) => {
-        const { answer, telemetry } = await ctx.ask(Entry, `Change made:\n${state.change}`)
+      input: FixResult,
+      output: Entry,
+      // Omitting `pipe` defaults to `next()`, completing the run and persisting `Entry` on `PipeRun.output`.
+      run: async ({ input, ctx, recordMetrics }) => {
+        const { answer, telemetry } = await ctx.ask(Entry, `Change made:\n${input.change}`)
         recordMetrics(telemetry)
-        return next({ changelog: answer.entry })
+        return answer
       },
     }),
   ],

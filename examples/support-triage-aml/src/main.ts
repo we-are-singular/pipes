@@ -13,7 +13,8 @@ if (!subject) {
 const server = await startSupportTriage({ provider: fakeSupportProvider(), database: { sqlite: ":memory:" } })
 
 const { run } = await server.client.trigger(supportTriageWorkflow.id, {
-  state: { ticketId: "TKT-1", subject, details },
+  input: { ticketId: "TKT-1", subject, details },
+  externalKey: "TKT-1",
 })
 // Until a specialist has to answer, or the run reaches a terminal status.
 const current = await server.client.waitForRun(run.id, {

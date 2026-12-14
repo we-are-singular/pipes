@@ -35,7 +35,8 @@ async function start(model: LanguageModel, opencode: FakeOpencode) {
       setups += 1
     },
   })
-  const report = (id: string, text: string) => server.client.trigger(inboxWorkflow.id, { state: { id, text } })
+  const report = (id: string, text: string) =>
+    server.client.trigger(inboxWorkflow.id, { input: { id, text }, externalKey: id })
   return { server, report, getSetups: () => setups }
 }
 
@@ -54,13 +55,14 @@ async function attemptsOf(client: InboxServer["client"], runId: string, stepId: 
     const done = await server.client.waitForRun(run.id)
 
     assert.equal(done.status, "completed")
+    assert.deepEqual(done.input, { id: "INC-1", text: "Login breaks on Safari after the password reset" })
+    assert.deepEqual(done.output, { entry: "- Pinned the auth redirect to the session cookie." })
     assert.deepEqual(done.state, {
       id: "INC-1",
       text: "Login breaks on Safari after the password reset",
       severity: "low",
       area: "auth",
       change: "Pinned the auth redirect to the session cookie.",
-      changelog: "- Pinned the auth redirect to the session cookie.",
       status: "fixed",
     })
     // Outer two-tier `defineContext` setup ran once across all three executed steps.
@@ -68,9 +70,20 @@ async function attemptsOf(client: InboxServer["client"], runId: string, stepId: 
     // Three calls in all: two to the model, one to the coding agent, their tokens counted alike.
     assert.equal(done.metrics.counters.calls, 3)
     assert.ok((done.metrics.counters.inputTokens ?? 0) > 0)
+    const steps = (await server.client.listSteps(run.id, { limit: 100 })).data
+    const byStep = new Map(steps.map(step => [step.stepId, step]))
+    assert.deepEqual(byStep.get("triage")?.input, done.input)
+    assert.deepEqual(byStep.get("triage")?.output, {
+      id: "INC-1",
+      severity: "low",
+      area: "auth",
+      needsCodeChange: true,
+    })
+    assert.deepEqual(byStep.get("fix")?.output, { change: "Pinned the auth redirect to the session cookie." })
+    assert.deepEqual(byStep.get("changelog")?.output, done.output)
     assert.deepEqual(await attemptsOf(server.client, run.id, "triage"), [[1, 1, "succeeded", "ai.generateText"]])
     assert.deepEqual(await attemptsOf(server.client, run.id, "fix"), [[1, 1, "succeeded", "opencode.prompt"]])
-    console.info("ok  a model triaged the report, a coding agent fixed it, and both reported what they used")
+    console.info("ok  a model triaged the report, a coding agent fixed it, and both reported clean I/O and metrics")
   } finally {
     await server.stop()
   }
@@ -85,6 +98,12 @@ async function attemptsOf(client: InboxServer["client"], runId: string, stepId: 
     const done = await server.client.waitForRun(run.id)
 
     assert.equal(done.state.status, "answered")
+    assert.deepEqual(done.output, {
+      id: "INC-2",
+      severity: "low",
+      area: "billing",
+      needsCodeChange: false,
+    })
     assert.equal(done.metrics.counters.calls, 1)
     console.info("ok  a question ended at the triage, with the coding agent never started")
   } finally {

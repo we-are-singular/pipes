@@ -6,7 +6,7 @@ import assert from "node:assert/strict"
 import { spawn, type ChildProcess } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
-import { PipeClient } from "@we-are-singular/pipes"
+import { PipeClient, PipeError } from "@we-are-singular/pipes"
 import postgres from "postgres"
 import type { WorkerServer } from "./worker.js"
 
@@ -125,7 +125,8 @@ try {
     sites.flatMap(site =>
       [0, 1, 2, 3].map(i =>
         api.trigger("site-publish", {
-          state: { site, commit: `${site}-${i}`, buildMs: 400 },
+          input: { site, commit: `${site}-${i}`, buildMs: 400 },
+          state: { site },
           externalKey: `${site}:${i}`,
         })
       )
@@ -135,14 +136,26 @@ try {
   for (const run of runs) {
     assert.equal(run.status, "completed")
     assert.equal(run.state.status, "published")
+    assert.equal(run.input?.site, run.state.site)
+    assert.deepEqual(run.output, {
+      site: run.state.site,
+      artifactId: `${run.state.site}@${run.input?.commit}`,
+      publishedBy: run.state.publishedBy,
+      releasedBy: null,
+    })
   }
 
-  // Exactly once each. The workers said so themselves: one `build` began per run, across both nodes.
+  // Exactly once each. The workers said so themselves: one `build` began per run, carrying `workflowId` + `externalKey`.
   const builds = both.flatMap(worker => worker.lines.filter(l => l.event === "step:before" && l.stepId === "build"))
   assert.equal(builds.length, 12)
   assert.equal(new Set(builds.map(l => l.runId)).size, 12)
+  assert.ok(builds.every(l => l.workflowId === "site-publish" && typeof l.externalKey === "string"))
   assert.ok(runs.every(run => ["a", "b"].includes(run.state.builtBy!)))
-  console.info("ok  twelve runs were each built exactly once, by two nodes sharing one queue")
+  const sampleSteps = (await api.listSteps(runs[0]!.id, { limit: 100 })).data
+  const buildStep = sampleSteps.find(step => step.stepId === "build")
+  assert.equal((buildStep?.input as { site?: string } | null)?.site, runs[0]!.state.site)
+  assert.equal((buildStep?.output as { artifactId?: string } | null)?.artifactId, runs[0]!.state.artifactId)
+  console.info("ok  twelve runs were each built exactly once across two nodes, with enriched hooks and clean step I/O")
 
   // One site at a time, wherever its runs land: each of a site's runs began after the last one ended...
   const spans = new Map(await Promise.all(runs.map(async run => [run.id, await span(run.id)] as const)))
@@ -167,32 +180,65 @@ try {
   assert.ok(overlapped, "no two runs of different sites ran at the same time")
   console.info("ok  runs of one site took turns across the nodes while other sites went ahead")
 
-  // --- A signal sent from the API wakes a run parked on a worker ------------------------------
-  const gated = await api.trigger("site-publish", { state: { site: "gated.test", commit: "g1", needsReview: true } })
+  // --- `uniqueExternalKey: "active"` blocks overlapping deploys, then allows re-triggering ----
+  const gated = await api.trigger("site-publish", {
+    input: { site: "gated.test", commit: "g1", needsReview: true },
+    state: { site: "gated.test" },
+    externalKey: "deploy:gated.test",
+  })
   const parked = await api.waitForRun(gated.run.id, {
     until: run => run.status === "waiting",
     timeoutMs: 60_000,
     pollIntervalMs: 50,
   })
   assert.equal(parked.waiting?.signal, "released")
+  await line(
+    both,
+    l => l.event === "wait:parked" && l.workflowId === "site-publish" && l.externalKey === "deploy:gated.test",
+    "wait:parked hook with workflowId and externalKey"
+  )
+  await assert.rejects(
+    () =>
+      api.trigger("site-publish", {
+        input: { site: "gated.test", commit: "g2", needsReview: false },
+        state: { site: "gated.test" },
+        externalKey: "deploy:gated.test",
+      }),
+    error => error instanceof PipeError && error.status === 409 && error.code === "external_key_conflict"
+  )
   await api.signal(gated.run.id, "released", { by: "release-bot" })
   const released = await api.waitForRun(gated.run.id)
   assert.equal(released.state.status, "published")
-  console.info("ok  a signal from the API process reached a run parked on a worker")
+  assert.equal(released.output?.releasedBy, "release-bot")
 
-  // --- A sleep holds a run without holding a worker --------------------------------------------
-  const held = await api.trigger("site-publish", { state: { site: "held.test", commit: "h1", holdMs: 1_500 } })
+  // Once the active run is terminal, reusing the same externalKey is permitted.
+  const retriggered = await api.trigger("site-publish", {
+    input: { site: "gated.test", commit: "g2", buildMs: 50 },
+    state: { site: "gated.test" },
+    externalKey: "deploy:gated.test",
+  })
+  assert.equal((await api.waitForRun(retriggered.run.id)).state.status, "published")
+  console.info('ok  a signal woke a parked run, and uniqueExternalKey: "active" prevented overlapping runs')
+
+  // --- A `delayMs` hold parks the run without holding a worker ---------------------------------
+  const held = await api.trigger("site-publish", {
+    input: { site: "held.test", commit: "h1", holdMs: 1_500 },
+    state: { site: "held.test" },
+  })
   const sleeping = await api.waitForRun(held.run.id, {
     until: run => run.status === "sleeping",
     timeoutMs: 60_000,
     pollIntervalMs: 50,
   })
-  assert.equal(sleeping.currentStep, "check")
+  assert.equal(sleeping.currentStep, "release")
   assert.equal((await api.waitForRun(held.run.id)).state.status, "published")
-  console.info("ok  a run slept through its hold, then was published")
+  console.info("ok  a run slept through its delayMs hold, then was published")
 
   // --- A cancel from the API stops a build on whichever node has it, at once --------------------
-  const slow = await api.trigger("site-publish", { state: { site: "slow.test", commit: "s1", buildMs: 60_000 } })
+  const slow = await api.trigger("site-publish", {
+    input: { site: "slow.test", commit: "s1", buildMs: 60_000 },
+    state: { site: "slow.test" },
+  })
   const began = await line(both, l => l.event === "step:before" && l.runId === slow.run.id, "the slow build to begin")
   const holder = began.from === workers.a ? "a" : "b"
 
@@ -206,7 +252,10 @@ try {
   console.info(`ok  a cancel from the API stopped a build on node ${holder} in ${tookMs}ms`)
 
   // --- A node dying mid-build: the other node picks the run up ---------------------------------
-  const crash = await api.trigger("site-publish", { state: { site: "crash.test", commit: "c1", buildMs: 3_000 } })
+  const crash = await api.trigger("site-publish", {
+    input: { site: "crash.test", commit: "c1", buildMs: 3_000 },
+    state: { site: "crash.test" },
+  })
   const beganToo = await line(both, l => l.event === "step:before" && l.runId === crash.run.id, "the run to begin")
   const dying = beganToo.from === workers.a ? "a" : "b"
   const survivor = dying === "a" ? "b" : "a"

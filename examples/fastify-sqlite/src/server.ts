@@ -10,7 +10,7 @@ import {
 } from "@we-are-singular/pipes"
 import { pipesFastifyPlugin } from "@we-are-singular/pipes/http/fastify"
 import { PaymentGateway } from "./adapters/gateway.js"
-import { Claim, claimWorkflow, Decision } from "./workflows/claim.js"
+import { ClaimSubmission, claimWorkflow, Decision } from "./workflows/claim.js"
 
 export type NotifyFn = (email: string, message: string) => Promise<void>
 
@@ -60,9 +60,6 @@ export interface ExpenseApp {
   close(): Promise<void>
 }
 
-/** Input fields a caller may submit for a new claim; derived workflow fields cannot be spoofed by clients. */
-const ClaimInput = Claim.omit({ status: true, decisions: true, paymentAttempts: true })
-
 function sendPipeError(reply: FastifyReply, error: unknown): FastifyReply {
   if (error instanceof PipeError) {
     return reply.code(error.status ?? 500).send({ error: { code: error.code, message: error.message } })
@@ -95,7 +92,8 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
   try {
     // The app's own routes. Each is a thin translation between the claim's vocabulary and a client call.
     app.post("/claims", async (request, reply) => {
-      const parsed = ClaimInput.safeParse(request.body)
+      // `ClaimSubmission` holds only caller-supplied fields; derived workflow state lives separately on `Claim`.
+      const parsed = ClaimSubmission.safeParse(request.body)
       if (!parsed.success) {
         return reply.code(400).send({ error: { code: "invalid_claim", message: parsed.error.issues[0]?.message } })
       }
@@ -103,7 +101,8 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
       // makes sending the same claim twice harmless: the second call answers with the first run.
       try {
         const { run, created } = await client.trigger(claimWorkflow.id, {
-          state: parsed.data,
+          input: parsed.data,
+          state: { employeeId: parsed.data.employeeId },
           externalKey: parsed.data.id,
           idempotencyKey: `claim:${parsed.data.id}`,
         })
@@ -118,7 +117,7 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
       if (!run) {
         return reply.code(404).send({ error: { code: "claim_not_found", message: `No claim "${request.params.id}".` } })
       }
-      return reply.send(run.state)
+      return reply.send({ ...(run.input ?? {}), ...run.state, output: run.output })
     })
 
     app.post<IdParams>("/claims/:id/decisions", async (request, reply) => {

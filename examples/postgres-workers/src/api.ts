@@ -27,11 +27,12 @@ const database: DatabaseConfig = {
   namespace: process.env.PIPES_NAMESPACE,
 }
 
-// `PipeApi.open` registers `publishWorkflow` for state/signal validation and graph inspection without
+// `PipeApi.open` registers `publishWorkflow` for input/state/signal validation and graph inspection without
 // starting a worker or instantiating `ctx`. It opens its own connection and serves `/v1` behind bearer auth.
 const api = await PipeApi.open({
   workflows: [publishWorkflow],
   database,
+  uniqueExternalKey: "active",
   auth: { type: "bearer", token },
   ...(quiet ? { logger: { level: "silent" as const } } : {}),
 })

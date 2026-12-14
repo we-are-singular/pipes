@@ -15,7 +15,7 @@ const server = await startSupportTriage({
 })
 const { client } = server
 const submit = (ticketId: string, subject: string) =>
-  client.trigger(supportTriageWorkflow.id, { state: { ticketId, subject } })
+  client.trigger(supportTriageWorkflow.id, { input: { ticketId, subject }, externalKey: ticketId })
 const waitUntilParked = (runId: string) =>
   client.waitForRun(runId, { until: run => run.status === "waiting", timeoutMs: 30_000, pollIntervalMs: 50 })
 /** Every transition of a run, as `[what happened, where it went]`. */
@@ -23,20 +23,39 @@ const path = async (runId: string) =>
   (await client.listHistory(runId, { limit: 100 })).data.map(transition => [transition.outcome, transition.toStep])
 
 try {
+  // --- Workflow and step metadata registered via `PipeRegister` flow through introspection ---
+  const [workflow] = await client.listWorkflows()
+  assert.deepEqual(workflow?.meta, { team: "support-ops", domain: "knowledge-base" })
+  assert.deepEqual(
+    workflow?.graph.steps.map(step => [step.id, step.meta?.stage]),
+    [
+      ["intake", "triage"],
+      ["draft", "author"],
+      ["review", "qa"],
+    ]
+  )
+  console.info("ok  typed workflow meta and stepMeta exposed via client.listWorkflows()")
+
   // --- A straightforward ticket goes straight through ----------------------------------------
   const easy = await client.waitForRun((await submit("TKT-1", "Quick guide for rotating API keys")).run.id)
   assert.equal(easy.status, "completed")
   assert.equal(easy.state.status, "approved")
+  assert.deepEqual(easy.input, { ticketId: "TKT-1", subject: "Quick guide for rotating API keys", details: "" })
+  assert.deepEqual(easy.output, { approved: true, feedback: "Ready to publish." })
   assert.match(easy.state.draft!, /Revision 1 of a help article on "Quick guide for rotating API keys"/)
   // One AML evaluation per stage, each put on the run's ledger by the stage that ran it.
   assert.equal(easy.metrics.counters.evaluations, 3)
+  const easySteps = (await client.listSteps(easy.id, { limit: 100 })).data
+  const byStep = new Map(easySteps.map(step => [step.stepId, step]))
+  assert.deepEqual(byStep.get("intake")?.input, easy.input)
+  assert.deepEqual(byStep.get("review")?.output, easy.output)
   assert.deepEqual(await path(easy.id), [
     ["created", "intake"],
     ["next", "draft"],
     ["next", "review"],
     ["done", null],
   ])
-  console.info("ok  triaged, drafted, and reviewed: three agent sessions, each one a stage")
+  console.info("ok  triaged, drafted, and reviewed: three agent sessions with typed input/output and history.last()")
 
   // --- A rejected draft loops back to drafting with feedback, then passes ---------------------
   const revised = await client.waitForRun((await submit("TKT-2", "SSO callback errors after cert renewal")).run.id)

@@ -12,17 +12,17 @@ A support inbox. A model reads each report and decides its severity and area; if
 
 | File                            | Knows about          | Shows                                                                                                                                                                                                                 |
 | ------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/workflows/inbox.ts`        | pipes, zod           | Declarative `defineWorkflow({ id: "bug-report", ... })` calling `ctx.ask` and `ctx.fix` and recording unified token/cost `StepMetrics`                                                                                |
+| `src/workflows/inbox.ts`        | pipes, zod           | Declarative `defineWorkflow({ id: "bug-report", ... })` with typed `input -> output` steps (`run` + optional `pipe`), calling `ctx.ask` and `ctx.fix`, and recording unified token/cost `StepMetrics`                 |
 | `src/adapters/sdks.ts`          | both SDKs, pipes     | Glue wrapping the Vercel AI SDK and OpenCode SDK behind `ask` and `fix`                                                                                                                                               |
 | `src/adapters/fake-model.ts`    | the AI SDK           | A `MockLanguageModelV4` that answers from a function                                                                                                                                                                  |
 | `src/adapters/fake-opencode.ts` | the OpenCode SDK     | An in-process OpenCode server with nothing behind it                                                                                                                                                                  |
 | `src/server.ts`                 | pipes                | Two-tier `defineContext(async () => { ... return ({ signal, logger }) => ... })` + `PipeRegister`, initializing shared SDK wrappers once per `PipeServer` lifecycle and binding `{ signal, logger }` per step attempt |
-| `src/smoke.ts`                  | pipes, the stand-ins | Automated walk-through verifying two-tier memoization, telemetry counters, step retries, and cancellation propagation                                                                                                 |
+| `src/smoke.ts`                  | pipes, the stand-ins | Automated walk-through verifying two-tier memoization, clean `PipeRun.input`/`output` and `StepAttemptRecord.input`/`output`, telemetry counters, step retries, and cancellation propagation                          |
 
 Because the inner closure of `defineContext` binds each step attempt's `AbortSignal` and scoped `logger`, steps call `ctx.ask` and `ctx.fix` directly and record what each call spent:
 
 ```ts
-const { answer, telemetry } = await ctx.ask(Triage, `Support report:\n${state.text}`)
+const { answer, telemetry } = await ctx.ask(Triage, `Support report:\n${input.text}`)
 recordMetrics(telemetry) // counters: { calls, inputTokens, outputTokens }, one span
 ```
 

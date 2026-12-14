@@ -62,16 +62,19 @@ try {
   console.info("ok  the control plane wants the bearer token; /health does not")
 
   // --- A claim over the limit parks for a manager, and a decision wakes it --------------------
-  let sent = await post<Created>("/claims", claim("claim-large", 250_00))
+  const largeClaim = claim("claim-large", 250_00)
+  let sent = await post<Created>("/claims", largeClaim)
   assert.equal(sent.status, 201)
   const largeRun = sent.body.runId
   let run = await waitUntilParked(largeRun)
   assert.equal(run.currentStep, "approve")
   assert.equal(run.waiting?.signal, "manager_decision")
   assert.equal(run.state.status, "awaiting_approval")
+  assert.deepEqual(run.input, largeClaim)
+  assert.equal(run.output, null)
 
   // The same request again is the same claim, not a second run of it.
-  sent = await post<Created>("/claims", claim("claim-large", 250_00))
+  sent = await post<Created>("/claims", largeClaim)
   assert.equal(sent.status, 200)
   assert.equal(sent.body.runId, largeRun)
 
@@ -79,14 +82,43 @@ try {
   assert.equal(sent.status, 200)
   run = await api.waitForRun(largeRun)
   assert.equal(run.status, "completed")
+  assert.deepEqual(run.input, largeClaim)
+  assert.deepEqual(run.output, {
+    claimId: "claim-large",
+    recipient: "emp-1@example.test",
+    receiptId: "receipt-claim-large",
+    status: "paid",
+  })
   assert.deepEqual(run.state, {
-    ...claim("claim-large", 250_00),
+    employeeId: "emp-1",
     status: "paid",
     decisions: [{ by: "ada", approved: true, note: "Fine by me" }],
     paymentAttempts: 1,
+    receiptId: "receipt-claim-large",
   })
+  // `approve.run()` executed once; the signal resumed directly into `approve.pipe()`.
+  assert.equal(run.metrics.counters.approvalRequests, 1)
   assert.equal(run.metrics.counters.centsPaid, 250_00)
-  console.info("ok  a large claim waited for a manager, then was paid")
+
+  // Verify UI-ready `PipeRun` and clean `StepAttemptRecord` payloads over both `PipeClient.http` and raw `/pipes/v1`.
+  const largeSteps = (await api.listSteps(largeRun, { limit: 100 })).data
+  const byStep = new Map(largeSteps.map(step => [step.stepId, step]))
+  assert.deepEqual(byStep.get("screen")?.input, largeClaim)
+  assert.deepEqual(byStep.get("screen")?.output, { claim: largeClaim, needsManager: true, policyViolation: null })
+  assert.deepEqual(byStep.get("approve")?.output, { claim: largeClaim, summary: '$250.00 for "Team lunch"' })
+  assert.deepEqual(byStep.get("pay")?.output, {
+    claim: largeClaim,
+    receiptId: "receipt-claim-large",
+    outcome: "paid",
+  })
+  assert.deepEqual(byStep.get("notify")?.output, run.output)
+  const rawStepsRes = await fetch(`${origin}/pipes/v1/runs/${largeRun}/steps`, {
+    headers: { Authorization: `Bearer ${TOKEN}` },
+  })
+  assert.equal(rawStepsRes.status, 200)
+  const rawStepsBody = (await rawStepsRes.json()) as { data: Array<Record<string, unknown>> }
+  assert.ok(rawStepsBody.data.every(row => !("outcome" in row)))
+  console.info("ok  a large claim waited for a manager (`run` ran once), then was paid with clean ledger payloads")
 
   // --- A claim within the limit is paid without asking, and derived state cannot be spoofed ---
   sent = await post<Created>("/claims", {
@@ -101,6 +133,12 @@ try {
   assert.equal(run.state.status, "paid")
   assert.deepEqual(run.state.decisions, [{ by: "policy", approved: true }])
   assert.equal(run.state.paymentAttempts, 1)
+  assert.deepEqual(run.output, {
+    claimId: "claim-small",
+    recipient: "emp-1@example.test",
+    receiptId: "receipt-claim-small",
+    status: "paid",
+  })
   const lateDecision = await post<{ error: { code: string; message: string } }>("/claims/claim-small/decisions", {
     approved: true,
     by: "ada",
@@ -114,6 +152,23 @@ try {
   assert.equal(conflictingClaim.status, 409)
   assert.equal(conflictingClaim.body.error.code, "idempotency_conflict")
   console.info("ok  a small claim skipped the approval step, ignored spoofed fields, and mapped PipeError")
+
+  // --- A policy violation fails via `fail()` with an atomic state patch and preserved output ---
+  const payrollClaim = { ...claim("claim-payroll", 50_00), employeeEmail: "emp-1@payroll.test" }
+  sent = await post<Created>("/claims", payrollClaim)
+  assert.equal(sent.status, 201)
+  run = await api.waitForRun(sent.body.runId)
+  assert.equal(run.status, "failed")
+  assert.equal(run.error?.code, "not_payable")
+  assert.equal(run.state.status, "rejected")
+  const [screenAttempt] = (await api.listSteps(sent.body.runId, { limit: 10 })).data
+  assert.equal(screenAttempt?.directive, "fail")
+  assert.deepEqual(screenAttempt?.output, {
+    claim: payrollClaim,
+    needsManager: false,
+    policyViolation: "Employees are paid through payroll, not expenses.",
+  })
+  console.info("ok  a payroll policy violation committed its state patch atomically via fail()")
 
   // --- A decision sent immediately after creation is kept, not lost ---------------------------
   sent = await post<Created>("/claims", claim("claim-early", 300_00))
@@ -132,6 +187,10 @@ try {
   run = await api.waitForRun(rejectedRun)
   assert.equal(run.status, "completed")
   assert.equal(run.state.status, "rejected")
+  assert.deepEqual(run.output, {
+    claim: claim("claim-rejected", 800_00),
+    summary: '$800.00 for "Team lunch"',
+  })
   console.info("ok  a rejected claim completed without paying")
 
   // --- A provider blip is retried, and the retries are on the record -------------------------
@@ -152,18 +211,32 @@ try {
   )
   console.info("ok  two failed payments were retried, then the third went through")
 
-  // --- A declined card is final, and retrying the run is a new run linked to the old ---------
+  // --- A declined card fails via `fail()` with atomic state patch; retry replays primer input -
   gateway.decline("claim-declined")
-  sent = await post<Created>("/claims", claim("claim-declined", 70_00))
+  const declinedClaim = claim("claim-declined", 70_00)
+  sent = await post<Created>("/claims", declinedClaim)
   const declinedRun = sent.body.runId
   run = await api.waitForRun(declinedRun)
   assert.equal(run.status, "failed")
   assert.equal(run.error?.code, "payment_declined")
+  assert.equal(run.state.status, "declined")
+  assert.equal(run.state.paymentAttempts, 1)
+  const declinedPay = (await api.listSteps(declinedRun, { limit: 100 })).data.find(step => step.stepId === "pay")
+  assert.equal(declinedPay?.directive, "fail")
+  assert.deepEqual(declinedPay?.output, {
+    claim: declinedClaim,
+    receiptId: null,
+    outcome: "declined",
+    reason: "Card declined by the issuing bank.",
+  })
   const retried = await api.retry(declinedRun)
   assert.notEqual(retried.id, declinedRun)
   assert.equal(retried.retriedFromRunId, declinedRun)
+  assert.equal(retried.currentStep, "pay")
+  // Retrying a failed run defaults `startAt` to the failed step (`pay`) and replays its last recorded `input`.
+  assert.deepEqual(retried.input, { claim: declinedClaim, summary: "Auto-approved within policy limit" })
   assert.equal((await api.waitForRun(retried.id)).status, "failed")
-  console.info("ok  a declined payment failed the run at once; a retry is a new, linked run")
+  console.info("ok  a declined payment failed atomically via fail(); retry replayed pay's last input")
 
   // --- A canceled claim can be picked back up ------------------------------------------------
   sent = await post<Created>("/claims", claim("claim-canceled", 220_00))

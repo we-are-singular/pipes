@@ -1,24 +1,28 @@
 import { defineStep } from "@we-are-singular/pipes"
 import { ReviewAgent } from "../../components/agents.js"
-import { ReviewVerdict, type TriageState } from "../state.js"
+import { ReviewInput, ReviewVerdict, type ReviewSlice } from "../state.js"
+import { intake } from "./intake.js"
 
-const step = defineStep<TriageState>()
+const step = defineStep<ReviewSlice>()
 
 /** Evaluates QA readiness of the help-article draft and loops back to `"draft"` with feedback when needed. */
 export const review = step({
   id: "review",
-  run: async ({ state, ctx, signal, recordMetrics }) => {
-    const { text, telemetry } = await ctx.aml.evaluate(
-      <ReviewAgent summary={state.summary ?? ""} draft={state.draft ?? ""} />,
-      signal
-    )
+  meta: { stage: "qa" },
+  input: ReviewInput,
+  output: ReviewVerdict,
+  run: async ({ input, history, ctx, signal, recordMetrics }) => {
+    // Typed multi-file history lookup using the `intake` step definition reference.
+    const triaged = history.last(intake)
+    const summary = triaged?.ok ? triaged.output.summary : ""
+    const { text, telemetry } = await ctx.aml.evaluate(<ReviewAgent summary={summary} draft={input.draft} />, signal)
     recordMetrics(telemetry)
     return ReviewVerdict.parse(JSON.parse(text))
   },
-  decide: ({ output, done, goto }) =>
+  pipe: ({ output, done, goto }) =>
     output.approved
       ? done({ status: "approved" })
-      : // Back to drafting. The note stays on the run's history; the patch updates the next brief.
+      : // Back to drafting. Bare `goto("draft")` replays `draft`'s last `DraftInput` from history automatically.
         goto("draft", {
           note: output.feedback,
           patch: state => {

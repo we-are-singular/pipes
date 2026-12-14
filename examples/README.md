@@ -2,12 +2,12 @@
 
 Each folder is its own package with its own dependencies, and each uses the library from this repository. They are not published with it.
 
-| Example                                    | Needs      | Shows                                                                                                                                 |
-| ------------------------------------------ | ---------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| [`fastify-sqlite`](fastify-sqlite)         | Nothing    | One process: domain routes, the control plane on Fastify, a worker, SQLite, and `PipeClient.http<typeof server>`                      |
-| [`postgres-workers`](postgres-workers)     | PostgreSQL | Workers and a standalone `PipeApi` as separate processes, locks across nodes, and a node dying mid-build                              |
-| [`support-triage-aml`](support-triage-aml) | Nothing    | Multi-file `.tsx` steps (`defineStep<TriageState>()`), an AML agent framework plugged in through `ctx`, retries, and human escalation |
-| [`ai-steps`](ai-steps)                     | Nothing    | Two-tier memoized `defineContext`, the Vercel AI SDK and the OpenCode SDK in steps, and unified usage telemetry                       |
+| Example                                    | Needs      | Shows                                                                                                                                                                                                                         |
+| ------------------------------------------ | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`fastify-sqlite`](fastify-sqlite)         | Nothing    | One process: Fastify domain routes + control plane, SQLite, separated primer `input` vs `state`, `A.output -> B.input` handoffs, `waitFor` waking directly into `pipe`, atomic `fail()`, and `PipeClient.http<typeof server>` |
+| [`postgres-workers`](postgres-workers)     | PostgreSQL | Separate worker and standalone `PipeApi` processes, `uniqueExternalKey: "active"`, `pipe`-only wait + `delayMs` gate, enriched `workflowId`/`externalKey` hooks, cross-node locks, and worker crash recovery                  |
+| [`support-triage-aml`](support-triage-aml) | Nothing    | Multi-file `.tsx` steps with structural state slices (`defineStep<Slice>()`), `PipeRegister` `ctx`/`meta`/`stepMeta`, `history.last()`, AML agents plugged in via `ctx`, retries, and specialist escalation                   |
+| [`ai-steps`](ai-steps)                     | Nothing    | Two-tier memoized `defineContext`, typed `input -> output` steps with `run` + optional `pipe`, Vercel AI SDK and OpenCode SDK adapters, and unified usage telemetry                                                           |
 
 Start with whichever deployment is nearest to yours:
 
@@ -25,12 +25,12 @@ src/
 ├── server.ts                      # defineContext(...), PipeRegister augmentation, and PipeServer wiring
 ├── workflows/
 │   ├── <workflow>.ts              # Declarative defineWorkflow({ id, state, steps })
-│   └── steps/*.tsx                # Multi-file steps via defineStep<State>() (e.g. support-triage-aml)
+│   └── steps/*.tsx                # Multi-file slice steps via defineStep<Slice>() (e.g. support-triage-aml)
 ├── components/                    # JSX agent components (where applicable, e.g. support-triage-aml)
 └── adapters/                      # SDK wrappers, gateways, and test stand-ins (where applicable)
 ```
 
-Augment `PipeRegister` once with `InferContext<...>` in your server/worker setup so `defineStep`, `defineWorkflow`, and `new PipeServer({ workflows, ctx })` infer your application `ctx` project-wide without explicit generics, and pass `typeof server` to `PipeClient.http<typeof server>({ baseUrl, token })` for end-to-end typed HTTP control-plane calls.
+Augment `PipeRegister` once with `InferContext<...>` (plus optional `meta` and `stepMeta`) in your server/worker setup so `defineStep`, `defineWorkflow`, and `new PipeServer({ workflows, ctx })` infer your application types project-wide without explicit generics. Pass `typeof server` to `PipeClient.http<typeof server>({ baseUrl, token })` for end-to-end typed HTTP control-plane calls, including UI-ready `PipeRun.input`/`output` and clean `StepAttemptRecord.input`/`output`.
 
 From the repository root, run `npm install && npm run build` once before running any example. Then, in any example directory:
 

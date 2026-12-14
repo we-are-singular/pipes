@@ -72,6 +72,9 @@ function emit(event: string, fields: object): void {
 const server = new PipeServer({
   workflows: [publishWorkflow],
   database,
+  // Reject overlapping active publishes for the same `(workflowId, externalKey)` with `409 external_key_conflict`,
+  // while permitting a fresh run for the same key once the prior run finishes.
+  uniqueExternalKey: "active",
   ctx: createWorkerContext(node, emit),
   worker: {
     concurrency: Number(process.env.PIPE_CONCURRENCY ?? 2),
@@ -79,8 +82,34 @@ const server = new PipeServer({
   },
   ...(quiet ? { logger: { level: "silent" as const } } : {}),
   hooks: {
-    "step:before": event => emit("step:before", event),
-    "workflow:complete": event => emit("workflow:complete", event),
+    "step:before": event =>
+      emit("step:before", {
+        runId: event.runId,
+        workflowId: event.workflowId,
+        externalKey: event.externalKey,
+        stepId: event.stepId,
+      }),
+    "step:transition": event =>
+      emit("step:transition", {
+        runId: event.runId,
+        workflowId: event.workflowId,
+        externalKey: event.externalKey,
+        outcome: event.outcome,
+        toStep: event.toStep,
+      }),
+    "wait:parked": event =>
+      emit("wait:parked", {
+        runId: event.runId,
+        workflowId: event.workflowId,
+        externalKey: event.externalKey,
+        signal: event.waiting.signal,
+      }),
+    "workflow:complete": event =>
+      emit("workflow:complete", {
+        runId: event.runId,
+        workflowId: event.workflowId,
+        externalKey: event.externalKey,
+      }),
   },
   // SIGINT or SIGTERM stops the worker cleanly: running steps finish or park, then the process exits.
   handleSignals: true,
