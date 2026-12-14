@@ -6,7 +6,7 @@ import assert from "node:assert/strict"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { PipeClient } from "@we-are-singular/pipes"
+import { PipeClient, PipeError } from "@we-are-singular/pipes"
 import { PaymentGateway } from "./adapters/gateway.js"
 import { startApp } from "./server.js"
 
@@ -59,7 +59,9 @@ try {
   // --- The control plane is reachable only with the token, liveness excepted ------------------
   assert.equal((await fetch(`${origin}/pipes/v1/workflows`)).status, 401)
   assert.equal((await fetch(`${origin}/pipes/v1/health`)).status, 200)
-  console.info("ok  the control plane wants the bearer token; /health does not")
+  const [workflow] = await api.listWorkflows()
+  assert.equal(workflow?.overlap, "reject")
+  console.info("ok  the control plane wants the bearer token, exposes overlap: 'reject', and /health is public")
 
   // --- A claim over the limit parks for a manager, and a decision wakes it --------------------
   const largeClaim = claim("claim-large", 250_00)
@@ -89,8 +91,8 @@ try {
     receiptId: "receipt-claim-large",
     status: "paid",
   })
+  assert.equal(run.externalKey, "claim-large")
   assert.deepEqual(run.state, {
-    employeeId: "emp-1",
     status: "paid",
     decisions: [{ by: "ada", approved: true, note: "Fine by me" }],
     paymentAttempts: 1,
@@ -249,33 +251,27 @@ try {
   assert.equal((await api.waitForRun(resumed.id)).state.status, "paid")
   console.info("ok  a canceled claim was retried and then paid")
 
-  // --- Two claims from one employee take turns; the lock is per employee ---------------------
-  gateway.takes(300)
-  const first = (await post<Created>("/claims", claim("claim-a", 10_00, "emp-2"))).body
-  const second = (await post<Created>("/claims", claim("claim-b", 10_00, "emp-2"))).body
-  const other = (await post<Created>("/claims", claim("claim-c", 10_00, "emp-3"))).body
-  for (const { runId } of [first, second, other]) await api.waitForRun(runId)
-  gateway.takes(0)
-  const started = async (runId: string) => Date.parse((await api.listSteps(runId, { limit: 100 })).data[0]!.startedAt)
-  // When the last of a run's steps ended. Every attempt of a finished run has an end time.
-  const ended = async (runId: string) =>
-    Math.max(
-      ...(await api.listSteps(runId, { limit: 100 })).data.flatMap(step =>
-        step.finishedAt === null ? [] : [Date.parse(step.finishedAt)]
-      )
-    )
-  const [aFirst, bFirst] = [await started(first.runId), await started(second.runId)]
-  const [earlier, later] = aFirst < bFirst ? [first, second] : [second, first]
-  assert.ok((await started(later.runId)) >= (await ended(earlier.runId)), "claims of one employee overlapped")
-  // A different employee is not held up: their claim ran while the other two took turns.
-  assert.ok((await ended(other.runId)) < (await ended(later.runId)))
-  console.info("ok  claims of one employee took turns while another employee's went ahead")
+  // --- Declarative `key` + default `overlap: "reject"` blocks overlapping active claims -------
+  const guardedClaim = claim("claim-guarded", 260_00, "emp-2")
+  const guarded = await api.trigger("expense-claim", { input: guardedClaim })
+  assert.equal(guarded.run.externalKey, "claim-guarded")
+  await waitUntilParked(guarded.run.id)
+  await assert.rejects(
+    () => api.trigger("expense-claim", { input: guardedClaim }),
+    error => error instanceof PipeError && error.status === 409 && error.code === "external_key_conflict"
+  )
+  await api.signal(guarded.run.id, "manager_decision", { approved: true, by: "ada" })
+  assert.equal((await api.waitForRun(guarded.run.id)).state.status, "paid")
+  // Once the active run is terminal, triggering another run for the same claim key succeeds.
+  const retriggered = await api.trigger("expense-claim", { input: claim("claim-guarded", 50_00, "emp-2") })
+  assert.equal((await api.waitForRun(retriggered.run.id)).state.status, "paid")
+  console.info('ok  workflow key + overlap: "reject" blocked overlapping active runs, then permitted re-trigger')
 
   // --- Only the claims that were paid were announced, and every session was closed -----------
-  assert.equal(announced.length, 8)
+  assert.equal(announced.length, 7)
   assert.ok(announced.every(message => message.includes("is paid")))
   assert.equal(gateway.openSessions, 0)
-  console.info("ok  the eight paid claims were announced; every payment session was closed")
+  console.info("ok  the seven paid claims were announced; every payment session was closed")
 } finally {
   await expense.close()
   rmSync(directory, { recursive: true, force: true })

@@ -13,6 +13,9 @@ export const supportTriageWorkflow = defineWorkflow({
   id: "support-triage",
   meta: { team: "support-ops", domain: "knowledge-base" },
   state: TriageState,
+  // Derive `externalKey` from `ticketId` and queue overlapping runs for the same ticket sequentially.
+  key: ({ input }) => input.ticketId,
+  overlap: "queue",
   maxTransitions: 12,
   steps: [intake, draft, review],
 })

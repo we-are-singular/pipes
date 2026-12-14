@@ -62,9 +62,8 @@ export const NotificationReceipt = z.object({
 
 export type NotificationReceipt = z.infer<typeof NotificationReceipt>
 
-/** Mutable workflow state: tracks employee lock key and derived lifecycle fields. */
+/** Mutable workflow state: tracks derived lifecycle fields, manager decisions, and payment attempts. */
 export const Claim = z.object({
-  employeeId: z.string(),
   status: z.enum(["screening", "awaiting_approval", "approved", "rejected", "declined", "paid"]).default("screening"),
   decisions: z.array(Decision).default([]),
   paymentAttempts: z.number().int().nonnegative().default(0),
@@ -81,8 +80,6 @@ export const claimWorkflow = defineWorkflow({
   id: "expense-claim",
   state: Claim,
   signals: { manager_decision: Decision },
-  // One claim per employee at a time. A second one waits until the first parks on its approval or ends.
-  concurrencyKey: state => state.employeeId,
   maxTransitions: 20,
   steps: ({ step }) => [
     step("screen", {
@@ -134,16 +131,15 @@ export const claimWorkflow = defineWorkflow({
             meta: { summary: output.summary },
           })
         }
-        // The payload was validated against the workflow signal schema before resume. Parsing types it.
-        const decision = Decision.parse(signalData)
-        logger.info("Manager decided", { by: decision.by, approved: decision.approved })
+        // `signalData` narrows automatically to `Decision` from `signals: { manager_decision: Decision }`.
+        logger.info("Manager decided", { by: signalData.by, approved: signalData.approved })
         const recorded = {
-          by: decision.by,
-          approved: decision.approved,
-          ...(decision.note ? { note: decision.note } : {}),
+          by: signalData.by,
+          approved: signalData.approved,
+          ...(signalData.note ? { note: signalData.note } : {}),
         }
         // A draft recipe edits state in place; Immer records RFC-6902 patches for the transition log.
-        return decision.approved
+        return signalData.approved
           ? next(draft => {
               draft.status = "approved"
               draft.decisions.push(recorded)
@@ -158,6 +154,7 @@ export const claimWorkflow = defineWorkflow({
     step("pay", {
       input: PaymentOrder,
       output: PaymentAttempt,
+      signals: { payment_resumed: z.unknown() },
       maxAttempts: 3,
       // Three failed attempts in a row park the claim until someone looks into it and says to carry on.
       onExhausted: { waitFor: "payment_resumed" },
@@ -244,4 +241,7 @@ export const claimWorkflow = defineWorkflow({
       },
     }),
   ],
+  // Derive `externalKey` from the validated claim ID. Defaults to `overlap: "reject"`, so two active
+  // runs for the same claim cannot run at once; once terminal, retrying or re-triggering is permitted.
+  key: ({ input }) => input.id,
 })

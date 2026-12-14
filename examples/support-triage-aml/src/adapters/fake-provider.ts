@@ -21,10 +21,24 @@ function neverAnswers(context: AgentExecutionContext): Promise<AgentResponse> {
 }
 
 const answers: Readonly<Record<string, Answer>> = {
-  triage: (request, context) => {
+  triage: async (request, context) => {
     const subject = line(request.prompt, "Subject")
     // Lets a run be canceled while an agent is still working on it.
     if (/^slow/i.test(subject)) return neverAnswers(context)
+    // Lets queued runs for the same ticket exercise real wall-clock serialization.
+    if (/^queued/i.test(subject)) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 60)
+        context.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer)
+            reject(context.signal.reason)
+          },
+          { once: true }
+        )
+      })
+    }
     return structured({
       summary: `Troubleshooting guide for "${subject}"`,
       steps: ["Verify account permissions", "Apply the configuration change", "Confirm the fix"],

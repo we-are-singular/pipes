@@ -14,7 +14,6 @@ const server = await startSupportTriage({ provider: fakeSupportProvider(), datab
 
 const { run } = await server.client.trigger(supportTriageWorkflow.id, {
   input: { ticketId: "TKT-1", subject, details },
-  externalKey: "TKT-1",
 })
 // Until a specialist has to answer, or the run reaches a terminal status.
 const current = await server.client.waitForRun(run.id, {

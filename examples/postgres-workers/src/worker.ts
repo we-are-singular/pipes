@@ -72,9 +72,6 @@ function emit(event: string, fields: object): void {
 const server = new PipeServer({
   workflows: [publishWorkflow],
   database,
-  // Reject overlapping active publishes for the same `(workflowId, externalKey)` with `409 external_key_conflict`,
-  // while permitting a fresh run for the same key once the prior run finishes.
-  uniqueExternalKey: "active",
   ctx: createWorkerContext(node, emit),
   worker: {
     concurrency: Number(process.env.PIPE_CONCURRENCY ?? 2),

@@ -97,13 +97,12 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
       if (!parsed.success) {
         return reply.code(400).send({ error: { code: "invalid_claim", message: parsed.error.issues[0]?.message } })
       }
-      // `externalKey` is the business id, which `GET /claims/:id` looks the run up by. `idempotencyKey`
-      // makes sending the same claim twice harmless: the second call answers with the first run.
+      // `claimWorkflow.key` derives `externalKey` from `input.id`, which `GET /claims/:id` looks the run up by
+      // (and `overlap: "reject"` blocks overlapping active runs for the same claim). `idempotencyKey` makes
+      // sending the same claim twice harmless: the second call answers with the first run.
       try {
         const { run, created } = await client.trigger(claimWorkflow.id, {
           input: parsed.data,
-          state: { employeeId: parsed.data.employeeId },
-          externalKey: parsed.data.id,
           idempotencyKey: `claim:${parsed.data.id}`,
         })
         return reply.code(created ? 201 : 200).send({ id: parsed.data.id, runId: run.id, status: run.state.status })

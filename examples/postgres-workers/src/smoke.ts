@@ -117,25 +117,25 @@ try {
     status: "ready",
     worker: null,
   })
-  console.info("ok  the API is serving on its own, with no worker behind it")
+  const [workflow] = await api.listWorkflows()
+  assert.equal(workflow?.overlap, "reject")
+  console.info('ok  the API is serving on its own, exposing overlap: "reject" with no worker behind it')
 
-  // --- Twelve runs over three sites and two nodes ---------------------------------------------
-  const sites = ["acme.test", "globex.test", "initech.test"]
+  // --- Twelve runs over distinct sites across two nodes ---------------------------------------
+  const sites = Array.from({ length: 12 }, (_, i) => `site-${i}.test`)
   const triggered = await Promise.all(
-    sites.flatMap(site =>
-      [0, 1, 2, 3].map(i =>
-        api.trigger("site-publish", {
-          input: { site, commit: `${site}-${i}`, buildMs: 400 },
-          state: { site },
-          externalKey: `${site}:${i}`,
-        })
-      )
+    sites.map((site, i) =>
+      api.trigger("site-publish", {
+        input: { site, commit: `c-${i}`, buildMs: 400 },
+        state: { site },
+      })
     )
   )
   const runs = await Promise.all(triggered.map(({ run }) => api.waitForRun(run.id, { timeoutMs: 60_000 })))
   for (const run of runs) {
     assert.equal(run.status, "completed")
     assert.equal(run.state.status, "published")
+    assert.equal(run.externalKey, `deploy:${run.state.site}`)
     assert.equal(run.input?.site, run.state.site)
     assert.deepEqual(run.output, {
       site: run.state.site,
@@ -145,11 +145,15 @@ try {
     })
   }
 
-  // Exactly once each. The workers said so themselves: one `build` began per run, carrying `workflowId` + `externalKey`.
+  // Exactly once each. The workers said so themselves: one `build` began per run, carrying `workflowId` + derived `externalKey`.
   const builds = both.flatMap(worker => worker.lines.filter(l => l.event === "step:before" && l.stepId === "build"))
   assert.equal(builds.length, 12)
   assert.equal(new Set(builds.map(l => l.runId)).size, 12)
-  assert.ok(builds.every(l => l.workflowId === "site-publish" && typeof l.externalKey === "string"))
+  assert.ok(
+    builds.every(
+      l => l.workflowId === "site-publish" && typeof l.externalKey === "string" && l.externalKey.startsWith("deploy:")
+    )
+  )
   assert.ok(runs.every(run => ["a", "b"].includes(run.state.builtBy!)))
   const sampleSteps = (await api.listSteps(runs[0]!.id, { limit: 100 })).data
   const buildStep = sampleSteps.find(step => step.stepId === "build")
@@ -157,35 +161,24 @@ try {
   assert.equal((buildStep?.output as { artifactId?: string } | null)?.artifactId, runs[0]!.state.artifactId)
   console.info("ok  twelve runs were each built exactly once across two nodes, with enriched hooks and clean step I/O")
 
-  // One site at a time, wherever its runs land: each of a site's runs began after the last one ended...
+  // Different sites build concurrently across the two nodes.
   const spans = new Map(await Promise.all(runs.map(async run => [run.id, await span(run.id)] as const)))
-  for (const site of sites) {
-    const turns = runs
-      .filter(run => run.state.site === site)
-      .map(run => spans.get(run.id)!)
-      .sort((one, other) => one.from - other.from)
-    for (let i = 1; i < turns.length; i += 1) {
-      assert.ok(turns[i]!.from >= turns[i - 1]!.to, `two runs of ${site} were built at the same time`)
-    }
-  }
-  // ...while different sites were built side by side.
   const overlapped = runs.some((one, i) =>
     runs.slice(i + 1).some(other => {
-      if (one.state.site === other.state.site) return false
       const a = spans.get(one.id)!
       const b = spans.get(other.id)!
       return a.from < b.to && b.from < a.to
     })
   )
   assert.ok(overlapped, "no two runs of different sites ran at the same time")
-  console.info("ok  runs of one site took turns across the nodes while other sites went ahead")
+  console.info("ok  distinct sites built side by side across both worker nodes")
 
-  // --- `uniqueExternalKey: "active"` blocks overlapping deploys, then allows re-triggering ----
+  // --- Workflow `key` + default `overlap: "reject"` blocks overlapping deploys, then allows re-triggering ----
   const gated = await api.trigger("site-publish", {
     input: { site: "gated.test", commit: "g1", needsReview: true },
     state: { site: "gated.test" },
-    externalKey: "deploy:gated.test",
   })
+  assert.equal(gated.run.externalKey, "deploy:gated.test")
   const parked = await api.waitForRun(gated.run.id, {
     until: run => run.status === "waiting",
     timeoutMs: 60_000,
@@ -202,7 +195,6 @@ try {
       api.trigger("site-publish", {
         input: { site: "gated.test", commit: "g2", needsReview: false },
         state: { site: "gated.test" },
-        externalKey: "deploy:gated.test",
       }),
     error => error instanceof PipeError && error.status === 409 && error.code === "external_key_conflict"
   )
@@ -211,14 +203,13 @@ try {
   assert.equal(released.state.status, "published")
   assert.equal(released.output?.releasedBy, "release-bot")
 
-  // Once the active run is terminal, reusing the same externalKey is permitted.
+  // Once the active run is terminal, triggering another deploy for the same site is permitted.
   const retriggered = await api.trigger("site-publish", {
     input: { site: "gated.test", commit: "g2", buildMs: 50 },
     state: { site: "gated.test" },
-    externalKey: "deploy:gated.test",
   })
   assert.equal((await api.waitForRun(retriggered.run.id)).state.status, "published")
-  console.info('ok  a signal woke a parked run, and uniqueExternalKey: "active" prevented overlapping runs')
+  console.info('ok  a signal woke a parked run, and workflow key + overlap: "reject" prevented overlapping deploys')
 
   // --- A `delayMs` hold parks the run without holding a worker ---------------------------------
   const held = await api.trigger("site-publish", {

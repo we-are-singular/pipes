@@ -14,6 +14,7 @@ export const draft = step({
   meta: { stage: "author" },
   input: DraftInput,
   output: DraftResult,
+  signals: { specialist_help: SpecialistHelp },
   maxAttempts: 2,
   // Two drafts in a row that fail the checklist escalate to a human specialist.
   onExhausted: { waitFor: "specialist_help" },
@@ -33,18 +34,12 @@ export const draft = step({
     const placeholder = PLACEHOLDER.exec(text)
     return { draft: text, placeholder: placeholder?.[0] ?? null }
   },
-  pipe: ({ input, output, signalName, signalData, next, retry, fail }) => {
-    // Waking from `onExhausted: { waitFor: "specialist_help" }` re-enters `pipe` directly, so invalid
-    // specialist guidance fails atomically without invoking the drafting agent again.
+  pipe: ({ input, output, signalName, signalData, next, retry }) => {
+    // Waking from `onExhausted: { waitFor: "specialist_help" }` re-enters `pipe` directly after Pipes
+    // validates the payload against `signals.specialist_help`; `signalData` narrows automatically.
     if (signalName === "specialist_help") {
-      const answer = SpecialistHelp.safeParse(signalData)
-      if (!answer.success) {
-        return fail("Specialist guidance must have the shape { advice: string }.", {
-          code: "invalid_specialist_help",
-        })
-      }
       return retry({
-        input: { ...input, advice: answer.data.advice },
+        input: { ...input, advice: signalData.advice },
         note: "Retrying draft with specialist guidance",
       })
     }

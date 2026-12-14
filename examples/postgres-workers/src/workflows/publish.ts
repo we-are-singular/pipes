@@ -59,14 +59,14 @@ export type Publish = z.infer<typeof Publish>
 /**
  * Site-publishing workflow shared by `PipeApi.open(...)` and `PipeServer` workers.
  *
- * `concurrencyKey` acquires a per-site database lock so two runs for the same site serialize across nodes,
- * while step execution delegates build I/O to `ctx` so the standalone API process carries zero build runtime.
+ * `key` derives `externalKey` from the validated `site` and defaults to `overlap: "reject"`, so at most
+ * one active publish runs per site across the cluster while step execution delegates build I/O to `ctx`
+ * (keeping the standalone API process free of any build runtime).
  */
 export const publishWorkflow = defineWorkflow({
   id: "site-publish",
   state: Publish,
   signals: { released: Release },
-  concurrencyKey: state => state.site,
   maxTransitions: 12,
   steps: ({ step }) => [
     step("build", {
@@ -109,7 +109,8 @@ export const publishWorkflow = defineWorkflow({
           // declared on the workflow validates who released it before `pipe` resumes.
           return waitFor("released", { patch: { status: "awaiting_review" } })
         }
-        const releasedBy = signalName === "released" ? Release.parse(signalData).by : undefined
+        // `signalData` narrows automatically to `Release` from `signals: { released: Release }`.
+        const releasedBy = signalName === "released" ? signalData.by : undefined
         // Released (or never held): optionally hold with `delayMs` at zero worker slots before `release`.
         return next(
           { status: "released", ...(releasedBy ? { releasedBy } : {}) },
@@ -130,4 +131,6 @@ export const publishWorkflow = defineWorkflow({
       pipe: ({ output, next }) => next({ status: "published", publishedBy: output.publishedBy }),
     }),
   ],
+  // One active deployment per site across the cluster (`overlap` defaults to `"reject"` when `key` is set).
+  key: ({ input }) => `deploy:${input.site}`,
 })

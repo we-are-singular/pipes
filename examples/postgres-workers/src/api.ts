@@ -32,7 +32,6 @@ const database: DatabaseConfig = {
 const api = await PipeApi.open({
   workflows: [publishWorkflow],
   database,
-  uniqueExternalKey: "active",
   auth: { type: "bearer", token },
   ...(quiet ? { logger: { level: "silent" as const } } : {}),
 })
