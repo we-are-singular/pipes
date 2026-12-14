@@ -1,17 +1,17 @@
 ---
 title: Workflows
-description: Reference for defineWorkflow, compile-time goto() enforcement, WorkflowOptions, WorkflowDefinition, WorkflowGraph, default constants, and JSON state rules.
+description: Reference for defineWorkflow, structural state slices, linear output-to-input and goto() compile-time verification, WorkflowOptions, WorkflowGraph, InferWorkflow* helpers, and JSON state rules.
 ---
 
 import { Aside } from "@astrojs/starlight/components"
 
-Workflow authoring APIs assemble typed workflow definitions with compile-time `goto()` target verification, enforce durable JSON state invariants, and export static workflow graphs. All symbols on this page are exported from `@we-are-singular/pipes`.
+Workflow authoring APIs assemble typed workflow definitions with compile-time structural state-slice checking, linear `A.output -> B.input` verification, and `goto()` target + input checking, while enforcing durable JSON invariants and exporting static graphs. All symbols on this page are exported from `@we-are-singular/pipes`.
 
-For dependency injection (`defineContext`, `PipeRegister`, `PipeCtxInfo`, and `[Symbol.asyncDispose]` cleanup), see [Context](/docs/reference/context/). For step handlers, metrics, and retry policies, see [Steps](/docs/reference/steps/).
+For dependency injection (`defineContext`, `PipeRegister`, `PipeCtxInfo`, and `[Symbol.asyncDispose]` cleanup), see [Context](/docs/reference/context/). For `run` / `pipe` step handlers, `history`, metrics, and retry policies, see [Steps](/docs/reference/steps/).
 
 ## `defineWorkflow`
 
-Assembles an executable `WorkflowDefinition` from either an array of [`StepDefinition`](/docs/reference/steps/#stepdefinition) values (for multi-file workflows) or an inline builder callback `({ step }) => [...]` (for single-file workflows). `defineWorkflow()` validates static invariants eagerly at definition time — invalid IDs, empty step lists, duplicate step IDs, invalid bounds, or unknown `onExhausted.goto` targets throw [`PipeError`](/docs/reference/errors/#pipeerror) (`code: "definition_error"`).
+Assembles an executable `WorkflowDefinition` from either a flat array of [`StepDefinition`](/docs/reference/steps/#stepdefinition) values (for multi-file workflows and reusable state-slice steps) or an inline builder callback `({ step }) => [...]` (for single-file workflows). `defineWorkflow()` validates static invariants eagerly at definition time — invalid IDs, empty step lists, duplicate step IDs, invalid bounds, or unknown `onExhausted.goto` targets throw [`PipeError`](/docs/reference/errors/#pipeerror) (`code: "definition_error"`).
 
 ```ts
 import { defineStep, defineWorkflow } from "@we-are-singular/pipes"
@@ -20,73 +20,147 @@ import { z } from "zod"
 const OrderState = z.object({
   orderId: z.string(),
   approved: z.boolean().default(false),
+  trackingCode: z.string().optional(),
 })
 type OrderState = z.infer<typeof OrderState>
 
-// Form A: Multi-file array of StepDefinitions
+// Form A: Multi-file flat array (supports structural state slices & linear input/output chaining)
 const step = defineStep<OrderState>()
+
 const validate = step({
   id: "validate",
-  run: ({ state, next }) => next({ approved: state.orderId.startsWith("vip_") }),
+  input: z.object({ sku: z.string(), qty: z.number().int().positive() }),
+  output: z.object({ needsApproval: z.boolean(), totalCents: z.number() }),
+  async run({ input, state, ctx }) {
+    const quote = await ctx.pricing.quote(state.orderId, input.sku, input.qty)
+    return { needsApproval: quote.totalCents > 50_000, totalCents: quote.totalCents }
+  },
+  pipe({ output, next, goto }) {
+    if (output.needsApproval) return goto("await_approval", { input: { totalCents: output.totalCents } })
+    return next({ approved: true })
+  },
 })
+
 const ship = step({
   id: "ship",
-  run: ({ done }) => done(),
+  input: z.object({ totalCents: z.number() }),
+  output: z.object({ trackingCode: z.string() }),
+  async run({ input, state, ctx }) {
+    const shipment = await ctx.shipping.dispatch(state.orderId, input.totalCents)
+    return { trackingCode: shipment.trackingCode }
+  },
+  pipe: ({ output, next }) => next({ trackingCode: output.trackingCode }),
+})
+
+const awaitApproval = step({
+  id: "await_approval",
+  input: z.object({ totalCents: z.number() }),
+  pipe({ input, signalName, signalData, waitFor, goto, fail }) {
+    if (signalName !== "approval") return waitFor("approval", { meta: { totalCents: input.totalCents } })
+    const { approved } = signalData as { approved: boolean }
+    return approved
+      ? goto("ship", { input, patch: { approved: true } })
+      : fail("Order rejected by reviewer", { code: "order_rejected" })
+  },
 })
 
 export const orderWorkflow = defineWorkflow({
   id: "order-fulfillment",
   version: "1",
   state: OrderState,
-  maxTransitions: 25,
-  concurrencyKey: state => `order:${state.orderId}`,
-  steps: [validate, ship],
-})
-
-// Form B: Single-file inline callback (inherits state and RegisteredAppCtx automatically)
-export const inlineOrderWorkflow = defineWorkflow({
-  id: "order-fulfillment-inline",
-  state: OrderState,
   signals: {
     approval: z.object({ approved: z.boolean(), reviewer: z.string() }),
   },
+  maxTransitions: 25,
+  concurrencyKey: state => `order:${state.orderId}`,
+  meta: { team: "commerce" },
+  steps: [validate, ship, awaitApproval],
+})
+
+// Form B: Single-file inline callback (inherits workflow state and RegisteredAppCtx automatically)
+export const inlineOrderWorkflow = defineWorkflow({
+  id: "order-fulfillment-inline",
+  state: OrderState,
   defaults: {
     maxAttempts: 3,
     maxVisits: 5,
     onExhausted: "fail",
   },
-  meta: { team: "commerce" },
   steps: ({ step }) => [
-    step("validate", {
-      run: ({ state, next, goto }) =>
-        state.orderId.startsWith("vip_") ? next({ approved: true }) : goto("await_approval"),
+    step("fetch", {
+      input: z.object({ sku: z.string() }),
+      run: async ({ input, ctx }) => ctx.catalog.lookup(input.sku),
+      // Omitting pipe defaults to next(), forwarding run()'s output to "dispatch"
     }),
-    step("await_approval", {
-      run: ({ signalName, signalData, waitFor, next, done }) => {
-        if (signalName !== "approval") return waitFor("approval")
-        const { approved } = signalData as { approved: boolean }
-        return approved ? next({ approved: true }) : done()
-      },
-    }),
-    step("ship", {
-      run: async ({ state, ctx, done }) => {
-        await ctx.db.markShipped(state.orderId)
-        return done()
-      },
+    step("dispatch", {
+      input: z.object({ priceCents: z.number() }),
+      run: async ({ input, state, ctx }) => ctx.shipping.dispatch(state.orderId, input.priceCents),
+      pipe: ({ output, done }) => done({ trackingCode: output.trackingCode }),
     }),
   ],
 })
 ```
 
-### Compile-time `goto()` target enforcement
+## Compile-time graph verification
 
-Typos in jump targets are caught before deployment. In both Form A (`steps: [a, b]`) and Form B (`steps: ({ step }) => [...]`), Pipes collects every literal step ID referenced in:
+`defineWorkflow()` verifies four structural invariants at compile time across both flat `steps: [a, b]` and inline `steps: ({ step }) => [...]` workflows. Keep each step's inferred return type (do not widen it to `StepDefinition`) so TypeScript preserves literal IDs, state slices, inputs, outputs, and `goto()` targets.
 
-- `goto("target")` inside `run()` or `decide()`
+### 1. Structural state slices (`TStateOut extends TStepState`)
+
+A workflow accepts any step whose required state slice `TStepState` is structurally satisfied by the workflow's validated state `TStateOut`, as well as stateless steps (`Record<string, unknown>`). Reusable steps declare only the fields they actually read or patch:
+
+```ts
+interface AuditSlice {
+  readonly auditLog: string[]
+}
+
+// Reusable across any workflow whose state includes `auditLog: string[]`
+const auditStep = defineStep<AuditSlice>()({
+  id: "record_audit",
+  pipe: ({ next }) =>
+    next(draft => {
+      draft.auditLog.push("reviewed")
+    }),
+})
+```
+
+If a step requires fields missing from `TStateOut`, `defineWorkflow()` rejects it with a labeled compile-time error: `"Step(s) require state incompatible with workflow state: <stepId>"`. Slice draft recipes must mutate in place and return `undefined` (never a replacement root object) so slice steps cannot clobber root keys outside their slice.
+
+### 2. Linear `A.output -> B.input` checking
+
+Whenever `steps[i + 1]` declares a non-`void` `input` schema and `steps[i]` can advance linearly (either because `steps[i]` omits `pipe` or because `steps[i].pipe` can return `next()`), `defineWorkflow()` verifies at compile time that `steps[i]`'s output type is assignable to `steps[i + 1]`'s raw input type.
+
+```ts
+const produce = defineStep({
+  id: "produce",
+  run: () => ({ count: "not-a-number" }),
+})
+
+const consume = defineStep({
+  id: "consume",
+  input: z.object({ count: z.number() }),
+  run: ({ input }) => input.count * 2,
+})
+
+// @ts-expect-error Incompatible linear handoff: step "produce" output is not assignable to step "consume" input
+defineWorkflow({
+  id: "bad-handoff",
+  state: z.object({}),
+  steps: [produce, consume],
+})
+```
+
+If `steps[i].pipe` never returns `next()` (for example, it only routes via `goto()` or `done()`), the linear check between `steps[i]` and `steps[i + 1]` is skipped because control never falls through.
+
+### 3. `goto()` target and input checking
+
+`defineWorkflow()` collects every literal step ID referenced in:
+
+- `goto("target")` and `goto("target", { input })` inside `step.pipe()`
 - `waitFor(signal, { onTimeout: { goto: "target" } })`
 - Step-level `onExhausted: { goto: "target" }` and workflow-level `defaults.onExhausted: { goto: "target" }`
 
-If any literal target is missing from the workflow's `steps` list, `defineWorkflow` fails to compile with a TypeScript error identifying the unknown step ID (`"Unknown goto() target step(s): typo_step"`) reported on the `defineWorkflow({` call expression:
+Unknown literal step IDs fail to compile with `"Unknown goto() target step(s): <id>"`. Whenever a step supplies an explicit `{ input }` on `goto(target, { input })`, TypeScript also verifies that `input` is assignable to `target`'s raw input type, emitting `"Incompatible goto(\"<target>\", { input }) payload: input is not assignable to step \"<target>\" input"` on mismatch.
 
 ```ts
 // @ts-expect-error Unknown goto() target step(s): typo_step
@@ -94,26 +168,28 @@ defineWorkflow({
   id: "bad-goto",
   state: OrderState,
   steps: ({ step }) => [
-    step("start", { run: ({ goto }) => goto("typo_step") }),
+    step("start", { pipe: ({ goto }) => goto("typo_step") }),
   ],
 })
 ```
 
-Let `defineStep()` infer each step's return type rather than annotating it with a widened `StepDefinition` so literal step IDs and `goto()` targets stay preserved for compile-time checking. Duplicate step IDs, empty step lists, and unknown `onExhausted.goto` targets also throw `PipeError` (`code: "definition_error"`) at runtime.
+### 4. Plain-object root state and non-empty steps
 
-### `WorkflowOptions` and `WorkflowDefaults`
+`defineWorkflow()` rejects empty step tuples (`"Workflow must declare at least one step"`) and array/tuple root state schemas (`"Workflow state must be a plain JSON object, not an array"`) at compile time and throws `PipeError` (`code: "definition_error"`) at runtime for invalid dynamic inputs.
+
+## `WorkflowOptions` and `WorkflowDefaults`
 
 | Property | Required | Default | Validation & behavior |
 | --- | --- | --- | --- |
 | `id` | Yes | — | Unique workflow identifier matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
 | `version` | No | `"1"` | Trimmed workflow logic/schema version passed to the engine; must be non-empty. |
-| `state` | Yes | — | Standard Schema v1 validator (`zod`, `valibot`, `arktype`, etc.) validating initial state on trigger and every patched state transition. |
+| `state` | Yes | — | Standard Schema v1 validator (`zod`, `valibot`, `arktype`, etc.) validating initial state on trigger and every patched state transition. Root value must be a plain JSON object. |
 | `steps` | Yes | — | Non-empty tuple/array of `StepDefinition` values (`[a, b]`) or inline builder callback `({ step }) => [...]` (`WorkflowInlineHelpers` / `WorkflowInlineStep`) with unique step IDs matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
 | `maxTransitions` | No | `25` | Positive integer hard cap on total transitions per run. [`PipeServer`](/docs/reference/pipe-server/) rejects values above `300` at startup (`invalid_config`). |
-| `concurrencyKey` | No | `undefined` | `(state) => string \| null`. Derives an entity lock key from initial state to serialize concurrent active runs on the same entity. |
-| `signals` | No | `undefined` | Map of signal name to Standard Schema v1 validator (`SignalSchemas`, i.e., `Record<string, StandardSchemaV1>`), validated on resume on any worker node. Keys must be non-empty with no leading or trailing whitespace. |
+| `concurrencyKey` | No | `undefined` | `(state) => string \| null`. Derives an entity lock key from initial state to serialize concurrent active runs on the same entity. Released while parked in `"waiting"` or `"sleeping"`. |
+| `signals` | No | `undefined` | Map of signal name to Standard Schema v1 validator (`SignalSchemas`, i.e., `Readonly<Record<string, StandardSchemaV1>>`), validated on resume on any worker node. Keys must be non-empty with no leading or trailing whitespace. |
 | `defaults` | No | `{ maxAttempts: 3, maxVisits: 5, onExhausted: "fail" }` | Default step bounds (`WorkflowDefaults`) inherited by steps that omit them. `maxAttempts` and `maxVisits` must be positive integers; [`onExhausted`](/docs/reference/directives/#exhaustedpolicy) `{ goto }` must name a declared step and `{ waitFor }` must be non-empty after trimming. |
-| `meta` | No | `undefined` | Arbitrary JSON-serializable workflow metadata exposed via [`toGraph()`](#workflowgraph) and [`GET /v1/workflows`](/docs/reference/http-endpoints/#3-get-workflows). |
+| `meta` | No | `undefined` | JSON-serializable workflow metadata typed by [`RegisteredWorkflowMeta`](/docs/reference/context/#ambient-typing-with-piperegister), exposed via [`toGraph()`](#workflowgraph) and [`GET /v1/workflows`](/docs/reference/http-endpoints/#3-get-workflows). |
 
 **`concurrencyKey` rules:**
 
@@ -121,24 +197,51 @@ Let `defineStep()` infer each step's return type rather than annotating it with 
 - Returning `""` (empty string) **does** acquire a lock under key `""` — only `null` disables locking.
 - Throwing inside `concurrencyKey(state)` aborts [`trigger()`](/docs/reference/pipe-client/#pipeclient-interface) or [`retry()`](/docs/reference/pipe-client/#pipeclient-interface) before creating a run.
 
-### `WorkflowDefinition` and `AnyWorkflowDefinition`
+## `WorkflowDefinition` and inference types
 
-`defineWorkflow(...)` returns a `WorkflowDefinition` carrying `id`, `version`, `state`, `steps` (ordered tuple of step IDs), `stepMap` (read-only map of step ID to [`StepDefinition`](/docs/reference/steps/#stepdefinition)), `maxTransitions`, `concurrencyKey`, `signals`, `defaults`, `meta`, and `toGraph()`. Use `AnyWorkflowDefinition<TAppCtx>` when writing helper functions that accept heterogeneous workflow arrays. Pass workflow definitions to [`new PipeServer({ workflows: [...] })`](/docs/reference/pipe-server/), [`PipeApi.open({ workflows: [...] })`](/docs/reference/pipe-api/#pipeapi), or [`PipeClient.open({ workflows: [...] })`](/docs/reference/pipe-client/#pipeclientopen).
+`defineWorkflow(...)` returns a `WorkflowDefinition` carrying `id`, `version`, `state`, `steps` (ordered tuple of step IDs), `stepMap` (read-only map of step ID to [`StepDefinition`](/docs/reference/steps/#stepdefinition)), `maxTransitions`, `concurrencyKey`, `signals`, `defaults`, `meta`, and `toGraph()`. Use `AnyWorkflowDefinition<TAppCtx>` when writing helper functions that accept heterogeneous workflow arrays.
 
 ```ts
 orderWorkflow.id                // "order-fulfillment"
-orderWorkflow.steps             // ["validate", "ship"]
+orderWorkflow.steps             // ["validate", "ship", "await_approval"]
 orderWorkflow.stepMap.validate  // StepDefinition for "validate"
-orderWorkflow.toGraph()         // WorkflowGraph including step labels, bounds, and exhausted edges
+orderWorkflow.toGraph()         // WorkflowGraph including step labels, typed meta, bounds, and edges
+```
+
+### Type inference helpers
+
+Extract workflow input, completion output, and state shapes directly from a `WorkflowDefinition`, a workflow tuple, or any `PipeServer` / `PipeApi` / `PipeClient` type:
+
+| Helper | Resolves to | Typical usage |
+| --- | --- | --- |
+| `InferWorkflowInput<TSource, TId?>` | Raw entry input accepted by `steps[0].input` (`void` when `steps[0]` declares no `input`). | Typing API request handlers or wrapper functions calling `client.trigger(id, { input })`. |
+| `InferWorkflowOutput<TSource, TId?>` | Union of completion outputs from any step that can return `done()` and from the final step when it can return `next()`. | Typing callers reading `run.output` after `status === "completed"`. |
+| `InferWorkflowStateInput<TSource, TId?>` | Raw initial state accepted by `workflow.state` (`StandardSchemaV1.InferInput`). | Typing `client.trigger(id, { state })` wrappers. |
+| `InferWorkflowState<TSource, TId?>` | Frozen `DeepReadonly` snapshot type of `PipeRun["state"]`. | Typing read-only UI components or selectors inspecting `run.state`. |
+| `WorkflowInputOf<TWf>`, `WorkflowOutputOf<TWf>`, `WorkflowStepInputOf<TWf, TStepId>` | Direct single-workflow extractors (`WorkflowStepInputOf` extracts a specific `startAt` step's input). | Low-level generic utilities over a single `WorkflowDefinition`. |
+
+```ts
+import type {
+  InferWorkflowInput,
+  InferWorkflowOutput,
+  InferWorkflowState,
+  InferWorkflowStateInput,
+} from "@we-are-singular/pipes"
+import type { orderWorkflow } from "./workflows/order.ts"
+
+type OrderTriggerInput = InferWorkflowInput<typeof orderWorkflow>       // { sku: string; qty: number }
+type OrderCompletionOutput = InferWorkflowOutput<typeof orderWorkflow>  // { trackingCode: string } | void
+type OrderStateIn = InferWorkflowStateInput<typeof orderWorkflow>       // { orderId: string; approved?: boolean; ... }
+type OrderStateSnapshot = InferWorkflowState<typeof orderWorkflow>      // DeepReadonly<{ orderId: string; approved: boolean; ... }>
 ```
 
 <Aside type="tip" title="Zero-import remote HTTP typing">
-  Remote web apps and BFFs do not need to import `WorkflowDefinition` modules at runtime. Export `export type WorkerServer = typeof server` from your worker and pass it to [`PipeClient.http<WorkerServer>({ baseUrl, token })`](/docs/reference/pipe-client/#pipeclienthttp).
+  Remote web apps and BFFs do not need to import `WorkflowDefinition` modules at runtime. Export `export type WorkerServer = typeof server` from your worker and pass it to [`PipeClient.http<WorkerServer>({ baseUrl, token })`](/docs/reference/pipe-client/#pipeclienthttp) and the `InferWorkflow*` helpers.
 </Aside>
 
 ## `WorkflowGraph`
 
-`workflow.toGraph()` exports a JSON-serializable static graph snapshot of the workflow's steps, configured bounds, labels, metadata, and static edges. Use it to render workflow diagrams in admin UIs, generate documentation, or serve static topology from [`GET /v1/workflows/:workflowId`](/docs/reference/http-endpoints/#4-get-workflowsworkflowid) without executing any runs.
+`workflow.toGraph()` exports a JSON-serializable static graph snapshot of the workflow's steps, configured bounds, labels, typed metadata, and static edges. Use it to render workflow diagrams in admin UIs, generate documentation, or serve static topology from [`GET /v1/workflows/:workflowId`](/docs/reference/http-endpoints/#4-get-workflowsworkflowid) without executing any runs.
 
 ```ts
 const graph = orderWorkflow.toGraph()
@@ -149,21 +252,20 @@ const graph = orderWorkflow.toGraph()
 //   meta: { team: "commerce" },
 //   steps: [
 //     { id: "validate", index: 0, label: "Validate order", maxAttempts: 3, maxVisits: 5 },
-//     { id: "await_approval", index: 1, timeoutMs: 60000 },
-//     { id: "ship", index: 2, meta: { queue: "shipping" } },
+//     { id: "ship", index: 1, meta: { category: "io" } },
+//     { id: "await_approval", index: 2, timeoutMs: 60000, meta: { category: "human" } },
 //   ],
 //   edges: [
-//     { from: "validate", to: "await_approval", kind: "next" },
-//     { from: "await_approval", to: "ship", kind: "next" },
-//     { from: "await_approval", to: "validate", kind: "exhausted" },
+//     { from: "validate", to: "ship", kind: "next" },
+//     { from: "ship", to: "await_approval", kind: "next" },
 //   ],
 // }
 ```
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `id`, `version`, `maxTransitions`, `meta` | `string` / `number` / `Record<string, unknown>` | Top-level workflow identity, transition budget, and optional metadata. |
-| `steps` | `readonly WorkflowGraphNode[]` | Ordered step nodes with `id`, 0-based `index`, and optional `label`, `meta`, `maxAttempts`, `maxVisits`, and `timeoutMs`. |
+| `id`, `version`, `maxTransitions`, `meta` | `string` / `number` / `RegisteredWorkflowMeta` | Top-level workflow identity, transition budget, and optional typed metadata. |
+| `steps` | `readonly WorkflowGraphNode[]` | Ordered step nodes with `id`, 0-based `index`, and optional `label`, `meta` (`RegisteredStepMeta`), `maxAttempts`, `maxVisits`, and `timeoutMs`. |
 | `edges` | `readonly WorkflowGraphEdge[]` | Sequential `{ kind: "next" }` edges between adjacent steps, plus `{ kind: "exhausted" }` edges for steps configured with `onExhausted: { goto }`. |
 
 ## Exported default constants
@@ -181,19 +283,19 @@ For the default step retry policy (`DEFAULT_STEP_RETRY_POLICY`), see [Steps](/do
 
 ## JSON state rules
 
-Workflow state, patches, `waitFor({ meta })`, `onExhausted.meta`, and [`StepMetrics`](/docs/reference/steps/#recording-metrics) are stored durably in SQLite or PostgreSQL and replayed across restarts, so they must survive lossless JSON/JSONB round-trips. Keep non-serializable handles (database pools, SDK clients, sockets) in [Context](/docs/reference/context/) instead.
+Workflow state, patches, step inputs, step outputs, `waitFor({ meta })`, `onExhausted.meta`, signal payloads, and [`StepMetrics`](/docs/reference/steps/#recording-metrics) are stored durably in SQLite or PostgreSQL and replayed across restarts, so they must survive lossless JSON/JSONB round-trips. Keep non-serializable handles (database pools, SDK clients, sockets) in [Context](/docs/reference/context/) instead.
 
-Pipes validates candidate state before and after Standard Schema validation and throws [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) (`code: "state_not_serializable"`, `details: { path }`) on any violation:
+Pipes validates candidate values before and after Standard Schema validation and throws [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) (`state_not_serializable` for state/meta/metrics, `step_input_invalid` for step inputs, `step_output_invalid` for step outputs, each with `details: { path }`):
 
 | Value or shape | Behavior |
 | --- | --- |
-| Plain objects (`{}` or `Object.create(null)`), arrays, `string`, `boolean`, finite `number`, `null` | Accepted. Non-circular DAG aliases to the same object are accepted. |
-| `undefined` object property values | Stripped during normalization (in partial patches, `{ key: undefined }` deletes `key` from the draft). |
-| `undefined` array elements or sparse array holes | Rejected (`state_not_serializable`). |
-| `NaN`, `Infinity`, `-Infinity` | Rejected (`state_not_serializable`). |
-| `bigint`, `function`, `symbol` values or Symbol property keys | Rejected (`state_not_serializable`). |
-| Class instances (`Date`, `Map`, `Set`, `RegExp`, `URL`, `Error`, custom classes) | Rejected (`state_not_serializable`). Store ISO strings or plain objects instead. |
-| Circular object or array references | Rejected (`state_not_serializable`). |
+| Plain objects (`{}` or `Object.create(null)`), arrays, `string`, `boolean`, finite `number`, `null` | Accepted. Non-circular DAG aliases to the same object are accepted. Top-level `undefined` is accepted for `void` step inputs/outputs. |
+| `undefined` object property values | Stripped during normalization (in partial state patches, `{ key: undefined }` deletes `key` from the draft). |
+| `undefined` array elements or sparse array holes | Rejected (`state_not_serializable` / `step_input_invalid` / `step_output_invalid`). |
+| `NaN`, `Infinity`, `-Infinity` | Rejected. |
+| `bigint`, `function`, `symbol` values or Symbol property keys | Rejected. |
+| Class instances (`Date`, `Map`, `Set`, `RegExp`, `URL`, `Error`, custom classes) | Rejected. Store ISO strings or plain objects instead. |
+| Circular object or array references | Rejected. |
 | Non-plain or array root state (`z.array(...)`) | Array root states (`z.array(...)`) are rejected at compile time by `defineWorkflow()`; non-plain root values are rejected at runtime (`state_not_serializable`). Root state must be a plain object. |
 | Own `"__proto__"` keys | Preserved via `Object.defineProperty` without mutating prototypes. |
 

@@ -63,6 +63,7 @@ import { orderWorkflow } from "./workflows/order.ts"
 const api = await PipeApi.open({
   workflows: [orderWorkflow],
   database: { postgresUrl: process.env.DATABASE_URL! },
+  uniqueExternalKey: "active",
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
 })
 
@@ -109,22 +110,22 @@ Rejected requests return `401` with `WWW-Authenticate: Bearer realm="pipes"` and
 
 ## Standard envelopes and routes
 
-Responses use `{ "data": ... }`, `{ "data": [...], "pagination": { "next": "<cursor>" | null } }`, or `{ "error": { "code", "message", "details"? } }`:
+Responses use `{ "data": ... }`, `{ "data": [...], "pagination": { "next": "<cursor>" | null } }`, or `{ "error": { "code", "message", "details"? } }`. Payloads are UI-ready out of the box: `GET /runs` and `GET /runs/:runId` return persisted `input`, `output`, and `state`; `GET /runs/:runId/steps` returns clean user `input` and `output` per attempt; `GET /runs/:runId/history` returns RFC-6902 state patches; and `GET /workflows` exposes typed workflow and step `meta`:
 
 | Method | Path (under `basePath`, default `/v1`) | Success status | Delegates to |
 | --- | --- | --- | --- |
 | `GET` | `/health` | `200` | Liveness probe (auth-exempt) |
 | `GET` | `/ready` | `200` (`503` if unhealthy) | Database + worker readiness probe (auth-exempt) |
-| `GET` | `/workflows` | `200` | `client.listWorkflows()` |
-| `GET` | `/workflows/:workflowId` | `200` | `client.getWorkflow(id)` |
-| `POST` | `/workflows/:workflowId/runs` | `201` (`200` on replay) | `client.trigger(id, body)` |
+| `GET` | `/workflows` | `200` | `client.listWorkflows()` (includes `meta` & counts) |
+| `GET` | `/workflows/:workflowId` | `200` | `client.getWorkflow(id)` (includes `meta` & `graph.steps[].meta`) |
+| `POST` | `/workflows/:workflowId/runs` | `201` (`200` on replay) | `client.trigger(id, { input?, state?, externalKey?, startAt? })` |
 | `GET` | `/runs` | `200` | `client.listRuns(filter, page)` |
 | `GET` | `/runs/:runId` | `200` | `client.getRun(runId)` |
-| `GET` | `/runs/:runId/steps` | `200` | `client.listSteps(runId, page)` |
+| `GET` | `/runs/:runId/steps` | `200` | `client.listSteps(runId, page)` (clean user `input`/`output`) |
 | `GET` | `/runs/:runId/history` | `200` | `client.listHistory(runId, page)` |
 | `POST` | `/runs/:runId/signal` | `200` | `client.signal(runId, ...)` |
 | `POST` | `/runs/:runId/cancel` | `200` | `client.cancel(runId)` |
-| `POST` | `/runs/:runId/retry` | `201` | `client.retry(runId, body)` |
+| `POST` | `/runs/:runId/retry` | `201` | `client.retry(runId, { startAt?, patch?, input?, note? })` |
 
 See [HTTP /v1 endpoints reference](/docs/reference/http-endpoints/) for exact headers, query parameters, JSON schemas, and status codes, and [PipeApi & adapters reference](/docs/reference/pipe-api/) for class options.
 

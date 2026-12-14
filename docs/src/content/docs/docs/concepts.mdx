@@ -54,13 +54,12 @@ declare module "@we-are-singular/pipes" {
 
 export const onboarding = defineWorkflow({
   id: "onboarding",
-  state: z.object({ email: z.string().email(), welcomed: z.boolean().default(false) }),
+  state: z.object({ welcomed: z.boolean().default(false) }),
   steps: ({ step }) => [
     step("welcome", {
-      run: async ({ state, ctx, done }) => {
-        await ctx.sendEmail(state.email, "Welcome aboard!")
-        return done({ welcomed: true })
-      },
+      input: z.object({ email: z.string().email() }),
+      run: ({ input, ctx }) => ctx.sendEmail(input.email, "Welcome aboard!"),
+      pipe: ({ done }) => done({ welcomed: true }),
     }),
   ],
 })
@@ -96,16 +95,16 @@ Pipes embeds no LLM clients, prompt templates, token schemas, or tool loops:
 
 ## Durable execution and replay contract
 
-When a run wakes from [`sleep()`](/docs/reference/directives/), receives a signal after [`waitFor()`](/docs/reference/directives/), or recovers after a crash, Pipes replays history without re-running committed work. Rely on three guarantees:
+When a run wakes from a `delayMs` sleep, receives a signal after [`waitFor()`](/docs/reference/directives/), or recovers after a crash, Pipes replays history without re-running committed work. Rely on three guarantees:
 
 1. **Completed steps are memoized.** Committed directives never re-execute on replay. Revisiting a step via [`goto()`](/docs/reference/directives/), calling [`retry()`](/docs/reference/directives/), or retrying an uncaught error starts a new tracked attempt.
-2. **`waitFor()` re-runs the current step from line 1.** When a signal wakes a parked step, Pipes invokes `run()` from the top with `signalName` and `signalData` set (or `timedOutSignal` set when `waitFor()` expires into `onTimeout: "retry"` or `{ goto }`). Gate pre-wait side effects on `state`, `signalName`, or `timedOutSignal` so they do not run twice.
+2. **`waitFor()` wakes directly into `pipe()` without re-running `run()`.** Because `waitFor()` is returned from `pipe` after `run` already completed and persisted its validated `output`, a signal wakeup (or `onTimeout: "retry"`) skips `run()`, preserves `input` and `output`, and enters `pipe()` with `signalName` and `signalData` (or `timedOutSignal`) set. Chained `waitFor()` calls keep preserving `input` and `output`.
 3. **Stale workers cannot overwrite newer state.** If a worker crashes after committing a transition, the next worker adopts it. If a slow worker loses its lease or a run is canceled mid-step, its late commit is discarded.
 
 Curious how replay, leases, and the OpenWorkflow bridge work under the hood? See [How Pipes works internally](/docs/extending/architecture/).
 
 <Aside type="caution" title="Keep external side effects idempotent">
-  Replay skips committed steps, but a crash *during* an external HTTP or database call—before commit—can re-run that attempt after lease expiry. Derive idempotency keys for external APIs from `runId`, `stepId`, `visit`, and `attempt` (or `externalKey`).
+  Replay skips committed steps, and `waitFor()` never re-runs `run()`, but a crash *during* an external HTTP or database call—before commit—can re-run that attempt after lease expiry. Derive idempotency keys for external APIs from `runId`, `stepId`, `visit`, and `attempt` (or `externalKey`).
 </Aside>
 
 ## Run lifecycle statuses
@@ -117,9 +116,9 @@ Every [`PipeRun`](/docs/reference/runs/#piperun) has one of seven [`RunStatus`](
 | `pending` | Active | Queued for a worker to claim. |
 | `running` | Active | Actively executing on a worker. |
 | `waiting` | Active | Parked on `waitFor(signal)` at 0 worker slots; `run.waiting` holds [`WaitInfo`](/docs/reference/runs/#piperun). |
-| `sleeping` | Active | Parked on `sleep()`, delayed `retry()`, backoff, or graceful shutdown pause at 0 worker slots. |
-| `completed` | Terminal | Finished via `done()` or `next()` on the final step. |
-| `failed` | Terminal | Stopped with an unrecoverable [`RunError`](/docs/reference/runs/#piperun). Eligible for [`client.retry()`](/docs/reference/pipe-client/). |
+| `sleeping` | Active | Parked on `delayMs` (`next`, `goto`, or `retry`), infrastructure retry backoff, or graceful shutdown pause at 0 worker slots. |
+| `completed` | Terminal | Finished via `done()` or `next()` on the final step, persisting final step output on `run.output`. |
+| `failed` | Terminal | Stopped via `fail()`, `NonRetriableError`, or exhausted retries with a persisted [`RunError`](/docs/reference/runs/#piperun). Eligible for [`client.retry()`](/docs/reference/pipe-client/). |
 | `canceled` | Terminal | Stopped by [`client.cancel()`](/docs/reference/pipe-client/). Eligible for `client.retry()`. |
 
 ## Where to go next
@@ -128,17 +127,17 @@ Every [`PipeRun`](/docs/reference/runs/#piperun) has one of seven [`RunStatus`](
   <LinkCard
     title="Workflows & state"
     href="/docs/workflows/"
-    description="Define workflows with compile-time goto() checking, immutable Immer JSON state, Standard Schema validation, and concurrencyKey."
+    description="Define workflows with structural state slices, linear A.output -> B.input & goto() checking, immutable Immer JSON state, and concurrencyKey."
   />
   <LinkCard
     title="Steps"
     href="/docs/steps/"
-    description="Write run() and decide() handlers, validate outputs, and configure static, per-step, or two-tier defineContext() dependencies."
+    description="Write strict run() and optional pipe() handlers, validate input/output, read history, and configure defineContext() dependencies."
   />
   <LinkCard
     title="Directives & loops"
     href="/docs/directives/"
-    description="Use next, done, goto, retry, waitFor, sleep, state patches, and bounded loops."
+    description="Use next, goto, retry (with delayMs), waitFor, done, fail, Immer patches, and bounded loops."
   />
   <LinkCard
     title="Deploying & operations"

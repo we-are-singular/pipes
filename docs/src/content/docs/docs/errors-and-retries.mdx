@@ -1,12 +1,12 @@
 ---
 title: Errors & retries
-description: Separate semantic retries from infrastructure backoff, classify PipeError and NonRetriableError, and understand every step failure code.
+description: Separate domain fail() directives, semantic retry() loops, infrastructure step.retryPolicy backoff, and NonRetriableError, and understand every step and client failure code.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 import RetryEscalationDiagram from "../../../components/docs/RetryEscalationDiagram.astro"
 
-Pipes separates business retries (work ran cleanly but missed criteria) from infrastructure retries (network timeouts, 503s, rate limits) into **two independent retry axes**.
+Pipes separates business retries (work ran cleanly but missed criteria) from infrastructure retries (network timeouts, 503s, rate limits) into **two independent retry axes**, and separates intentional domain failures (`fail()`) from thrown exceptions (`Error` and `NonRetriableError`).
 
 <RetryEscalationDiagram />
 
@@ -14,7 +14,7 @@ Pipes separates business retries (work ran cleanly but missed criteria) from inf
 
 | Dimension | Semantic retry ([`retry()`](/docs/reference/directives/)) | Infrastructure retry ([`step.retryPolicy`](/docs/reference/steps/)) |
 | --- | --- | --- |
-| **Triggered by** | Returning `retry({ patch?, note?, delayMs? })` | Uncaught error in `run()`, `decide()`, or `ctx`, or `step_timeout` |
+| **Triggered by** | Returning `retry({ input?, patch?, note?, delayMs? })` from `pipe()` | Uncaught error in `run()`, `pipe()`, or `ctx`, or `step_timeout` |
 | **Counter** | `attempt` (`1..maxAttempts`); resets `infraAttempt = 1` | `infraAttempt` (`1..retryPolicy.maximumAttempts`) |
 | **Default limit** | `3` (`DEFAULT_MAX_ATTEMPTS`) | `1` (`DEFAULT_STEP_RETRY_POLICY.maximumAttempts`, opt-in) |
 | **Delay** | Optional `delayMs` | Exponential backoff (`initialIntervalMs * backoffCoefficient ** (infraAttempt - 1)`, capped at `maximumIntervalMs`) |
@@ -24,7 +24,7 @@ Pipes separates business retries (work ran cleanly but missed criteria) from inf
 
 ### Semantic retries & exhaustion policies
 
-Use `retry()` when your step can record diagnostic feedback in state and try again:
+Use `retry()` from `pipe()` when `run()` returned a valid output that missed business criteria and you want to record diagnostic feedback in state and try again:
 
 ```ts
 const step = defineStep<TicketState>()
@@ -33,9 +33,9 @@ export const draft = step({
   id: "draft",
   maxAttempts: 3,
   onExhausted: { waitFor: "specialist_help", meta: { queue: "tier-2" } },
-  run: async ({ state, attempt, ctx, next, retry }) => {
-    const candidate = await ctx.generateDraft(state)
-    const missing = checkRequiredSections(candidate)
+  run: ({ state, ctx }) => ctx.generateDraft(state),
+  pipe: ({ output, attempt, next, retry }) => {
+    const missing = checkRequiredSections(output)
     if (missing.length > 0) {
       return retry({
         note: `Attempt ${attempt} missing sections: ${missing.join(", ")}`,
@@ -45,7 +45,7 @@ export const draft = step({
         delayMs: 500,
       })
     }
-    return next({ draft: candidate })
+    return next({ draft: output })
   },
 })
 ```
@@ -70,10 +70,8 @@ const fetchAccount = step({
     backoffCoefficient: 2, // default: 2
     maximumIntervalMs: 30_000, // default: 60_000ms
   },
-  run: async ({ state, ctx, signal, next }) => {
-    const account = await ctx.crm.getAccount(state.accountId, { signal })
-    return next({ accountTier: account.tier })
-  },
+  run: ({ state, ctx, signal }) => ctx.crm.getAccount(state.accountId, { signal }),
+  pipe: ({ output, next }) => next({ accountTier: output.tier }),
 })
 ```
 
@@ -83,54 +81,53 @@ Errors thrown while resolving [`defineContext()`](/docs/reference/context/) foll
   LLM calls, payments, and external mutations are expensive or non-idempotent. Defaulting `retryPolicy.maximumAttempts` to `1` prevents silent double-billing; opt in explicitly on idempotent steps.
 </Aside>
 
-## `PipeError` vs `NonRetriableError`
+## `fail()` vs. `NonRetriableError` vs. `PipeError`
 
-Pipes uses two error classes (documented in full in [Errors & error codes](/docs/reference/errors/)):
+Pipes gives you three clean failure primitives depending on where the failure happens:
 
+- **`fail(message, { code?, patch?, note? })` (directive from `pipe()`):** Preferred for intentional domain failures inside a step (policy rejections, declined payments, wait timeouts). Atomically commits `patch` and `note`, preserves the step's clean `output` on [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord), skips `retryPolicy`, and marks the run `failed` (default `code: "step_failed"`).
+- **[`NonRetriableError(message, { code?, status?, details?, cause? })`](/docs/reference/errors/):** Subclass of `PipeError` (default `code: "non_retriable"`), branded so [`isNonRetriableError(error)`](/docs/reference/errors/) works across bundle boundaries. Throw it inside helpers, `defineContext()` factories, or `run()` when an operation fails permanently and no state patch is needed; even when `retryPolicy.maximumAttempts > 1`, Pipes fails the run immediately on attempt 1.
 - **[`PipeError(message, { code, status?, details?, cause? })`](/docs/reference/errors/):** Standard error for definition, client, and HTTP API errors. Every error thrown by [`PipeClient`](/docs/reference/pipe-client/) (including [`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp)) is a `PipeError`.
-- **[`NonRetriableError(message, { code?, details?, cause? })`](/docs/reference/errors/):** Subclass of `PipeError` (default `code: "non_retriable"`), branded so [`isNonRetriableError(error)`](/docs/reference/errors/) works across bundle boundaries.
-
-Throw `NonRetriableError` for permanent failures (400 validation errors, declined cards, missing records). Even when `retryPolicy.maximumAttempts > 1`, Pipes fails the run immediately on attempt 1:
 
 ```ts
-import { NonRetriableError, isNonRetriableError } from "@we-are-singular/pipes"
-
 const charge = step({
   id: "charge",
   retryPolicy: { maximumAttempts: 4 },
-  run: async ({ state, ctx, next }) => {
-    try {
-      const res = await ctx.payments.charge(state.orderId)
-      if (res.status === 402) {
-        throw new NonRetriableError("Card declined", {
-          code: "card_declined",
-          details: { orderId: state.orderId },
-        })
-      }
-      return next({ chargeId: res.id })
-    } catch (error) {
-      if (isNonRetriableError(error)) throw error
-      throw error
+  // Transient 5xx/network errors thrown here retry via `retryPolicy`.
+  // Structured domain responses return to `pipe()` so we can patch state cleanly on decline.
+  run: ({ state, ctx, signal }) => ctx.payments.charge(state.orderId, { signal }),
+  pipe: ({ output, next, fail }) => {
+    if (output.status === "declined") {
+      return fail(`Card declined: ${output.reason}`, {
+        code: "payment_declined",
+        note: output.reason,
+        patch: { paymentStatus: "declined" },
+      })
     }
+    return next({ chargeId: output.id, paymentStatus: "paid" })
   },
 })
 ```
 
-### Step failure classification
+### Step & entry failure classification
 
 | Error code | Retryable via `retryPolicy`? | Cause |
 | --- | --- | --- |
-| `uncaught_error` | Yes | Unhandled `Error` in `run`, `decide`, or `ctx` |
+| `uncaught_error` | Yes | Unhandled `Error` in `run`, `pipe`, or `ctx` |
 | `step_timeout` | Yes | `step.timeoutMs` or `worker.stepTimeoutMs` exceeded |
+| `step_failed` (or custom) | No | `return fail(message, { code?, patch?, note? })` from `pipe()` |
 | `non_retriable` (or custom) | No | `throw new NonRetriableError(...)` |
+| `step_input_missing` | No | Step requires `input` (`step.input` schema) but received `undefined` (also HTTP `400` on `trigger()` / `retry()`) |
+| `step_input_invalid` | No | Incoming payload failed `step.input` schema or JSON serializability (also HTTP `400` on `trigger()` / `retry()`) |
+| `step_output_invalid` | No | `step.run()` return value failed `step.output` schema or JSON serializability |
 | `state_not_serializable` | No | Non-JSON value in state, patch, `waiting.meta`, or `metrics` |
 | `state_validation_failed` | No | Initial state, step patch, or signal patch failed `workflow.state` |
-| `output_validation_failed` | No | `step.run()` output failed `step.output` |
 | `signal_validation_failed` | No | Signal payload failed declarative `signals[name]` schema on resume |
-| `invalid_directive` | No | Invalid directive argument, unknown `goto` target, or non-directive return |
+| `invalid_directive` | No | Invalid directive argument, `delayMs`, unknown `goto` target, or non-directive return from `pipe()` |
 | `attempts_exhausted` | No | Semantic `retry()` exceeded `maxAttempts` with `onExhausted: "fail"` |
 | `cycle_limit_exceeded` | No | `maxVisits` or `maxTransitions` exceeded |
 | `wait_timeout` | No | `waitFor` expired with `onTimeout: "fail"` |
+| `external_key_conflict` | Client `409` | Overlapping active run for `(workflowId, externalKey)` under `uniqueExternalKey: "active"` |
 
 For all client, HTTP, and runtime `PipeError.code` values and status mappings, see [Errors & error codes](/docs/reference/errors/). For cooperative `AbortSignal` handling, durable `client.cancel()`, and recovering terminal runs with `client.retry()`, see [Cancellation & recovery](/docs/cancellation/).
 
@@ -148,6 +145,6 @@ For all client, HTTP, and runtime `PipeError.code` values and status mappings, s
   <LinkCard
     title="Testing workflows"
     href="/docs/testing/"
-    description="Verify retry loops, NonRetriableError, timeouts, and cancellation in Vitest."
+    description="Verify fail(), retry loops, NonRetriableError, timeouts, and cancellation in Vitest."
   />
 </CardGrid>

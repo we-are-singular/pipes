@@ -31,7 +31,7 @@ const server = new PipeServer({
   workflows: [orderWorkflow],
   ctx,
   database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
-  uniqueExternalKey: true,
+  uniqueExternalKey: "active",
   handleSignals: true,
   worker: {
     concurrency: 8,
@@ -119,7 +119,7 @@ See [`PipeServerOptions`](/docs/reference/pipe-server/) for validation rules and
 
 ## Context lifecycle (`defineContext`) and `[Symbol.asyncDispose]`
 
-`PipeServer` accepts a [`defineContext()`](/docs/reference/context/) definition (or raw `ctx` value) in three shapes, never holding per-step resources open across `waitFor()`/`sleep()` parks or memoized replays (see the [Context reference](/docs/reference/context/) for full signatures and disposal semantics):
+`PipeServer` accepts a [`defineContext()`](/docs/reference/context/) definition (or raw `ctx` value) in three shapes, never holding per-step resources open across `waitFor()` or `delayMs` sleep parks or memoized replays (see the [Context reference](/docs/reference/context/) for full signatures and disposal semantics):
 
 ```ts
 interface PipeCtxInfo {
@@ -137,7 +137,7 @@ interface PipeCtxInfo {
 - **Two-tier memoized closure (`defineContext(async () => { ...; return info => ({ ... }) })`):** The outer function runs **once per `PipeServer` start/stop lifecycle** (guarded by a singleflight promise; reading per-step properties like `signal` or `runId` in the outer setup throws `PipeError` with `code: "definition_error"`). The returned inner function runs per step attempt with per-step `[Symbol.asyncDispose]()`, and `server.stop()` resets the cached closure (awaiting `[Symbol.asyncDispose]()` if attached to the inner function itself).
 - **Automatic cleanup (top-level only):** Pipes checks and awaits `[Symbol.asyncDispose]()` **only on the top-level object** returned by `ctx`. Nested clients inside that object are not auto-disposed unless forwarded. Disposal errors log a warning without masking the step outcome.
 - **Factory errors:** Exceptions thrown while resolving `ctx` follow the step's `retryPolicy` and [`NonRetriableError`](/docs/reference/errors/) rules. Clean up partial resources inside `ctx` before throwing.
-- **Abort propagation:** `info.signal` (shared with `step.run`) aborts with [`PipeError`](/docs/reference/errors/) (`code: "run_aborted"`) on cancel, shutdown, or lease loss, or an `Error` on step timeout. **Never swallow abort errors** in `try/catch`.
+- **Abort propagation:** `info.signal` (shared with `step.run` and `step.pipe`) aborts with [`PipeError`](/docs/reference/errors/) (`code: "run_aborted"`) on cancel, shutdown, or lease loss, or an `Error` on step timeout. **Never swallow abort errors** in `try/catch`.
 
 ```ts
 const ctx = defineContext(() => {
@@ -153,7 +153,7 @@ const ctx = defineContext(() => {
 
 ## Safe rolling deploys and `workflow.version`
 
-`PipeServer` registers one active definition per `workflow.id`. When a run parked on [`waitFor()`](/docs/reference/directives/) or [`sleep()`](/docs/reference/directives/) wakes on a newly deployed worker, it executes against the newly registered definition:
+`PipeServer` registers one active definition per `workflow.id`. When a run parked on [`waitFor()`](/docs/reference/directives/) or a `delayMs` sleep (`next`/`goto`/`retry`) wakes on a newly deployed worker, it executes against the newly registered definition:
 
 - **Keep state schemas additive:** Make new state fields optional or backed by `.default(...)` so persisted JSON state from earlier deploys validates cleanly on resume.
 - **Preserve step IDs and signal names:** Keep existing step IDs and wait signal names intact until all parked runs using them complete or cancel.

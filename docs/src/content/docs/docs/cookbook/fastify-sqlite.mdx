@@ -32,9 +32,9 @@ Walkthrough of [`examples/fastify-sqlite`](https://github.com/we-are-singular/pi
 ## Goal
 
 - Register the per-step claim context project-wide with [`defineContext()`](/docs/reference/context/) and `PipeRegister` in `src/server.ts`, forwarding nested gateway cleanup via `[Symbol.asyncDispose]`.
-- Define the `Claim` workflow, `signals: { manager_decision: Decision }`, and per-employee [`concurrencyKey`](/docs/reference/workflows/) in one file (`src/workflows/claim.ts`) with [`defineWorkflow()`](/docs/reference/workflows/).
-- Combine auto-approval shortcuts ([`goto("pay")`](/docs/reference/directives/)), human waits ([`waitFor("manager_decision")`](/docs/reference/directives/)), Immer draft patches, bounded payment [`retry()`](/docs/reference/directives/) (`maxAttempts: 3` -> `onExhausted: { waitFor: "payment_resumed" }`), and [`NonRetriableError`](/docs/reference/errors/) failures.
-- Strip derived fields on `POST /claims` (`Claim.omit(...)`), validate decisions at the HTTP edge for `400` responses, map [`PipeError`](/docs/reference/errors/) to HTTP error envelopes, and mount [`pipesFastifyPlugin`](/docs/adapters/fastify/) alongside domain routes.
+- Separate primer `ClaimSubmission` `input` from mutable `Claim` `state`, declare linear step `input`/`output` schemas (`ClaimSubmission -> ScreeningResult -> PaymentOrder -> PaymentAttempt -> NotificationReceipt`), and configure `signals: { manager_decision: Decision }` and per-employee [`concurrencyKey`](/docs/reference/workflows/) in `src/workflows/claim.ts`.
+- Combine compile-time-checked auto-approval shortcuts ([`goto("pay", { input })`](/docs/reference/directives/)), direct-to-`pipe` human waits ([`waitFor("manager_decision")`](/docs/reference/directives/)), Immer draft patches, bounded payment [`retry()`](/docs/reference/directives/) (`maxAttempts: 3` -> `onExhausted: { waitFor: "payment_resumed" }`), and atomic [`fail()`](/docs/reference/directives/) rejections.
+- Validate `ClaimSubmission` on `POST /claims` (passing `input` and only `{ employeeId }` as initial `state`), validate decisions at the HTTP edge for `400` responses, map [`PipeError`](/docs/reference/errors/) to HTTP error envelopes, and mount [`pipesFastifyPlugin`](/docs/adapters/fastify/) alongside domain routes.
 
 ## Prerequisites
 
@@ -47,9 +47,11 @@ Walkthrough of [`examples/fastify-sqlite`](https://github.com/we-are-singular/pi
 ### 1. Expense-claim workflow (`src/workflows/claim.ts`)
 
 ```ts title="src/workflows/claim.ts"
-import { defineWorkflow, NonRetriableError } from "@we-are-singular/pipes"
+import { defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 import { PaymentDeclined } from "../adapters/gateway.js"
+
+const AUTO_APPROVE_LIMIT_CENTS = 200_00
 
 /** Payload for `waitFor("manager_decision")` and `POST /claims/:id/decisions`. */
 export const Decision = z.object({
@@ -58,20 +60,58 @@ export const Decision = z.object({
   note: z.string().optional(),
 })
 
-export const Claim = z.object({
+export type Decision = z.infer<typeof Decision>
+
+/** Immutable primer `input` submitted when creating a claim (`POST /claims` -> `screen.input`). */
+export const ClaimSubmission = z.object({
   id: z.string(),
   employeeId: z.string(),
   employeeEmail: z.string(),
   amountCents: z.number().int().positive(),
   purpose: z.string().min(3, "Say what the claim was for."),
-  status: z.enum(["screening", "awaiting_approval", "approved", "rejected", "paid"]).default("screening"),
+})
+
+export type ClaimSubmission = z.infer<typeof ClaimSubmission>
+
+/** Output of `screen` handed linearly into `approve.input`. */
+export const ScreeningResult = z.object({
+  claim: ClaimSubmission,
+  needsManager: z.boolean(),
+  policyViolation: z.string().nullable(),
+})
+
+/** Approved payment order handed from `approve.output` (or `screen`'s `goto`) into `pay.input`. */
+export const PaymentOrder = z.object({
+  claim: ClaimSubmission,
+  summary: z.string(),
+})
+
+/** Structured result of one payment attempt, handed linearly from `pay.output` into `notify.input`. */
+export const PaymentAttempt = z.object({
+  claim: ClaimSubmission,
+  receiptId: z.string().nullable(),
+  outcome: z.enum(["paid", "declined", "transient_error"]),
+  reason: z.string().optional(),
+})
+
+/** Final workflow output produced by `notify` and persisted on `PipeRun.output`. */
+export const NotificationReceipt = z.object({
+  claimId: z.string(),
+  recipient: z.string(),
+  receiptId: z.string().nullable(),
+  status: z.string(),
+})
+
+/** Mutable workflow state: tracks employee lock key and derived lifecycle fields. */
+export const Claim = z.object({
+  employeeId: z.string(),
+  status: z.enum(["screening", "awaiting_approval", "approved", "rejected", "declined", "paid"]).default("screening"),
   decisions: z.array(Decision).default([]),
   paymentAttempts: z.number().int().nonnegative().default(0),
+  receiptId: z.string().optional(),
 })
 
 export type Claim = z.infer<typeof Claim>
-
-const AUTO_APPROVE_LIMIT_CENTS = 200_00
 
 export const claimWorkflow = defineWorkflow({
   id: "expense-claim",
@@ -82,25 +122,53 @@ export const claimWorkflow = defineWorkflow({
   maxTransitions: 20,
   steps: ({ step }) => [
     step("screen", {
-      run: ({ state }) => {
-        if (state.employeeEmail.endsWith("@payroll.test")) {
-          throw new NonRetriableError("Employees are paid through payroll, not expenses.", { code: "not_payable" })
+      input: ClaimSubmission,
+      output: ScreeningResult,
+      run: ({ input }) => ({
+        claim: input,
+        needsManager: input.amountCents > AUTO_APPROVE_LIMIT_CENTS,
+        policyViolation: input.employeeEmail.endsWith("@payroll.test")
+          ? "Employees are paid through payroll, not expenses."
+          : null,
+      }),
+      pipe: ({ output, next, goto, fail }) => {
+        if (output.policyViolation) {
+          // Commit the terminal rejection status and fail immediately; `output` stays on the attempt record.
+          return fail(output.policyViolation, {
+            code: "not_payable",
+            patch: { status: "rejected" },
+            note: "Rejected by payroll policy",
+          })
         }
-        return { needsManager: state.amountCents > AUTO_APPROVE_LIMIT_CENTS }
-      },
-      decide: ({ output, next, goto }) => {
         if (output.needsManager) return next({ status: "awaiting_approval" })
+        // Small enough to pay as asked: jump straight to `pay` with a compile-time checked `PaymentOrder`.
         return goto("pay", {
+          input: { claim: output.claim, summary: "Auto-approved within policy limit" },
           note: "Within the automatic limit",
           patch: { status: "approved", decisions: [{ by: "policy", approved: true }] },
         })
       },
     }),
     step("approve", {
-      run: ({ signalName, signalData, waitFor, next, done, logger }) => {
+      input: ScreeningResult,
+      output: PaymentOrder,
+      run: ({ input, recordMetrics }) => {
+        // Executes once before `pipe` parks on `waitFor("manager_decision")`. Waking with a signal
+        // re-enters `pipe` directly with this saved `output` instead of re-running `run`.
+        recordMetrics({ counters: { approvalRequests: 1 } })
+        const dollars = (input.claim.amountCents / 100).toFixed(2)
+        return {
+          claim: input.claim,
+          summary: `$${dollars} for "${input.claim.purpose}"`,
+        }
+      },
+      pipe: ({ output, signalName, signalData, waitFor, next, done, logger }) => {
         if (signalName !== "manager_decision") {
           // Uses the default 14-day wait timeout ("fail"). Pass `{ timeoutMs, onTimeout }` for SLA reminders or escalation.
-          return waitFor("manager_decision", { patch: { status: "awaiting_approval" } })
+          return waitFor("manager_decision", {
+            patch: { status: "awaiting_approval" },
+            meta: { summary: output.summary },
+          })
         }
         const decision = Decision.parse(signalData)
         logger.info("Manager decided", { by: decision.by, approved: decision.approved })
@@ -121,41 +189,87 @@ export const claimWorkflow = defineWorkflow({
       },
     }),
     step("pay", {
+      input: PaymentOrder,
+      output: PaymentAttempt,
       maxAttempts: 3,
       onExhausted: { waitFor: "payment_resumed" },
-      run: async ({ state, ctx, attempt, signalName, signal, next, retry, recordMetrics, logger }) => {
-        if (signalName === "payment_resumed") logger.info("Trying the payment again after a nudge")
+      run: async ({ input, ctx, signal, recordMetrics }) => {
         const startedAt = performance.now()
         try {
-          const receipt = await ctx.payments.send({ reference: state.id, amountCents: state.amountCents }, { signal })
+          const receipt = await ctx.payments.send(
+            { reference: input.claim.id, amountCents: input.claim.amountCents },
+            { signal }
+          )
           recordMetrics({
-            counters: { centsPaid: state.amountCents, payments: 1 },
+            counters: { centsPaid: input.claim.amountCents, payments: 1 },
             spans: [{ name: "payments.send", durationMs: Math.round(performance.now() - startedAt) }],
             meta: { receiptId: receipt.receiptId },
           })
-          return next(draft => {
-            draft.status = "paid"
-            draft.paymentAttempts += 1
-          })
+          return { claim: input.claim, receiptId: receipt.receiptId, outcome: "paid" as const }
         } catch (error) {
+          // Let cancel/shutdown/timeout aborts propagate to Pipes instead of classifying them as payment blips.
+          if (signal.aborted) throw error
           if (error instanceof PaymentDeclined) {
-            throw new NonRetriableError(`Payment declined: ${error.message}`, { code: "payment_declined" })
+            return {
+              claim: input.claim,
+              receiptId: null,
+              outcome: "declined" as const,
+              reason: error.message,
+            }
           }
+          return {
+            claim: input.claim,
+            receiptId: null,
+            outcome: "transient_error" as const,
+            reason: error instanceof Error ? error.message : String(error),
+          }
+        }
+      },
+      pipe: ({ output, attempt, signalName, next, retry, fail, logger }) => {
+        if (signalName === "payment_resumed") {
+          logger.info("Trying the payment again after a nudge")
+          return retry({ note: "Retrying payment after manual resume" })
+        }
+        if (output.outcome === "declined") {
+          // Commit the declined state and attempt count atomically while failing the run immediately.
+          return fail(`Payment declined: ${output.reason ?? "declined"}`, {
+            code: "payment_declined",
+            note: output.reason,
+            patch: draft => {
+              draft.status = "declined"
+              draft.paymentAttempts += 1
+            },
+          })
+        }
+        if (output.outcome === "transient_error") {
           return retry({
-            note: `Payment attempt ${attempt} failed: ${error instanceof Error ? error.message : String(error)}`,
+            note: `Payment attempt ${attempt} failed: ${output.reason ?? "transient error"}`,
             delayMs: 1_000,
             patch: draft => {
               draft.paymentAttempts += 1
             },
           })
         }
+        return next(draft => {
+          draft.status = "paid"
+          draft.paymentAttempts += 1
+          draft.receiptId = output.receiptId ?? undefined
+        })
       },
     }),
     step("notify", {
-      run: async ({ state, ctx, next }) => {
-        const amount = (state.amountCents / 100).toFixed(2)
-        await ctx.notify(state.employeeEmail, `Claim ${state.id} is ${state.status}: $${amount}.`)
-        return next()
+      input: PaymentAttempt,
+      output: NotificationReceipt,
+      // Omitting `pipe` defaults to `next()`, completing the run and persisting this return value as `run.output`.
+      run: async ({ input, state, ctx }) => {
+        const amount = (input.claim.amountCents / 100).toFixed(2)
+        await ctx.notify(input.claim.employeeEmail, `Claim ${input.claim.id} is ${state.status}: $${amount}.`)
+        return {
+          claimId: input.claim.id,
+          recipient: input.claim.employeeEmail,
+          receiptId: input.receiptId,
+          status: state.status,
+        }
       },
     }),
   ],
@@ -179,7 +293,7 @@ import {
 } from "@we-are-singular/pipes"
 import { pipesFastifyPlugin } from "@we-are-singular/pipes/http/fastify"
 import { PaymentGateway } from "./adapters/gateway.js"
-import { Claim, claimWorkflow, Decision } from "./workflows/claim.js"
+import { ClaimSubmission, claimWorkflow, Decision } from "./workflows/claim.js"
 
 export type NotifyFn = (email: string, message: string) => Promise<void>
 
@@ -221,9 +335,6 @@ export interface ExpenseApp {
   close(): Promise<void>
 }
 
-/** Input fields a caller may submit; derived workflow fields cannot be spoofed by clients. */
-const ClaimInput = Claim.omit({ status: true, decisions: true, paymentAttempts: true })
-
 function sendPipeError(reply: FastifyReply, error: unknown): FastifyReply {
   if (error instanceof PipeError) {
     return reply.code(error.status ?? 500).send({ error: { code: error.code, message: error.message } })
@@ -253,13 +364,15 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
 
   try {
     app.post("/claims", async (request, reply) => {
-      const parsed = ClaimInput.safeParse(request.body)
+      // `ClaimSubmission` holds only caller-supplied fields; derived workflow state lives separately on `Claim`.
+      const parsed = ClaimSubmission.safeParse(request.body)
       if (!parsed.success) {
         return reply.code(400).send({ error: { code: "invalid_claim", message: parsed.error.issues[0]?.message } })
       }
       try {
         const { run, created } = await client.trigger(claimWorkflow.id, {
-          state: parsed.data,
+          input: parsed.data,
+          state: { employeeId: parsed.data.employeeId },
           externalKey: parsed.data.id,
           idempotencyKey: `claim:${parsed.data.id}`,
         })
@@ -274,7 +387,7 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
       if (!run) {
         return reply.code(404).send({ error: { code: "claim_not_found", message: `No claim "${request.params.id}".` } })
       }
-      return reply.send(run.state)
+      return reply.send({ ...(run.input ?? {}), ...run.state, output: run.output })
     })
 
     app.post<IdParams>("/claims/:id/decisions", async (request, reply) => {
@@ -371,12 +484,13 @@ Run `npm run smoke` to verify every path over HTTP and [`PipeClient.http()`](/do
 
 ```text
 ok  the control plane wants the bearer token; /health does not
-ok  a large claim waited for a manager, then was paid
+ok  a large claim waited for a manager (`run` ran once), then was paid with clean ledger payloads
 ok  a small claim skipped the approval step, ignored spoofed fields, and mapped PipeError
-ok  a decision sent before the run parked was delivered once it did
+ok  a payroll policy violation committed its state patch atomically via fail()
+ok  a decision sent immediately after creation was delivered without race loss
 ok  a rejected claim completed without paying
 ok  two failed payments were retried, then the third went through
-ok  a declined payment failed the run at once; a retry is a new, linked run
+ok  a declined payment failed atomically via fail(); retry replayed pay's last input
 ok  a canceled claim was retried and then paid
 ok  claims of one employee took turns while another employee's went ahead
 ok  the eight paid claims were announced; every payment session was closed
@@ -385,16 +499,16 @@ ok  the eight paid claims were announced; every payment session was closed
 ## Key takeaways
 
 <Steps>
-1. **Two layers of signal validation.** `POST /claims/:id/decisions` validates bodies with `Decision.safeParse(request.body)` at the HTTP edge for crisp `400` responses before calling [`client.signal()`](/docs/reference/pipe-client/). Declaring `signals: { manager_decision: Decision }` adds a second guard inside the worker on resume: invalid payloads posted directly to [`/pipes/v1/runs/:id/signal`](/docs/reference/http-endpoints/) fail the run terminally with [`signal_validation_failed`](/docs/reference/errors/).
-2. **In-process routes plus HTTP control plane.** Domain routes call `server.client` directly with zero network hop, while [`server.api({ auth })`](/docs/reference/pipe-api/) mounted via `pipesFastifyPlugin` exposes `/pipes/v1/*` for admin tools, cron jobs, or remote `PipeClient.http()` callers.
-3. **Race-free early decisions.** If a decision arrives before `approve` parks, `client.signal()` buffers it durably and returns a [`SignalReceipt`](/docs/reference/pipe-client/) with `{ status: "pending", delivered: false }` (mapped to HTTP `202`). When `approve` hits `waitFor("manager_decision")`, Pipes drains the buffered signal immediately.
-4. **Per-employee serialization and ordered shutdown.** `concurrencyKey: state => state.employeeId` serializes active claims per employee and releases the lock while parked on `waitFor`. `expense.close()` closes Fastify before calling [`server.stop()`](/docs/reference/pipe-server/) so no new requests arrive while active steps drain.
+1. **Clean `run`/`pipe` split and direct `waitFor()` wakeups.** `approve.run()` runs once to compute `PaymentOrder` and record `approvalRequests: 1`. When `manager_decision` arrives, Pipes wakes directly into `approve.pipe()` with the saved `output` without re-running `run()`. Returning [`fail()`](/docs/reference/directives/) from `screen.pipe()` or `pay.pipe()` commits the state patch atomically while keeping `output` on the attempt ledger.
+2. **UI-ready `PipeRun` and `StepAttemptRecord` payloads.** `GET /pipes/v1/runs/:id` exposes immutable `run.input` (`ClaimSubmission`) and final `run.output` (`NotificationReceipt`), while `GET /pipes/v1/runs/:id/steps` returns clean user `input` and `output` per attempt without leaking internal crash-adoption fields.
+3. **Two layers of signal validation and race-free early decisions.** `POST /claims/:id/decisions` validates bodies with `Decision.safeParse(request.body)` at the HTTP edge for crisp `400` responses before calling [`client.signal()`](/docs/reference/pipe-client/), while `signals: { manager_decision: Decision }` guards the worker on resume. If a decision arrives before `approve` parks, Pipes buffers it durably and drains it immediately on `waitFor()`.
+4. **In-process routes, per-employee serialization, and ordered shutdown.** Domain routes call `server.client` with zero network hop, [`server.api({ auth })`](/docs/reference/pipe-api/) serves `/pipes/v1/*` via `pipesFastifyPlugin`, `concurrencyKey: state => state.employeeId` serializes active claims per employee (releasing while parked), and `expense.close()` closes Fastify before draining `server.stop()`.
 </Steps>
 
 ## Failure and security notes
 
-- **Preventing state spoofing.** `POST /claims` parses input with `Claim.omit({ status: true, decisions: true, paymentAttempts: true })` so callers cannot forge workflow progress or prior decisions.
-- **Unique business keys vs. newest-first lookup.** `runOf(id)` queries [`listRuns({ workflowId: "expense-claim", externalKey: id })`](/docs/reference/pipe-client/), which returns newest-first so retried runs (`retriedFromRunId`) become the active target automatically. `POST /claims` deduplicates via `idempotencyKey: "claim:" + id`; if other callers trigger without the same key, enable [`uniqueExternalKey: true`](/docs/reference/pipe-server/) on `PipeServer` to enforce one initial run per claim ID while still allowing `client.retry()`.
+- **Preventing state spoofing.** `POST /claims` parses `ClaimSubmission` as `input` and passes only `{ employeeId: parsed.data.employeeId }` as initial `state`, so callers cannot forge `status`, `decisions`, or `paymentAttempts`.
+- **Unique business keys vs. newest-first lookup.** `runOf(id)` queries [`listRuns({ workflowId: "expense-claim", externalKey: id })`](/docs/reference/pipe-client/), which returns newest-first so retried runs (`retriedFromRunId`) become the active target automatically. `POST /claims` deduplicates via `idempotencyKey: "claim:" + id`; if other callers trigger without the same key, set [`uniqueExternalKey: true`](/docs/reference/pipe-server/) (one initial run per key) or `uniqueExternalKey: "active"` (no overlapping active runs) on `PipeServer`.
 - **Authenticate domain routes.** `pipesFastifyPlugin` enforces bearer auth on `/pipes/v1/*` (exempting `/health` and `/ready`), while `/claims` routes omit end-user auth for brevity. Add user/manager authz before production.
 - **SQLite single-process limit.** WAL SQLite supports one Node process per file. Move to PostgreSQL for multiple replicas or split API/worker processes — see [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/).
 

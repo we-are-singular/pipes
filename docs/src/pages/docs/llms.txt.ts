@@ -17,6 +17,7 @@ export async function GET({ site }: APIContext): Promise<Response> {
     `# ${siteMeta.name} — complete documentation`,
     "",
     "This file concatenates every published Pipes documentation page for language models, coding agents, search tools, and offline reference.",
+    "Core model: steps separate pure work (`run`: validated `input` + frozen `state` + `history` -> validated `output`) from state mutation and routing (optional `pipe`, defaulting to `next()`, returning one of 6 directives: `next`, `goto`, `retry` with `delayMs`, `waitFor` resuming directly into `pipe`, `done`, or `fail`).",
     `For the concise project overview, see ${new URL(withBase("llms.txt"), canonicalSite).href}.`,
     `For the navigable documentation website, see ${new URL(withBase("docs/"), canonicalSite).href}.`,
     `Package: \`${siteMeta.packageName}\` (ESM-only, Node.js 26+, MIT licensed).`,

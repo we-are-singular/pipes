@@ -1,11 +1,11 @@
 ---
 title: HTTP /v1 endpoints
-description: Reference for all 12 Pipes HTTP control-plane routes, headers, query parameters, JSON request/response envelopes, and status codes.
+description: Reference for all 12 Pipes HTTP control-plane routes, headers, query parameters, v0.3 JSON request/response payloads, and status codes.
 ---
 
 All 12 routes below are mounted relative to [`PipeApi.basePath`](/docs/reference/pipe-api/#option-interfaces) (default `/v1`) and map one-to-one onto [`PipeClient`](/docs/reference/pipe-client/) methods. Unless auth-exempt (`GET`/`HEAD` `/health` and `/ready`), every endpoint enforces [`PipeAuth`](/docs/reference/pipe-api/#authentication-pipeauth) and request guards, so any protected route can return [`401 unauthorized`](/docs/reference/errors/#http-and-request-guard-errors), [`413 payload_too_large`](/docs/reference/errors/#http-and-request-guard-errors), [`415 unsupported_media_type`](/docs/reference/errors/#http-and-request-guard-errors), or [`500 internal_error`](/docs/reference/errors/#http-and-request-guard-errors).
 
-From TypeScript services, prefer [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) for typed calls and automatic error reconstruction; use these raw routes for non-TypeScript callers, curl debugging, health probes, and webhook integrations.
+From TypeScript services, prefer [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) for typed calls and automatic error reconstruction; use these raw routes for non-TypeScript callers, admin UIs, curl debugging, health probes, and webhook integrations.
 
 ## Route overview
 
@@ -13,8 +13,8 @@ From TypeScript services, prefer [`PipeClient.http<WorkerServer>()`](/docs/refer
 | --- | --- | --- | --- |
 | 1 | [`GET /health`](#1-get-health) | Exempt | `{ status: "ok" }` |
 | 2 | [`GET /ready`](#2-get-ready) | Exempt | `{ status: "ready", worker }` (`200`) / `{ status: "unavailable" }` (`503`) |
-| 3 | [`GET /workflows`](#3-get-workflows) | Required | `{ data:` [`WorkflowInfo[]`](/docs/reference/pipe-client/#workflow-inspection-types)` }` |
-| 4 | [`GET /workflows/:workflowId`](#4-get-workflowsworkflowid) | Required | `{ data:` [`WorkflowDetail`](/docs/reference/pipe-client/#workflow-inspection-types)` }` |
+| 3 | [`GET /workflows`](#3-get-workflows) | Required | `{ data:` [`WorkflowInfo[]`](/docs/reference/runs/#workflowinfo-workflowdetail-and-workflowgraphnode)` }` |
+| 4 | [`GET /workflows/:workflowId`](#4-get-workflowsworkflowid) | Required | `{ data:` [`WorkflowDetail`](/docs/reference/runs/#workflowinfo-workflowdetail-and-workflowgraphnode)` }` |
 | 5 | [`POST /workflows/:workflowId/runs`](#5-post-workflowsworkflowidruns) | Required | `{ data:` [`PipeRun`](/docs/reference/runs/#piperun)` }` (`201` / `200`) |
 | 6 | [`GET /runs`](#6-get-runs) | Required | [`Page<PipeRun>`](/docs/reference/runs/#pagination-and-filtering) |
 | 7 | [`GET /runs/:runId`](#7-get-runsrunid) | Required | `{ data:` [`PipeRun`](/docs/reference/runs/#piperun)` }` |
@@ -53,31 +53,103 @@ curl -s http://127.0.0.1:3000/v1/ready
 
 ## 3. `GET /workflows`
 
-Lists all workflows registered on this server or API pod, including their ordered step IDs and serializable [`WorkflowGraph`](/docs/reference/workflows/#workflowgraph) for admin dashboards and graph visualizers.
+Lists all workflows registered on this server or API pod, including their ordered step IDs, typed workflow `meta`, and serializable [`WorkflowGraph`](/docs/reference/workflows/#workflowgraph) with per-step `graph.steps[].meta` for admin dashboards and graph visualizers.
 
 ```bash
 curl -s http://127.0.0.1:3000/v1/workflows \
   -H "Authorization: Bearer $PIPES_TOKEN"
 ```
 
+```json
+{
+  "data": [
+    {
+      "id": "support-triage",
+      "version": "1",
+      "maxTransitions": 25,
+      "steps": ["intake", "draft", "send"],
+      "meta": { "team": "support", "slaMinutes": 30 },
+      "graph": {
+        "id": "support-triage",
+        "version": "1",
+        "maxTransitions": 25,
+        "meta": { "team": "support", "slaMinutes": 30 },
+        "steps": [
+          { "id": "intake", "index": 0, "label": "Intake ticket", "meta": { "category": "io" } },
+          { "id": "draft", "index": 1, "label": "Draft reply", "meta": { "category": "ai" }, "maxAttempts": 3 },
+          { "id": "send", "index": 2, "label": "Send reply", "meta": { "category": "human" } }
+        ],
+        "edges": [
+          { "from": "intake", "to": "draft", "kind": "next" },
+          { "from": "draft", "to": "send", "kind": "next" }
+        ]
+      }
+    }
+  ]
+}
+```
+
 - **Status:** `200`.
-- **Response:** `{ "data": WorkflowInfo[] }` — each item includes `id`, `version`, `maxTransitions`, `steps`, `graph`, and optional `meta` (see [`WorkflowInfo`](/docs/reference/pipe-client/#workflow-inspection-types)).
+- **Response:** `{ "data": WorkflowInfo[] }` (see [`WorkflowInfo`](/docs/reference/runs/#workflowinfo-workflowdetail-and-workflowgraphnode)).
 
 ## 4. `GET /workflows/:workflowId`
 
-Fetches one workflow's static metadata alongside live run counts grouped by status and active `currentStep` (most crowded step first). Use this route to power queue-depth dashboards and operational alerts.
+Fetches one workflow's static metadata and graph alongside live run counts grouped by status and active `currentStep` (most crowded step first).
 
 ```bash
 curl -s http://127.0.0.1:3000/v1/workflows/support-triage \
   -H "Authorization: Bearer $PIPES_TOKEN"
 ```
 
+```json
+{
+  "data": {
+    "id": "support-triage",
+    "version": "1",
+    "maxTransitions": 25,
+    "steps": ["intake", "draft", "send"],
+    "meta": { "team": "support", "slaMinutes": 30 },
+    "graph": {
+      "id": "support-triage",
+      "version": "1",
+      "maxTransitions": 25,
+      "meta": { "team": "support", "slaMinutes": 30 },
+      "steps": [
+        { "id": "intake", "index": 0, "label": "Intake ticket", "meta": { "category": "io" } },
+        { "id": "draft", "index": 1, "label": "Draft reply", "meta": { "category": "ai" }, "maxAttempts": 3 },
+        { "id": "send", "index": 2, "label": "Send reply", "meta": { "category": "human" } }
+      ],
+      "edges": [
+        { "from": "intake", "to": "draft", "kind": "next" },
+        { "from": "draft", "to": "send", "kind": "next" }
+      ]
+    },
+    "counts": {
+      "status": {
+        "pending": 1,
+        "running": 2,
+        "waiting": 4,
+        "sleeping": 0,
+        "completed": 120,
+        "failed": 1,
+        "canceled": 0
+      },
+      "steps": [
+        { "step": "send", "count": 4 },
+        { "step": "draft", "count": 2 },
+        { "step": "intake", "count": 1 }
+      ]
+    }
+  }
+}
+```
+
 - **Status:** `200`, `404` ([`workflow_not_found`](/docs/reference/errors/#client-and-control-plane-errors)).
-- **Response:** `{ "data": WorkflowDetail }` — [`WorkflowInfo`](/docs/reference/pipe-client/#workflow-inspection-types) plus `counts: { status: Record<RunStatus, number>, steps: { step, count }[] }`.
+- **Response:** `{ "data": WorkflowDetail }`.
 
 ## 5. `POST /workflows/:workflowId/runs`
 
-Validates initial `state` against the workflow's Standard Schema and creates a new durable run. Supplying `Idempotency-Key` makes retries from upstream webhooks or gateways safe: an identical replay returns HTTP `200` with the existing run instead of creating a duplicate.
+Validates primer `input` against the entry step's `input` schema (when declared) and optional `state` against `workflow.state` (defaulting omitted `state` to `{}`), then creates a new durable run. Supplying `Idempotency-Key` makes retries from upstream webhooks or gateways safe: an identical replay returns HTTP `200` with the existing run instead of creating a duplicate.
 
 ```bash
 curl -s -X POST http://127.0.0.1:3000/v1/workflows/support-triage/runs \
@@ -85,31 +157,63 @@ curl -s -X POST http://127.0.0.1:3000/v1/workflows/support-triage/runs \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: ticket-t-1" \
   -d '{
+    "input": { "subject": "Billing discrepancy", "body": "Charged twice" },
     "state": { "ticketId": "t-1" },
     "externalKey": "ticket:t-1",
     "startAt": "intake"
   }'
 ```
 
-- **Headers:** `Content-Type: application/json`; optional `Idempotency-Key` (takes precedence over `body.idempotencyKey`; empty `""` is treated as `null`).
+- **Headers:** `Content-Type: application/json` (when body is non-empty); optional `Idempotency-Key` (takes precedence over `body.idempotencyKey`; empty `""` is treated as `null`).
 - **Request fields:**
-  - `state` *(required)*: JSON object validated against `workflow.state`.
+  - `input` *(optional, required when the entry step declares a required `input` schema)*: JSON value validated eagerly against `steps[startAt ?? 0].input`.
+  - `state` *(optional when `{}` satisfies `workflow.state`)*: plain JSON object validated against `workflow.state`. Explicit `null` or non-object values fail with `400 invalid_request`.
   - `externalKey`, `startAt`, `idempotencyKey` *(optional)*: strings or `null`.
 - **Status:**
   - `201` — new run created (`{ "data": PipeRun }`).
   - `200` — existing run returned for matching `idempotencyKey` (`{ "data": PipeRun }`).
-  - `400` — [`invalid_request`](/docs/reference/errors/#http-and-request-guard-errors), [`state_validation_failed`](/docs/reference/errors/#step-and-run-execution-errors), [`state_not_serializable`](/docs/reference/errors/#step-and-run-execution-errors).
+  - `400` — [`invalid_request`](/docs/reference/errors/#http-and-request-guard-errors), [`step_input_missing`](/docs/reference/errors/#step-and-run-execution-errors), [`step_input_invalid`](/docs/reference/errors/#step-and-run-execution-errors), [`state_validation_failed`](/docs/reference/errors/#step-and-run-execution-errors), [`state_not_serializable`](/docs/reference/errors/#step-and-run-execution-errors).
   - `404` — [`workflow_not_found`](/docs/reference/errors/#client-and-control-plane-errors).
-  - `409` — [`idempotency_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (key reused with different canonical `state`, `startAt`, or `externalKey`), [`duplicate_external_key`](/docs/reference/errors/#client-and-control-plane-errors) (when `uniqueExternalKey: true`).
-- **Response:** `{ "data": PipeRun }` — see [`PipeRun`](/docs/reference/runs/#piperun) for the full snapshot schema.
+  - `409` — [`idempotency_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (key reused with different canonical `state`, `input`, `startAt`, or `externalKey`), [`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (overlapping active run under `uniqueExternalKey: "active"`), [`duplicate_external_key`](/docs/reference/errors/#client-and-control-plane-errors) (duplicate non-retried run under `uniqueExternalKey: true`).
+- **Response:** `{ "data": PipeRun }` — see [`GET /runs/:runId`](#7-get-runsrunid) for the full `PipeRun` JSON shape.
 
 ## 6. `GET /runs`
 
 Queries runs newest first (`createdAt DESC, id DESC`) using stable keyset cursor pagination. Combine query filters to find runs waiting on human action, failed runs for a workflow, or runs correlated by `externalKey`.
 
 ```bash
-curl -s "http://127.0.0.1:3000/v1/runs?workflowId=support-triage&status=waiting&limit=25" \
+curl -s "http://127.0.0.1:3000/v1/runs?workflowId=support-triage&status=completed&limit=25" \
   -H "Authorization: Bearer $PIPES_TOKEN"
+```
+
+```json
+{
+  "data": [
+    {
+      "id": "run_01JXYZ",
+      "workflowId": "support-triage",
+      "workflowVersion": "1",
+      "externalKey": "ticket:t-1",
+      "retriedFromRunId": null,
+      "status": "completed",
+      "currentStep": "send",
+      "state": { "ticketId": "t-1", "priority": "high", "sentMessageId": "msg_99" },
+      "input": { "subject": "Billing discrepancy", "body": "Charged twice" },
+      "output": { "messageId": "msg_99", "delivered": true },
+      "waiting": null,
+      "error": null,
+      "metrics": { "durationMs": 412, "stepCount": 3, "counters": { "inputTokens": 320 } },
+      "totalTransitions": 3,
+      "stepVisits": { "intake": 1, "draft": 1, "send": 1 },
+      "transitionSeq": 3,
+      "createdAt": "2026-05-01T12:00:00.000Z",
+      "startedAt": "2026-05-01T12:00:00.050Z",
+      "updatedAt": "2026-05-01T12:00:00.462Z",
+      "finishedAt": "2026-05-01T12:00:00.462Z"
+    }
+  ],
+  "pagination": { "next": null }
+}
 ```
 
 - **Query parameters:**
@@ -120,15 +224,42 @@ curl -s "http://127.0.0.1:3000/v1/runs?workflowId=support-triage&status=waiting&
   - `limit` (`1`–`200`, default `50`) — page size.
   - `cursor` — opaque base64url token from a previous response's `pagination.next`.
 - **Status:** `200`, `400` ([`invalid_request`](/docs/reference/errors/#http-and-request-guard-errors), [`invalid_cursor`](/docs/reference/errors/#http-and-request-guard-errors)).
-- **Response:** `{ "data": PipeRun[], "pagination": { "next": "<cursor>" | null } }` — see [Pagination and filtering](/docs/reference/runs/#pagination-and-filtering).
+- **Response:** `{ "data": PipeRun[], "pagination": { "next": "<cursor>" | null } }`.
 
 ## 7. `GET /runs/:runId`
 
-Fetches the latest committed snapshot for one run, including `status`, `currentStep`, frozen `state`, `waiting` details, `error`, and rolled-up `metrics`.
+Fetches the latest committed snapshot for one run, including `input`, `output`, `status`, `currentStep`, frozen `state`, `waiting` details, `error`, and rolled-up `metrics`.
 
 ```bash
 curl -s http://127.0.0.1:3000/v1/runs/run_01JXYZ \
   -H "Authorization: Bearer $PIPES_TOKEN"
+```
+
+```json
+{
+  "data": {
+    "id": "run_01JXYZ",
+    "workflowId": "support-triage",
+    "workflowVersion": "1",
+    "externalKey": "ticket:t-1",
+    "retriedFromRunId": null,
+    "status": "completed",
+    "currentStep": "send",
+    "state": { "ticketId": "t-1", "priority": "high", "sentMessageId": "msg_99" },
+    "input": { "subject": "Billing discrepancy", "body": "Charged twice" },
+    "output": { "messageId": "msg_99", "delivered": true },
+    "waiting": null,
+    "error": null,
+    "metrics": { "durationMs": 412, "stepCount": 3, "counters": { "inputTokens": 320 } },
+    "totalTransitions": 3,
+    "stepVisits": { "intake": 1, "draft": 1, "send": 1 },
+    "transitionSeq": 3,
+    "createdAt": "2026-05-01T12:00:00.000Z",
+    "startedAt": "2026-05-01T12:00:00.050Z",
+    "updatedAt": "2026-05-01T12:00:00.462Z",
+    "finishedAt": "2026-05-01T12:00:00.462Z"
+  }
+}
 ```
 
 - **Status:** `200`, `404` ([`run_not_found`](/docs/reference/errors/#client-and-control-plane-errors)).
@@ -136,11 +267,38 @@ curl -s http://127.0.0.1:3000/v1/runs/run_01JXYZ \
 
 ## 8. `GET /runs/:runId/steps`
 
-Lists every step execution attempt for a run in chronological order (`createdAt ASC, id ASC`), including semantic retries, infrastructure retries, wait rows, per-step metrics, and error codes.
+Lists every step execution attempt for a run in chronological order (`createdAt ASC, id ASC`), exposing clean user `input` and `output` payloads for admin UIs alongside visit/attempt counters, `directive`, `metrics`, and error codes.
 
 ```bash
 curl -s "http://127.0.0.1:3000/v1/runs/run_01JXYZ/steps?limit=50" \
   -H "Authorization: Bearer $PIPES_TOKEN"
+```
+
+```json
+{
+  "data": [
+    {
+      "id": "att_01",
+      "runId": "run_01JXYZ",
+      "stepId": "intake",
+      "stepKey": "step:intake:v1:a1:w0:i1:e0",
+      "visit": 1,
+      "attempt": 1,
+      "infraAttempt": 1,
+      "waitEpoch": 0,
+      "status": "succeeded",
+      "directive": "next",
+      "input": { "subject": "Billing discrepancy", "body": "Charged twice" },
+      "output": { "category": "billing", "priority": "high" },
+      "metrics": { "durationMs": 28 },
+      "errorCode": null,
+      "errorMessage": null,
+      "startedAt": "2026-05-01T12:00:00.050Z",
+      "finishedAt": "2026-05-01T12:00:00.078Z"
+    }
+  ],
+  "pagination": { "next": null }
+}
 ```
 
 - **Query parameters:** `limit` (`1`–`200`, default `50`), `cursor`.
@@ -149,11 +307,36 @@ curl -s "http://127.0.0.1:3000/v1/runs/run_01JXYZ/steps?limit=50" \
 
 ## 9. `GET /runs/:runId/history`
 
-Lists the append-only transition ledger for a run ordered by `seq ASC`, including `outcome`, `fromStep`/`toStep`, operator `note`, and Immer RFC-6902 state `patches`.
+Lists the append-only transition ledger for a run ordered by `seq ASC`, including `outcome`, `fromStep`/`toStep`, operator `note`, step `metrics`, and Immer RFC-6902 state `patches`.
 
 ```bash
 curl -s "http://127.0.0.1:3000/v1/runs/run_01JXYZ/history?limit=50" \
   -H "Authorization: Bearer $PIPES_TOKEN"
+```
+
+```json
+{
+  "data": [
+    {
+      "id": "tr_01",
+      "runId": "run_01JXYZ",
+      "seq": 1,
+      "stepKey": "step:intake:v1:a1:w0:i1:e0",
+      "fromStep": "intake",
+      "toStep": "draft",
+      "fromStatus": "running",
+      "toStatus": "running",
+      "outcome": "next",
+      "visit": 1,
+      "attempt": 1,
+      "patches": [{ "op": "replace", "path": ["priority"], "value": "high" }],
+      "note": null,
+      "metrics": { "durationMs": 28 },
+      "createdAt": "2026-05-01T12:00:00.078Z"
+    }
+  ],
+  "pagination": { "next": null }
+}
 ```
 
 - **Query parameters:** `limit` (`1`–`200`, default `50`), `cursor`.
@@ -162,7 +345,7 @@ curl -s "http://127.0.0.1:3000/v1/runs/run_01JXYZ/history?limit=50" \
 
 ## 10. `POST /runs/:runId/signal`
 
-Durably buffers a signal for an active run and tries for up to `200 ms` to wake a parked `waitFor()` immediately. If the run has not parked yet, the signal stays `"pending"` in the buffer and is delivered automatically once the wait registers.
+Durably buffers a signal for an active run and tries for up to `200 ms` to wake a parked `waitFor()` immediately (waking directly into `pipe()` without re-running `run()` unless `goto` is set). If the run has not parked yet, the signal stays `"pending"` in the buffer and is delivered automatically once the wait registers.
 
 ```bash
 curl -s -X POST http://127.0.0.1:3000/v1/runs/run_01JXYZ/signal \
@@ -180,7 +363,7 @@ curl -s -X POST http://127.0.0.1:3000/v1/runs/run_01JXYZ/signal \
 
 - **Headers:** `Content-Type: application/json`; optional `Idempotency-Key` (takes precedence over `body.idempotencyKey`).
 - **Request fields:**
-  - `signal` *(required)*: non-empty string (not trimmed; must match the trimmed [`waitFor(signal)`](/docs/reference/directives/#stephelpers) name).
+  - `signal` *(required)*: non-empty string (not trimmed; must match the trimmed [`waitFor(signal)`](/docs/reference/directives/#pause-directive) name).
   - `data` *(optional)*: any JSON-serializable value (defaults to `null`).
   - `patch` *(optional)*: plain JSON object merged into state on consumption.
   - `goto`, `note`, `idempotencyKey` *(optional)*: strings.
@@ -215,15 +398,20 @@ curl -s -X POST http://127.0.0.1:3000/v1/runs/run_01JXYZ/retry \
   -d '{
     "startAt": "draft",
     "patch": { "retriesReset": true },
-    "note": "Manual operator retry"
+    "input": { "category": "billing", "priority": "urgent" },
+    "note": "Manual operator retry with updated priority"
   }'
 ```
 
 - **Headers:** `Content-Type: application/json` when sending a JSON body (an empty body with no `Content-Type` is also accepted).
-- **`startAt` semantics:** Omitting `startAt` resumes at `source.currentStep` (matching in-process [`PipeClient.retry(runId)`](/docs/reference/pipe-client/#method-semantics)); sending `startAt: null` restarts from `steps[0]`; sending `startAt: "<stepId>"` starts at that step.
+- **Request fields:**
+  - `startAt` *(optional)*: omitting `startAt` resumes at `source.currentStep`; `startAt: null` restarts from `steps[0]`; `startAt: "<stepId>"` starts at that step.
+  - `patch` *(optional)*: plain JSON object validated against `workflow.state`.
+  - `input` *(optional)*: explicit JSON input override for the target step (validated eagerly). When omitted, replays the target step's last recorded input (or `source.input` at `steps[0]`).
+  - `note` *(optional)*: operator note recorded on the new run's `"created"` transition.
 - **Status:**
   - `201` — new run created (`{ "data": PipeRun }` with `retriedFromRunId: runId`).
-  - `400` — `invalid_request`, [`state_validation_failed`](/docs/reference/errors/#step-and-run-execution-errors), [`state_not_serializable`](/docs/reference/errors/#step-and-run-execution-errors).
+  - `400` — `invalid_request`, [`step_input_missing`](/docs/reference/errors/#step-and-run-execution-errors), [`step_input_invalid`](/docs/reference/errors/#step-and-run-execution-errors), [`state_validation_failed`](/docs/reference/errors/#step-and-run-execution-errors), [`state_not_serializable`](/docs/reference/errors/#step-and-run-execution-errors).
   - `404` — `run_not_found`, `workflow_not_found`.
-  - `409` — [`run_not_retryable`](/docs/reference/errors/#client-and-control-plane-errors) (source run is still active or already `"completed"`).
+  - `409` — [`run_not_retryable`](/docs/reference/errors/#client-and-control-plane-errors) (source run is still active or already `"completed"`), [`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (if another active run already owns `source.externalKey` under `uniqueExternalKey: "active"`).
 - **Response:** `{ "data": PipeRun }` with `retriedFromRunId: runId`.

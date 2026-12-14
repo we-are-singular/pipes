@@ -6,7 +6,7 @@
 
   <div class="rf-entry">
     <span class="rf-pill rf-pill--neutral">Step</span>
-    <strong><code>step.run()</code> / <code>step.decide()</code></strong>
+    <strong><code>step.run()</code> / <code>step.pipe()</code></strong>
   </div>
 
   <div class="rf-fork" aria-hidden="true">
@@ -21,7 +21,7 @@
     </svg>
     <div class="rf-fork__labels">
       <span>throws / timeout</span>
-      <span><code>retry()</code> / <code>goto()</code></span>
+      <span><code>retry()</code> / <code>goto()</code> from <code>pipe</code></span>
     </div>
   </div>
 
@@ -34,8 +34,8 @@
 
       <div class="rf-items">
         <div class="rf-item">
-          <b><code>NonRetriableError</code> / schema</b>
-          <small>Fails run immediately.</small>
+          <b><code>NonRetriableError</code> / <code>fail()</code> / schema</b>
+          <small>Fails run immediately (<code>fail()</code> commits patch &amp; note).</small>
         </div>
 
         <div class="rf-item">
@@ -58,12 +58,12 @@
 
       <div class="rf-items">
         <div class="rf-item">
-          <b><code>retry(&#123; delayMs? &#125;)</code></b>
-          <small>Re-runs step up to <code>maxAttempts</code> (default <code>3</code>).</small>
+          <b><code>retry(&#123; input?, delayMs? &#125;)</code></b>
+          <small>Re-runs <code>run</code> + <code>pipe</code> up to <code>maxAttempts</code> (default <code>3</code>).</small>
         </div>
 
         <div class="rf-item">
-          <b><code>goto(target)</code></b>
+          <b><code>goto(target, &#123; input?, delayMs? &#125;)</code></b>
           <small>Jumps to target up to <code>maxVisits</code> (default <code>5</code>).</small>
         </div>
 

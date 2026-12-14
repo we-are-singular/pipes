@@ -20,16 +20,18 @@ const server = new PipeServer({
     "server:ready": () => {
       metricsRegistry.gauge("pipes_worker_ready", 1)
     },
-    "workflow:fail": ({ runId, workflowId, error }) => {
-      alertQueue.enqueue({ runId, workflowId, code: error?.code, stepId: error?.stepId })
+    "workflow:fail": ({ runId, workflowId, externalKey, error }) => {
+      alertQueue.enqueue({ runId, workflowId, externalKey, code: error?.code, stepId: error?.stepId })
     },
   },
 })
 
-server.hooks.hook("wait:parked", ({ runId, waiting }) => {
+server.hooks.hook("wait:parked", ({ runId, workflowId, externalKey, waiting }) => {
   notificationQueue.enqueue({
     idempotencyKey: waiting.waitKey,
     runId,
+    workflowId,
+    externalKey,
     signal: waiting.signal,
     meta: waiting.meta,
   })
@@ -49,28 +51,28 @@ Every hook belongs to one of four lifecycle phases. See [Lifecycle hooks referen
 | **Server (3)** | `server:ready` | *(none)* | After `server.start()` finishes opening DB, worker, control bus, and optional HTTP listener. Register via `options.hooks` to receive it. |
 | | `server:stopping` | *(none)* | At the start of `server.stop()`, after closing attached HTTP servers and before draining active runs. |
 | | `server:stopped` | *(none)* | At the end of `server.stop()`, after draining runs, closing connections, and flushing logs. |
-| **Workflow (4)** | `workflow:start` | [`RunEvent`](/docs/reference/hooks/) (`runId`, `workflowId`, `externalKey`, `status`, `state`, `metrics`) | When the first step (`transitionSeq === 0`) begins execution, right before `step:before`. |
-| | `workflow:complete` | `RunEvent` | After a transition commits terminal status `"completed"`. |
-| | `workflow:fail` | `RunEvent` (with `error`) | After a transition commits terminal status `"failed"`, or after an engine-level failure marks the run failed. |
+| **Workflow (4)** | `workflow:start` | [`RunEvent`](/docs/reference/hooks/) (`runId`, `workflowId`, `externalKey`, `status`, `state`, `input`, `output`, `metrics`) | When the first step (`transitionSeq === 0`) begins execution, right before `step:before`. |
+| | `workflow:complete` | `RunEvent` (with final `output`) | After a transition commits terminal status `"completed"`. |
+| | `workflow:fail` | `RunEvent` (with `error`) | After a transition commits terminal status `"failed"` (including `fail()` directives), or after an engine-level failure marks the run failed. |
 | | `workflow:cancel` | `RunEvent` | After `client.cancel()` durably cancels a run, and on a worker node that aborts an actively executing step. |
-| **Step (4)** | `step:before` | [`StepEvent`](/docs/reference/hooks/) (`runId`, `stepId`, `stepKey`, `visit`, `attempt`, `infraAttempt`) | After the step attempt row is recorded and before `defineContext()` resolves `ctx` and `step.run()` executes. |
-| | `step:after` | `StepEvent & { outcome }` | After a directive step outcome (`next`, `done`, `goto`, `retry`, `wait`, `sleep`) commits. |
-| | `step:error` | `StepEvent & { error }` | After a retriable infrastructure error (`infra_retry`) or fatal step failure commits. |
-| | `step:transition` | [`TransitionEvent`](/docs/reference/hooks/) | After any committed run transition (including signal resume, timeout, sleep, exhaustion, or completion). |
-| **Wait (3)** | `wait:parked` | `{ runId, waiting }` ([`WaitInfo`](/docs/reference/runs/#piperun)) | After an explicit `waitFor()` directive commits and parks the run in `"waiting"`. Does **not** fire for `onExhausted: { waitFor }`. |
-| | `wait:resolved` | `{ runId, signal, data }` | After a buffered or live signal wakes a parked wait and commits its transition. |
-| | `wait:timeout` | `{ runId, signal, stepId }` | After a parked wait expires and commits its `onTimeout` transition. |
+| **Step (4)** | `step:before` | [`StepEvent`](/docs/reference/hooks/) (`runId`, `workflowId`, `externalKey`, `stepId`, `stepKey`, `visit`, `attempt`, `infraAttempt`) | After the step attempt row is recorded and before `defineContext()` resolves `ctx` and `step.run()`/`step.pipe()` executes. |
+| | `step:after` | `StepEvent & { outcome }` | After a directive step outcome (`next`, `done`, `goto`, `retry`, `wait`, `fail`) commits. |
+| | `step:error` | `StepEvent & { error }` | After a retriable infrastructure error (`infra_retry`) or thrown fatal step failure commits. |
+| | `step:transition` | [`TransitionEvent`](/docs/reference/hooks/) (`workflowId`, `externalKey`, plus `TransitionRecord` fields minus `id`) | After any committed run transition (including signal resume, timeout, `delayMs` sleep, exhaustion, `fail`, or completion). |
+| **Wait (3)** | `wait:parked` | [`WaitParkedEvent`](/docs/reference/hooks/) (`{ runId, workflowId, externalKey, waiting }`) | After a `waitFor()` directive commits and parks the run in `"waiting"`. |
+| | `wait:resolved` | [`WaitResolvedEvent`](/docs/reference/hooks/) (`{ runId, workflowId, externalKey, signal, data }`) | After a buffered or live signal wakes a parked wait and commits its transition. |
+| | `wait:timeout` | [`WaitTimeoutEvent`](/docs/reference/hooks/) (`{ runId, workflowId, externalKey, signal, stepId }`) | After a parked wait expires and commits its `onTimeout` transition. |
 
-Note that `RunEvent` uses **`runId`** (not `id`).
+Note that `RunEvent` uses **`runId`** (not `id`), and every workflow, step, transition, and wait event carries both `workflowId: string` and `externalKey: string | null` for direct correlation and routing without querying the database.
 
 ## Commit-before-emit ordering and idempotency
 
 Step, wait, and transition hooks fire **only after** the matching database commit succeeds—never when a canceled or fenced stale worker loses a write race. After a step commits, hooks fire in strict order:
 
 1. `step:transition`
-2. `wait:parked` *(only for an explicit `waitFor()` directive)*
-3. `step:after` *(on a directive)* **or** `step:error` *(on `infra_retry` or fatal failure)*
-4. `workflow:complete` *(if `"completed"`)* **or** `workflow:fail` *(if `"failed"`)*
+2. `wait:parked` *(when the transition parks the run in `"waiting"`)*
+3. `step:after` *(on a directive, including `fail()`)* **or** `step:error` *(on `infra_retry` or thrown fatal failure)*
+4. `workflow:complete` *(if `"completed"`)* **or** `workflow:fail` *(if `"failed"`, including `fail()` directives)*
 
 Delivery is **at-least-once**: hooks run on the node performing the work, and a process crash around commit or replay boundaries can fire a hook more than once. Deduplicate external side effects (Slack prompts, PagerDuty incidents, outgoing webhooks) using `runId`, `stepKey`, `waiting.waitKey`, or `transition.seq`.
 

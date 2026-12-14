@@ -165,9 +165,9 @@ All companion stores (`MemoryPipeStore`, `SqlitePipeStore`, and `PostgresPipeSto
 
 When modifying a store implementation:
 
-- Keep `transition_seq` fencing, FIFO signal delivery, idempotency conflict detection, and entity lock lease semantics identical across all three backends.
+- Keep `transition_seq` fencing, FIFO signal delivery, idempotency conflict detection, `uniqueExternalKey` (`true` and `"active"`) conflict codes, clean `StepAttemptRecord.output` vs internal `outcome` separation, and entity lock lease semantics identical across all three backends.
 - Never call `.end()` on externally injected database pools.
-- Never edit shipped entries in `pipesMigrations()` (`src/runtime/stores/schema.ts`); append a new version and lock its SHA-256 hashes in `tests/unit/runtime/schema.test.ts` (see [How Pipes works internally](/docs/extending/architecture/) and [Database & migrations](/docs/deploying/database/)).
+- Never edit shipped entries (`v1`–`v3`) in `pipesMigrations()` (`src/runtime/stores/schema.ts`); append a new version and lock its SHA-256 hashes in `tests/unit/runtime/schema.test.ts` (see [How Pipes works internally](/docs/extending/architecture/) and [Database & migrations](/docs/deploying/database/)).
 
 ## Local development setup
 

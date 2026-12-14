@@ -134,10 +134,26 @@ declare module "@we-are-singular/pipes" {
 import { defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 
-export const FixTask = z.object({
+/** Immutable primer `input` submitted for a code-fix run (`implement.input`). */
+export const FixRequest = z.object({
   issueId: z.string(),
   area: z.string().min(1),
   description: z.string().min(1),
+})
+
+/** Output produced by `implement` and handed linearly into `finalize.input`. */
+export const FixSummary = z.object({
+  issueId: z.string(),
+  changeSummary: z.string(),
+})
+
+/** Final workflow output persisted on `PipeRun.output`. */
+export const FixReceipt = FixSummary.extend({
+  status: z.literal("fixed"),
+})
+
+export const FixTask = z.object({
+  issueId: z.string().default(""),
   changeSummary: z.string().optional(),
   status: z.enum(["queued", "fixed"]).default("queued"),
 })
@@ -152,18 +168,24 @@ export const codeFixWorkflow = defineWorkflow({
     step("implement", {
       // Coding-agent sessions often outlast the 5-minute default `worker.stepTimeoutMs`.
       timeoutMs: 10 * 60_000,
-      run: async ({ state, ctx, signal, next, recordMetrics }) => {
+      input: FixRequest,
+      output: FixSummary,
+      run: async ({ input, ctx, signal, recordMetrics }) => {
         const { summary, telemetry } = await ctx.prompt(
-          state.issueId,
-          `Fix "${state.issueId}" in the ${state.area} area:\n${state.description}\nSummarize what you changed.`,
+          input.issueId,
+          `Fix "${input.issueId}" in the ${input.area} area:\n${input.description}\nSummarize what you changed.`,
           signal
         )
         recordMetrics(telemetry)
-        return next({ changeSummary: summary })
+        return { issueId: input.issueId, changeSummary: summary }
       },
+      pipe: ({ output, next }) => next({ issueId: output.issueId, changeSummary: output.changeSummary }),
     }),
     step("finalize", {
-      run: ({ done }) => done({ status: "fixed" }),
+      input: FixSummary,
+      output: FixReceipt,
+      run: ({ input }) => ({ ...input, status: "fixed" as const }),
+      pipe: ({ done }) => done({ status: "fixed" }),
     }),
   ],
 })
@@ -212,7 +234,7 @@ npm install && npm run smoke
 
 ## Failure and security notes
 
-- **Isolate the OpenCode workspace.** `state.description` often originates from untrusted issue trackers or users. Lock down `directory`, shell commands, and network egress at the OpenCode server boundary.
+- **Isolate the OpenCode workspace.** `input.description` often originates from untrusted issue trackers or users. Lock down `directory`, shell commands, and network egress at the OpenCode server boundary.
 - **Keep sessions for audit if needed.** Delete ephemeral sessions in `[Symbol.asyncDispose]()` for stateless automation, or omit `session.delete()` and store `session.id` in workflow state when operators need to inspect full tool transcripts later.
 - **At-least-once execution on worker crash.** If a worker dies mid-edit before `implement` commits, the retry runs in a fresh session. Run each workflow run on a dedicated branch or worktree so retries start from a clean checkout.
 

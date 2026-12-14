@@ -1,11 +1,11 @@
 ---
 title: PipeApi & adapters
-description: Reference for PipeApi, PipeApi.open, fail-closed PipeAuth, request guards, response envelopes, and all four HTTP framework adapter subpaths (node, fastify, express, hono).
+description: Reference for PipeApi, PipeApi.open, uniqueExternalKey modes, fail-closed PipeAuth, request guards, response envelopes, and all four HTTP framework adapter subpaths (node, fastify, express, hono).
 ---
 
 import RequestGuardFlow from "../../../../components/docs/RequestGuardFlow.astro"
 
-`PipeApi<TWorkflows>` is a stateless Web Standard HTTP handler over a [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/). It runs without a worker loop, making it safe to deploy inside web servers, serverless runtimes, or standalone API pods. For all 12 route definitions, see [HTTP `/v1` endpoints](/docs/reference/http-endpoints/).
+`PipeApi<TWorkflows>` is a stateless Web Standard HTTP handler over a [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/). It runs without a worker loop, making it safe to deploy inside web servers, serverless runtimes, or standalone API pods. For all 12 route definitions and v0.3 JSON payloads, see [HTTP `/v1` endpoints](/docs/reference/http-endpoints/).
 
 ## `PipeApi`
 
@@ -19,9 +19,10 @@ import { orderWorkflow } from "./workflows/order.ts"
 const api = await PipeApi.open({
   workflows: [orderWorkflow],
   database: process.env.DATABASE_URL!,
+  uniqueExternalKey: "active", // false (default) | true | "active"
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
-  basePath: "/v1",         // default: "/v1"
-  maxBodyBytes: 1_048_576, // default: 1 MiB
+  basePath: "/v1",             // default: "/v1"
+  maxBodyBytes: 1_048_576,     // default: 1 MiB
 })
 
 // 2. Wrap an existing PipeClient (for custom wiring or testing)
@@ -31,7 +32,7 @@ const wrapped = new PipeApi({
   ready: async () => ({ worker: null }), // optional custom GET /ready check
 })
 
-// 3. Attach to a running PipeServer (shares DB pool and reports worker readiness)
+// 3. Attach to a running PipeServer (shares DB pool, uniqueExternalKey, and worker readiness)
 const attached = server.api({
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
 })
@@ -68,7 +69,8 @@ await api.close()
 | `logger` | All | Pipes default | [`PipeLogger`](/docs/reference/pipe-server/#pipelogger) instance or options. |
 | `client` | `new PipeApi()` | *(required)* | Existing [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) instance. |
 | `ready` | `new PipeApi()` | `() => ({ worker: null })` | Async readiness check returning `{ worker: { running, activeRuns } \| null }`. |
-| `workflows`, `database`, `uniqueExternalKey`, `hooks` | `PipeApi.open()` | Same as [`PipeClient.open`](/docs/reference/pipe-client/#pipeclientopen) | Workflow definitions and database settings for standalone API pods. |
+| `workflows`, `database`, `hooks` | `PipeApi.open()` | Same as [`PipeClient.open`](/docs/reference/pipe-client/#pipeclientopen) | Workflow definitions, database settings, and optional `"workflow:cancel"` hook for standalone API pods. |
+| `uniqueExternalKey` | `PipeApi.open()` | `false` | `UniqueExternalKeyMode` (`boolean \| "active"`). See [`uniqueExternalKey` modes](/docs/reference/pipe-server/#uniqueexternalkey-modes). |
 | `host`, `port` | `api.listen()`, `PipeServerOptions.http` | `"127.0.0.1"`, `3000` | Interface and port to bind (`port: 0` picks an ephemeral port). |
 
 ## Authentication (`PipeAuth`)
@@ -134,7 +136,7 @@ if (!res.ok) {
   throw new Error(`${body.error.code}: ${body.error.message}`)
 }
 
-const run = body.data // unwrapped PipeRun
+const run = body.data // unwrapped PipeRun (includes input, output, state, metrics)
 ```
 
 ## HTTP adapter exports

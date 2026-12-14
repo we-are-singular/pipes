@@ -1,6 +1,6 @@
 ---
 title: Context
-description: Reference for defineContext, the three context lifecycles, PipeRegister ambient typing, PipeCtxInfo, Symbol.asyncDispose cleanup, and context error handling.
+description: Reference for defineContext, the three context lifecycles, PipeRegister ambient typing (ctx, meta, stepMeta), PipeCtxInfo, Symbol.asyncDispose cleanup, and context error handling.
 ---
 
 import { Aside } from "@astrojs/starlight/components"
@@ -9,7 +9,7 @@ Application context injects external dependencies — database pools, HTTP clien
 
 ## `defineContext`
 
-Workflow state must survive lossless JSON serialization across durable replays and restarts (see [JSON state rules](/docs/reference/workflows/#json-state-rules)). Keeping clients, sockets, and credentials out of state and injecting them through `defineContext()` preserves deterministic replay while giving every [`defineStep()`](/docs/reference/steps/#definestep) and inline workflow step full TypeScript autocomplete on `ctx`.
+Workflow state, inputs, and outputs must survive lossless JSON serialization across durable replays and restarts (see [JSON state rules](/docs/reference/workflows/#json-state-rules)). Keeping clients, sockets, and credentials out of state and injecting them through `defineContext()` preserves deterministic replay while giving every [`defineStep()`](/docs/reference/steps/#definestep) and inline workflow step full TypeScript autocomplete on `ctx`.
 
 `defineContext(input)` wraps a static object, a per-step factory, or a two-tier memoized closure into a branded `PipeContextDefinition<TAppCtx>`. Pass it to [`new PipeServer({ ctx, ... })`](/docs/reference/pipe-server/#pipeserveroptions) and extract its inferred type with `InferContext<typeof ctx>`. Calling `defineContext()` with a primitive or `null` throws [`PipeError`](/docs/reference/errors/#pipeerror) (`code: "definition_error"`).
 
@@ -38,29 +38,9 @@ export const ctx = defineContext(async ({ logger }) => {
 export type AppCtx = InferContext<typeof ctx>
 ```
 
-```ts
-type MaybePromise<T> = T | Promise<T>
-type StaticContextObject<T extends object> = T extends (...args: never[]) => unknown ? never : T
+`defineContext` declares overloads for two-tier closures, async factories, sync factories, and static objects so TypeScript infers `TAppCtx` without widening while rejecting callables, class constructors, and raw promises as static objects. `InferContext<T>` extracts the resolved step context type from a `PipeContextDefinition`, a raw factory/two-tier function, or a static context object.
 
-export type PipeCtxFactory<TAppCtx extends object = RegisteredAppCtx> = (
-  info: PipeCtxInfo
-) => TAppCtx | Promise<TAppCtx>
-
-export type PipeContextInput<TAppCtx extends object> =
-  | StaticContextObject<TAppCtx>
-  | ((info: PipeCtxInfo) => MaybePromise<TAppCtx | ((info: PipeCtxInfo) => MaybePromise<TAppCtx>)>)
-
-export interface PipeContextDefinition<TAppCtx extends object = Record<string, never>> {
-  // Tagged with an internal brand symbol (not exported).
-  readonly resolve: PipeContextInput<TAppCtx>
-}
-
-export function defineContext<TAppCtx extends object>(
-  input: PipeContextInput<TAppCtx>
-): PipeContextDefinition<TAppCtx>
-```
-
-`defineContext` declares overloads for two-tier closures, async factories, sync factories, and static objects so TypeScript infers `TAppCtx` without widening. `PipeServerOptions.ctx` (`PipeServerCtxValue<TAppCtx>`) accepts either a `PipeContextDefinition<TAppCtx>` from `defineContext()` or a raw `PipeContextInput<TAppCtx>`; wrapping with `defineContext()` keeps one canonical definition shared between `PipeServer`, `createTestServer()`, and [`PipeRegister`](#ambient-typing-with-piperegister).
+`PipeServerOptions.ctx` (`PipeServerCtxValue<TAppCtx>`) accepts either a `PipeContextDefinition<TAppCtx>` from `defineContext()` or a raw `PipeContextInput<TAppCtx>`. Wrapping with `defineContext()` keeps one canonical definition shared between `PipeServer`, `createTestServer()`, and [`PipeRegister`](#ambient-typing-with-piperegister).
 
 ## The three context lifecycles
 
@@ -90,7 +70,7 @@ export const ctx = defineContext({
 
 ### 2. Per-step factory
 
-Pass a function `(info: PipeCtxInfo) => TAppCtx | Promise<TAppCtx>` when dependencies need the active step's `AbortSignal`, `runId`, `stepId`, or child `logger`. Pipes invokes the factory before every step attempt (including retries) and awaits top-level `[Symbol.asyncDispose]()` on the returned object in `finally`.
+Pass a function `(info: PipeCtxInfo) => TAppCtx | Promise<TAppCtx>` (`PipeCtxFactory<TAppCtx>`) when dependencies need the active step's `AbortSignal`, `runId`, `stepId`, or child `logger`. Pipes invokes the factory before every step attempt (including retries and `waitFor()` wakeups into `pipe()`) and awaits top-level `[Symbol.asyncDispose]()` on the returned object in `finally`.
 
 ```ts
 import { defineContext } from "@we-are-singular/pipes"
@@ -141,7 +121,7 @@ How two-tier memoization works at runtime:
 
 ## Ambient typing with `PipeRegister`
 
-Augment the `PipeRegister` interface once in your application so `RegisteredAppCtx` resolves to your context type project-wide. Every [`defineStep()`](/docs/reference/steps/#definestep), [`defineWorkflow()`](/docs/reference/workflows/#defineworkflow), [`PipeServer`](/docs/reference/pipe-server/), and [`createTestServer()`](/docs/reference/testing/) picks up `ctx` automatically without repeating a second type parameter.
+Augment the `PipeRegister` interface once in your application to declare project-wide types for application context (`ctx`), workflow metadata (`meta`), and step metadata (`stepMeta`). Every [`defineStep()`](/docs/reference/steps/#definestep), [`defineWorkflow()`](/docs/reference/workflows/#defineworkflow), [`PipeServer`](/docs/reference/pipe-server/), [`PipeClient`](/docs/reference/pipe-client/), and [`createTestServer()`](/docs/reference/testing/) picks up these types automatically without repeating generics.
 
 ```ts
 // src/ctx.ts
@@ -152,26 +132,41 @@ export const ctx = defineContext(({ runId, signal }) => ({
   mailer: createMailer(),
 }))
 
+export interface WorkflowMeta {
+  readonly team: "billing" | "support" | "fulfillment"
+  readonly slaMinutes?: number
+}
+
+export interface StepMeta {
+  readonly category: "io" | "ai" | "human"
+  readonly owner?: string
+}
+
 declare module "@we-are-singular/pipes" {
   interface PipeRegister {
     ctx: InferContext<typeof ctx>
+    meta?: WorkflowMeta
+    stepMeta?: StepMeta
   }
 }
 ```
 
-```ts
-export interface PipeRegister {}
+### Resolved registry types
 
-export type RegisteredAppCtx = PipeRegister extends { readonly ctx: infer TCtx extends object }
-  ? TCtx
-  : Record<string, never>
-```
+Pipes resolves three public types from `PipeRegister`:
+
+| Type | Property on `PipeRegister` | Default when unaugmented | Where it flows |
+| --- | --- | --- | --- |
+| `RegisteredAppCtx` | `ctx` | `Record<string, never>` | `StepRunContext.ctx`, `StepPipeContext.ctx`, `PipeServerOptions.ctx`, `TestServerOptions.ctx`. |
+| `RegisteredWorkflowMeta` | `meta` *(optional)* | `Readonly<Record<string, unknown>>` | `defineWorkflow({ meta })`, `WorkflowDefinition.meta`, `WorkflowGraph.meta`, `WorkflowInfo.meta`, `WorkflowDetail.meta`, and `PipeClient.http<WorkerServer>().listWorkflows()`. |
+| `RegisteredStepMeta` | `stepMeta` *(optional)* | `Readonly<Record<string, unknown>>` | `defineStep({ meta })`, inline `step(id, { meta })`, and `WorkflowGraphNode.meta`. |
 
 How `PipeRegister` changes compile-time checks:
 
-- **When `PipeRegister` is augmented** with a non-empty `ctx` object type, `new PipeServer({ workflows, ctx, ... })` requires `ctx` at compile time and verifies that its resolved type satisfies every workflow's `TAppCtx`.
-- **When `PipeRegister` is unaugmented** (`RegisteredAppCtx` defaults to `Record<string, never>`), `ctx` remains optional on `new PipeServer(...)` for context-free workflows.
-- **Per-step explicit override:** If a reusable library step needs a narrow context without relying on global augmentation, pass the second generic to `defineStep<TState, CustomCtx>()`. Context-free steps (`Record<string, never>`) can always be combined with typed steps on a server that provides a richer `ctx`.
+- **When `PipeRegister.ctx` is augmented** with a non-empty object type, `new PipeServer({ workflows, ctx, ... })` requires `ctx` at compile time and verifies that its resolved type satisfies every workflow's `TAppCtx`.
+- **When `PipeRegister.ctx` is unaugmented** (`RegisteredAppCtx` defaults to `Record<string, never>`), `ctx` remains optional on `new PipeServer(...)` for context-free workflows.
+- **When `PipeRegister.meta` or `PipeRegister.stepMeta` is augmented**, `meta` remains optional on each workflow or step definition, but whenever supplied it must match the registered shape, and admin UIs reading `WorkflowInfo.meta` or `WorkflowGraphNode.meta` receive the typed metadata directly.
+- **Per-step explicit context override:** If a reusable library step needs a narrow context without relying on global augmentation, pass the second generic to `defineStep<TStepState, CustomCtx>()`. Context-free steps (`Record<string, never>`) can always be combined with typed steps on a server that provides a richer `ctx`.
 
 <Aside type="caution" title="Monorepos and tsconfig.json include">
   TypeScript only applies `declare module "@we-are-singular/pipes"` augmentations from files included in the compiling project's `tsconfig.json`. If your workflow files live in a separate package or tsconfig from `src/ctx.ts`, either include the declaration file in `tsconfig.json` `include` or add a type-only import (`import type {} from "../ctx.ts"`) in a shared entry file so `PipeRegister` stays active everywhere.
@@ -180,17 +175,6 @@ How `PipeRegister` changes compile-time checks:
 ## `PipeCtxInfo`
 
 Factory and two-tier context functions receive a `PipeCtxInfo` object describing the active step attempt (or the server logger during outer two-tier initialization).
-
-```ts
-export interface PipeCtxInfo {
-  readonly runId: string
-  readonly workflowId: string
-  readonly stepId: string
-  readonly externalKey: string | null
-  readonly signal: AbortSignal
-  readonly logger: LoggerClass
-}
-```
 
 ```ts
 import { defineContext } from "@we-are-singular/pipes"
@@ -219,7 +203,7 @@ export const ctx = defineContext(({ runId, workflowId, stepId, externalKey, sign
 | `signal` | `AbortSignal` | Aborted on run cancel, step timeout, graceful shutdown, or lost worker lease. | Forbidden — throws `PipeError("definition_error")`. |
 | `logger` | `LoggerClass` | Step-scoped child logger bound to workflow, step, and run metadata. | Server-level `server.logger`. Safe to read and pass to shared pools. |
 
-The first one-time probe invocation passes `server.logger` on `logger` while detecting per-step vs. two-tier mode; use `step.run({ logger })` when you always need step-bound logs. When typing helper factories for outer-tier setup (for example, `createPool: (info: { logger: PipeCtxInfo["logger"] }) => ...`), reference `PipeCtxInfo["logger"]`.
+The first one-time probe invocation passes `server.logger` on `logger` while detecting per-step vs. two-tier mode; use `step.run({ logger })` or `step.pipe({ logger })` when you always need step-bound logs. When typing helper factories for outer-tier setup (for example, `createPool: (info: { logger: PipeCtxInfo["logger"] }) => ...`), reference `PipeCtxInfo["logger"]`.
 
 ## Disposal with `Symbol.asyncDispose`
 

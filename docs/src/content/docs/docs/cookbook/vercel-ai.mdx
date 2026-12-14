@@ -123,19 +123,32 @@ declare module "@we-are-singular/pipes" {
 import { defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 
+/** Immutable primer `input` submitted for a new report (`triage.input`). */
+export const ReportInput = z.object({
+  id: z.string(),
+  text: z.string().min(1, "The report is empty."),
+})
+
 export const Triage = z.object({
   severity: z.enum(["low", "high"]),
   area: z.string(),
   needsFollowUp: z.boolean(),
 })
 
+/** Output of `triage` handed linearly into `draftReply.input`. */
+export const TriageResult = Triage.extend({
+  id: z.string(),
+  text: z.string(),
+})
+
+/** Final workflow output produced by `draftReply` and persisted on `PipeRun.output`. */
 export const Reply = z.object({
   body: z.string(),
 })
 
 export const Report = z.object({
-  id: z.string(),
-  text: z.string().min(1, "The report is empty."),
+  id: z.string().default(""),
+  text: z.string().default(""),
   severity: z.enum(["low", "high"]).optional(),
   area: z.string().optional(),
   reply: z.string().optional(),
@@ -152,27 +165,45 @@ export const supportInboxWorkflow = defineWorkflow({
     step("triage", {
       // Transient 429/5xx errors retry on this schedule; 400/401/schema NonRetriableErrors fail immediately.
       retryPolicy: { maximumAttempts: 3, initialIntervalMs: 200 },
-      run: async ({ state, ctx, signal, recordMetrics }) => {
-        const { answer, telemetry } = await ctx.ask(Triage, `Support report:\n${state.text}`, signal)
+      input: ReportInput,
+      output: TriageResult,
+      run: async ({ input, ctx, signal, recordMetrics }) => {
+        const { answer, telemetry } = await ctx.ask(Triage, `Support report:\n${input.text}`, signal)
         recordMetrics(telemetry)
-        return answer
+        return { id: input.id, text: input.text, ...answer }
       },
-      decide: ({ output, next, done }) =>
+      pipe: ({ input, output, next, done }) =>
         output.needsFollowUp
-          ? next({ severity: output.severity, area: output.area, status: "triaged" })
-          : done({ severity: output.severity, area: output.area, status: "closed" }),
+          ? next({
+              id: input.id,
+              text: input.text,
+              severity: output.severity,
+              area: output.area,
+              status: "triaged",
+            })
+          : // No follow-up needed: complete immediately and persist `TriageResult` as `run.output`.
+            done({
+              id: input.id,
+              text: input.text,
+              severity: output.severity,
+              area: output.area,
+              status: "closed",
+            }),
     }),
     step("draftReply", {
       retryPolicy: { maximumAttempts: 3, initialIntervalMs: 200 },
-      run: async ({ state, ctx, signal, done, recordMetrics }) => {
+      input: TriageResult,
+      output: Reply,
+      run: async ({ input, ctx, signal, recordMetrics }) => {
         const { answer, telemetry } = await ctx.ask(
           Reply,
-          `Draft a concise ${state.severity} priority reply for the ${state.area} team:\n${state.text}`,
+          `Draft a concise ${input.severity} priority reply for the ${input.area} team:\n${input.text}`,
           signal
         )
         recordMetrics(telemetry)
-        return done({ reply: answer.body, status: "answered" })
+        return answer
       },
+      pipe: ({ output, done }) => done({ reply: output.body, status: "answered" }),
     }),
   ],
 })
@@ -213,17 +244,17 @@ npm install && npm run smoke
 ## Key takeaways
 
 <Steps>
-1. **Single retry owner (`maxRetries: 0`).** The Vercel AI SDK retries transient HTTP errors internally by default. Passing `maxRetries: 0` hands retry scheduling to Pipes' `retryPolicy` so [`client.listSteps(run.id)`](/docs/reference/pipe-client/) captures every [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) (`infraAttempt: 1` failed, `infraAttempt: 2` succeeded).
+1. **Single retry owner (`maxRetries: 0`).** The Vercel AI SDK retries transient HTTP errors internally by default. Passing `maxRetries: 0` hands retry scheduling to Pipes' `retryPolicy` so [`client.listSteps(run.id)`](/docs/reference/pipe-client/) captures every [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) (`infraAttempt: 1` failed, `infraAttempt: 2` succeeded) alongside clean user `input` and `output` payloads.
 2. **Clear permanent vs. transient error boundaries.** Wrapping `400`/`401`/`403` `APICallError`s and `NoObjectGeneratedError` in [`NonRetriableError`](/docs/reference/errors/) fails immediately without burning retry budget, while `429` rate limits and `5xx` outages back off automatically.
 3. **Cancel propagation.** Forwarding the step's `signal` to `generateText({ abortSignal: signal })` aborts in-flight HTTP requests immediately on [`client.cancel(runId)`](/docs/reference/pipe-client/) or step timeout.
-4. **Automatic token rollups.** Calling [`recordMetrics(telemetry)`](/docs/reference/steps/#recording-metrics) sums `calls`, `inputTokens`, and `outputTokens` across `triage` and `draftReply` onto [`run.metrics.counters`](/docs/reference/steps/#recording-metrics), while keeping per-step `ai.generateText` spans on `listSteps()`.
+4. **Automatic token rollups and clean `PipeRun.output`.** Calling [`recordMetrics(telemetry)`](/docs/reference/steps/#recording-metrics) sums `calls`, `inputTokens`, and `outputTokens` across `triage` and `draftReply` onto [`run.metrics.counters`](/docs/reference/steps/#recording-metrics), while `draftReply` (or early `done()` on `triage`) persists its validated `output` on `run.output`.
 </Steps>
 
 ## Failure and security notes
 
-- **Infrastructure retries vs. semantic retries.** Thrown `429`/`5xx` errors increment `infraAttempt` under `step.retryPolicy`. If a valid structured response still fails a business rule, return [`retry()`](/docs/reference/directives/) to increment `attempt` under `maxAttempts` with a note fed back into the next prompt.
+- **Infrastructure retries vs. semantic retries.** Thrown `429`/`5xx` errors increment `infraAttempt` under `step.retryPolicy`. If a valid structured response still fails a business rule, return [`retry()`](/docs/reference/directives/) from `pipe` to increment `attempt` under `maxAttempts` with a note fed back into the next prompt.
 - **Metrics on failed attempts.** Calling `recordMetrics()` after `ctx.ask()` resolves means failed `503` attempts record `0` tokens. Record partial usage before rethrowing if your provider bills failed completions.
-- **Keep prompt inputs separate from state updates.** Validate every structured output with Zod (`schema.parse(output)`) and apply state updates inside TypeScript `decide()` or `next()`.
+- **Keep prompt inputs separate from state updates.** Validate every structured output with Zod (`schema.parse(output)` and `step.output`), and apply state mutations strictly inside `pipe` via directive patches.
 
 <Aside type="tip" title="Tracking dollar cost alongside tokens">
   `generateText()` reports token counts rather than USD cost. To include spend in `run.metrics.counters.costUsd`, multiply `usage.inputTokens` and `usage.outputTokens` by your model's per-token rate inside `createModelClient()` and add `costUsd` to `counters`.

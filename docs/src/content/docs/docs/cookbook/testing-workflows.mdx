@@ -15,11 +15,11 @@ import { Badge, Steps } from "@astrojs/starlight/components"
   </div>
 </div>
 
-[Vitest](https://vitest.dev/) is a fast ESM-native TypeScript test runner. Pairing it with [`createTestServer()`](/docs/reference/testing/) gives each test an isolated [`PipeServer`](/docs/reference/pipe-server/) on in-memory [SQLite](/docs/adapters/sqlite/) with silent logging, automatic [`PipeHooks`](/docs/reference/hooks/) recording from `server:ready` onward, and deterministic polling helpers (`waitFor`, `waitForEnd`, `waitForHook`).
+[Vitest](https://vitest.dev/) is a fast ESM-native TypeScript test runner. Pairing it with [`createTestServer()`](/docs/reference/testing/) gives each test an isolated [`PipeServer`](/docs/reference/pipe-server/) on in-memory [SQLite](/docs/adapters/sqlite/) with silent logging, automatic [`PipeHooks`](/docs/reference/hooks/) recording from `server:ready` onward, and deterministic helpers (`runUntilDone`, `runUntilWaiting`, `waitFor`, `waitForEnd`, `waitForHook`, `recordedHooks`).
 
 ## Goal
 
-- Verify [`goto()`](/docs/reference/directives/) revision loops, early buffered signals, and exact hook ordering with `harness.hooksOf()` and `harness.waitForHook(..., { after })`.
+- Verify [`goto()`](/docs/reference/directives/) revision loops (automatically replaying `draft`'s last `input`), early buffered signals, UI-ready `run.input`/`run.output`, and exact hook ordering (including `workflowId` and `externalKey`) with `harness.recordedHooks()` and `harness.waitForHook(..., { after })`.
 - Assert immediate failure on [`NonRetriableError`](/docs/reference/errors/) (zero retries, custom `error.code`).
 - Test race-free mid-step cancellation (`cancel()`), `AbortSignal` delivery, `[Symbol.asyncDispose]` cleanup on fake [`defineContext()`](/docs/reference/context/) resources, and [`retry()`](/docs/reference/pipe-client/) linking (`retriedFromRunId`).
 - Prove restart recovery across `stop()` and reopen on a temporary SQLite file.
@@ -108,18 +108,34 @@ declare module "@we-are-singular/pipes" {
   }
 }
 
+const ArticleInput = z.object({
+  topic: z.string().min(1),
+  reviewTimeoutMs: z.number().int().positive().default(60_000),
+})
+
+const DraftOutput = z.object({
+  topic: z.string(),
+  draft: z.string(),
+  reviewTimeoutMs: z.number().int().positive(),
+})
+
 const Approval = z.object({
   reviewer: z.string().min(1),
   approved: z.boolean(),
   feedback: z.string().optional(),
 })
 
+const PublishedArticle = z.object({
+  topic: z.string(),
+  draft: z.string(),
+  publishedBy: z.string(),
+})
+
 const Article = z.object({
-  topic: z.string().min(1),
+  topic: z.string().default(""),
   draft: z.string().optional(),
   feedback: z.array(z.string()).default([]),
   publishedBy: z.string().optional(),
-  reviewTimeoutMs: z.number().int().positive().default(60_000),
   status: z.enum(["drafting", "awaiting_review", "published", "timed_out"]).default("drafting"),
 })
 
@@ -130,24 +146,31 @@ const articleWorkflow = defineWorkflow({
   maxTransitions: 12,
   steps: ({ step }) => [
     step("draft", {
-      run: async ({ state, ctx, signal, next }) => {
-        if (state.topic.startsWith("forbidden:")) {
+      input: ArticleInput,
+      output: DraftOutput,
+      run: async ({ input, state, ctx, signal }) => {
+        if (input.topic.startsWith("forbidden:")) {
           throw new NonRetriableError("Topic violates editorial policy.", { code: "policy_rejected" })
         }
-        const draft = await ctx.draftWriter(state.topic, state.feedback, signal)
-        return next({ draft, status: "awaiting_review" })
+        const draft = await ctx.draftWriter(input.topic, state.feedback, signal)
+        return { topic: input.topic, draft, reviewTimeoutMs: input.reviewTimeoutMs }
       },
+      pipe: ({ output, next }) =>
+        next({ topic: output.topic, draft: output.draft, status: "awaiting_review" }),
     }),
     step("review", {
-      run: ({ state, signalName, signalData, waitFor, next, goto }) => {
+      input: DraftOutput,
+      // Pure wait + routing gate with no side effects: omit `run` so `pipe` owns parking and routing.
+      pipe: ({ input, signalName, signalData, waitFor, next, goto }) => {
         if (signalName !== "approval") {
           return waitFor("approval", {
-            timeoutMs: state.reviewTimeoutMs,
+            timeoutMs: input.reviewTimeoutMs,
             onTimeout: { goto: "escalate" },
           })
         }
         const decision = Approval.parse(signalData)
         if (!decision.approved) {
+          // Bare `goto("draft")` automatically replays `draft`'s last `ArticleInput` from history.
           return goto("draft", {
             note: decision.feedback ?? "Needs revision",
             patch: draft => {
@@ -160,10 +183,16 @@ const articleWorkflow = defineWorkflow({
       },
     }),
     step("publish", {
-      run: ({ done }) => done({ status: "published" }),
+      output: PublishedArticle,
+      run: ({ state }) => ({
+        topic: state.topic,
+        draft: state.draft ?? "",
+        publishedBy: state.publishedBy ?? "",
+      }),
+      pipe: ({ done }) => done({ status: "published" }),
     }),
     step("escalate", {
-      run: ({ done }) => done({ status: "timed_out" }),
+      pipe: ({ done }) => done({ status: "timed_out" }),
     }),
   ],
 })
@@ -184,29 +213,37 @@ describe("article-review workflow", () => {
     const fake = createFakeWriter()
     harness = await createTestServer({ workflows: [articleWorkflow], ctx: fake.ctx })
 
-    const run = await harness.trigger("article-review", { topic: "Durable signals" })
-    const firstPark = await harness.waitFor(run.id, "waiting")
+    const firstPark = await harness.runUntilWaiting("article-review", {
+      input: { topic: "Durable signals" },
+      externalKey: "art-1",
+    })
     expect(firstPark.currentStep).toBe("review")
     expect(firstPark.waiting?.signal).toBe("approval")
 
-    // Reject first draft -> loops back to `draft` via goto("draft")
-    await harness.signal(run.id, "approval", {
+    // Reject first draft -> loops back to `draft` via bare goto("draft")
+    await harness.signal(firstPark.id, "approval", {
       reviewer: "ada",
       approved: false,
       feedback: "Add a timeout example.",
     })
 
     await harness.waitFor(
-      run.id,
+      firstPark.id,
       candidate => candidate.status === "waiting" && candidate.state.draft === 'Revision 2 for "Durable signals"'
     )
 
     const completedHook = harness.waitForHook("workflow:complete")
-    await harness.signal(run.id, "approval", { reviewer: "ada", approved: true })
+    await harness.signal(firstPark.id, "approval", { reviewer: "ada", approved: true })
 
-    const done = await harness.waitForEnd(run.id)
+    const done = await harness.waitForEnd(firstPark.id)
     expect(done).toMatchObject({
       status: "completed",
+      input: { topic: "Durable signals", reviewTimeoutMs: 60_000 },
+      output: {
+        topic: "Durable signals",
+        draft: 'Revision 2 for "Durable signals"',
+        publishedBy: "ada",
+      },
       state: {
         draft: 'Revision 2 for "Durable signals"',
         feedback: ["Add a timeout example."],
@@ -214,11 +251,16 @@ describe("article-review workflow", () => {
         status: "published",
       },
     })
-    expect((await completedHook).args[0]).toMatchObject({ runId: run.id, status: "completed" })
+    expect((await completedHook).args[0]).toMatchObject({
+      runId: firstPark.id,
+      workflowId: "article-review",
+      externalKey: "art-1",
+      status: "completed",
+    })
 
     // Each `review` visit fires `step:before` twice: first to park on `waitFor("approval")`,
-    // and a second time when the signal resumes `review` with `signalName === "approval"`.
-    expect(harness.hooksOf("step:before").map(e => `${e.args[0].stepId}:v${e.args[0].visit}`)).toEqual([
+    // and a second time when the signal wakes `review.pipe()` with `signalName === "approval"`.
+    expect(harness.recordedHooks("step:before").map(e => `${e.args[0].stepId}:v${e.args[0].visit}`)).toEqual([
       "draft:v1",
       "review:v1",
       "review:v1",
@@ -227,12 +269,15 @@ describe("article-review workflow", () => {
       "review:v2",
       "publish:v1",
     ])
-    expect(harness.hooksOf("wait:resolved")).toHaveLength(2)
+    expect(harness.recordedHooks("wait:resolved")).toHaveLength(2)
 
     // Cursor past the first completion with `after` to await a second run's completion hook
     const firstDoneIndex = (await completedHook).index
     const nextCompleted = harness.waitForHook("workflow:complete", { after: firstDoneIndex + 1 })
-    const secondRun = await harness.trigger("article-review", { topic: "Early signal" })
+    const secondRun = await harness.trigger("article-review", {
+      input: { topic: "Early signal" },
+      externalKey: "art-2",
+    })
     // Send before `review` parks; Pipes buffers the signal and drains it on park.
     await harness.signal(secondRun.id, "approval", { reviewer: "grace", approved: true })
     expect((await nextCompleted).args[0]).toMatchObject({ runId: secondRun.id, status: "completed" })
@@ -243,20 +288,22 @@ describe("article-review workflow", () => {
     const fake = createFakeWriter()
     harness = await createTestServer({ workflows: [articleWorkflow], ctx: fake.ctx })
 
-    const run = await harness.trigger("article-review", { topic: "forbidden: leaked credentials" })
-    const failed = await harness.waitForEnd(run.id)
+    const failed = await harness.runUntilDone("article-review", {
+      input: { topic: "forbidden: leaked credentials" },
+      externalKey: "art-forbidden",
+    })
 
     expect(failed.status).toBe("failed")
     expect(failed.error?.code).toBe("policy_rejected")
-    expect(harness.hooksOf("step:before")).toHaveLength(1)
-    expect(harness.hooksOf("workflow:fail")).toHaveLength(1)
+    expect(harness.recordedHooks("step:before")).toHaveLength(1)
+    expect(harness.recordedHooks("workflow:fail")).toHaveLength(1)
   })
 
   it("aborts an in-flight step on cancel, disposes ctx, and allows retry()", async () => {
     const fake = createFakeWriter({ hangOn: /slow-draft/ })
     harness = await createTestServer({ workflows: [articleWorkflow], ctx: fake.ctx })
 
-    const run = await harness.trigger("article-review", { topic: "slow-draft" })
+    const run = await harness.trigger("article-review", { input: { topic: "slow-draft" } })
     await harness.waitFor(run.id, candidate => candidate.status === "running" && candidate.currentStep === "draft")
 
     const canceled = await harness.cancel(run.id)
@@ -271,8 +318,7 @@ describe("article-review workflow", () => {
     // Restart with a fast writer to demonstrate `retry()` linking a new run
     const fast = createFakeWriter()
     harness = await createTestServer({ workflows: [articleWorkflow], ctx: fast.ctx })
-    const initial = await harness.trigger("article-review", { topic: "Cancelable" })
-    await harness.waitFor(initial.id, "waiting")
+    const initial = await harness.runUntilWaiting("article-review", { input: { topic: "Cancelable" } })
     await harness.cancel(initial.id)
 
     const retried = await harness.retry(initial.id)
@@ -291,8 +337,7 @@ describe("article-review workflow", () => {
     const fake = createFakeWriter()
 
     harness = await createTestServer({ database, workflows: [articleWorkflow], ctx: fake.ctx })
-    const run = await harness.trigger("article-review", { topic: "Restart durability" })
-    await harness.waitFor(run.id, "waiting")
+    const run = await harness.runUntilWaiting("article-review", { input: { topic: "Restart durability" } })
     await harness.stop()
 
     // Reopen the same SQLite file on a fresh server instance and resume the parked run
@@ -309,12 +354,13 @@ describe("article-review workflow", () => {
     harness = await createTestServer({ workflows: [articleWorkflow], ctx: fake.ctx })
 
     // Use a short real duration rather than fake timers
-    const run = await harness.trigger("article-review", { topic: "SLA escalation", reviewTimeoutMs: 80 })
-    const finished = await harness.waitForEnd(run.id)
+    const finished = await harness.runUntilDone("article-review", {
+      input: { topic: "SLA escalation", reviewTimeoutMs: 80 },
+    })
 
     expect(finished.status).toBe("completed")
     expect(finished.state.status).toBe("timed_out")
-    expect(harness.hooksOf("wait:timeout")).toHaveLength(1)
+    expect(harness.recordedHooks("wait:timeout")).toHaveLength(1)
   })
 })
 ```
@@ -335,14 +381,14 @@ describe("workflow graph contracts and in-memory PipeApi", () => {
       id: "invoice",
       state: z.object({ id: z.string() }),
       steps: ({ step }) => [
-        step("validate", { run: ({ next }) => next() }),
-        step("send", { run: ({ done }) => done() }),
+        step("validate", { pipe: ({ next }) => next() }),
+        step("send", { pipe: ({ done }) => done() }),
       ],
     })
 
     expect(invoiceWorkflow.toGraph().steps.map(step => step.id)).toEqual(["validate", "send"])
 
-    const dup = defineStep({ id: "dup", run: ({ done }) => done() })
+    const dup = defineStep({ id: "dup", pipe: ({ done }) => done() })
     expect(() =>
       defineWorkflow({
         id: "bad-workflow",
@@ -356,7 +402,7 @@ describe("workflow graph contracts and in-memory PipeApi", () => {
     const workflow = defineWorkflow({
       id: "ping",
       state: z.object({ ok: z.boolean() }),
-      steps: ({ step }) => [step("finish", { run: ({ done }) => done({ ok: true }) })],
+      steps: ({ step }) => [step("finish", { pipe: ({ done }) => done({ ok: true }) })],
     })
     const harness = await createTestServer({ workflows: [workflow] })
     try {
@@ -388,12 +434,21 @@ import { z } from "zod"
 import { defineWorkflow, PipeClient, PipeError } from "@we-are-singular/pipes"
 import { createTestServer } from "@we-are-singular/pipes/testing"
 
-const OrderState = z.object({
+const OrderInput = z.object({
   orderId: z.string(),
+})
+
+const OrderState = z.object({
+  orderId: z.string().default(""),
   approved: z.boolean().default(false),
 })
 
 const ApprovalPayload = z.object({ approved: z.boolean() })
+
+const OrderResult = z.object({
+  orderId: z.string(),
+  approved: z.boolean(),
+})
 
 const orderWorkflow = defineWorkflow({
   id: "order-approval",
@@ -401,14 +456,16 @@ const orderWorkflow = defineWorkflow({
   signals: { approval: ApprovalPayload },
   steps: ({ step }) => [
     step("approve", {
-      run: ({ signalName, signalData, waitFor, next }) => {
-        if (signalName !== "approval") return waitFor("approval")
+      input: OrderInput,
+      pipe: ({ input, signalName, signalData, waitFor, next }) => {
+        if (signalName !== "approval") return waitFor("approval", { patch: { orderId: input.orderId } })
         const { approved } = ApprovalPayload.parse(signalData)
         return next({ approved })
       },
     }),
     step("complete", {
-      run: ({ done }) => done(),
+      output: OrderResult,
+      run: ({ state }) => ({ orderId: state.orderId, approved: state.approved }),
     }),
   ],
 })
@@ -418,6 +475,7 @@ describe("authenticated HTTP control plane", () => {
     const token = "test-bearer-secret"
     const harness = await createTestServer({
       workflows: [orderWorkflow],
+      uniqueExternalKey: "active",
       http: { port: 0, auth: { type: "bearer", token } },
     })
 
@@ -432,7 +490,10 @@ describe("authenticated HTTP control plane", () => {
 
       // 2. Authenticated client triggers, waits for parked state, signals, and inspects steps
       const client = PipeClient.http<typeof harness.server>({ baseUrl, token })
-      const { run } = await client.trigger("order-approval", { state: { orderId: "ord-1" } })
+      const { run } = await client.trigger("order-approval", {
+        input: { orderId: "ord-1" },
+        externalKey: "ord-1",
+      })
 
       const parked = await client.waitForRun(run.id, { until: r => r.status === "waiting" })
       expect(parked.waiting?.signal).toBe("approval")
@@ -441,6 +502,7 @@ describe("authenticated HTTP control plane", () => {
       const finished = await client.waitForRun(run.id)
       expect(finished.status).toBe("completed")
       expect(finished.state.approved).toBe(true)
+      expect(finished.output).toEqual({ orderId: "ord-1", approved: true })
 
       const steps = await client.listSteps(run.id)
       expect(steps.data.map(s => `${s.stepId}:${s.status}`)).toEqual([
@@ -448,9 +510,14 @@ describe("authenticated HTTP control plane", () => {
         "approve:succeeded",
         "complete:succeeded",
       ])
+      expect(steps.data[0]?.input).toEqual({ orderId: "ord-1" })
+      expect(steps.data[2]?.output).toEqual({ orderId: "ord-1", approved: true })
 
       // 3. Cancel a parked run over HTTP
-      const { run: toCancel } = await client.trigger("order-approval", { state: { orderId: "ord-2" } })
+      const { run: toCancel } = await client.trigger("order-approval", {
+        input: { orderId: "ord-2" },
+        externalKey: "ord-2",
+      })
       await client.waitForRun(toCancel.id, { until: r => r.status === "waiting" })
       const canceled = await client.cancel(toCancel.id)
       expect(canceled.status).toBe("canceled")

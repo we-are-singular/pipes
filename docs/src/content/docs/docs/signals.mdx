@@ -1,13 +1,13 @@
 ---
 title: Signals & human-in-the-loop
-description: Pause runs at zero worker slots with waitFor and sleep, validate payloads across worker nodes with declarative signal schemas, and deliver race-free buffered signals.
+description: Pause runs at zero worker slots with waitFor and delayMs, wake directly into pipe() without re-running run(), validate payloads across worker nodes with declarative signal schemas, and deliver race-free buffered signals.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 import IllustrationFigure from "../../../components/docs/IllustrationFigure.astro"
 import SignalProtocolDiagram from "../../../components/docs/SignalProtocolDiagram.astro"
 
-[`waitFor()`](/docs/reference/directives/) and [`sleep()`](/docs/reference/directives/) park a run durably in the database and free the worker slot immediately—whether the pause lasts two seconds or fourteen days.
+[`waitFor()`](/docs/reference/directives/) and `delayMs` sleeps on [`next()` / `goto()` / `retry()`](/docs/reference/directives/) park a run durably in the database and free the worker slot immediately—whether the pause lasts two seconds or fourteen days.
 
 <IllustrationFigure
   src="/illustrations/signal-gate.jpg"
@@ -18,7 +18,7 @@ import SignalProtocolDiagram from "../../../components/docs/SignalProtocolDiagra
 
 ## Parking a run with `waitFor()`
 
-Call `waitFor(signalName, options?)` from `step.run()` or `step.decide()`:
+Return `waitFor(signalName, options?)` from `step.pipe()`. Because `pipe` runs *after* `run` has already completed and persisted its validated `output`, a step can send an approval request in `run` and park in `pipe` without duplicating the request on wakeup:
 
 ```ts
 import { defineStep } from "@we-are-singular/pipes"
@@ -30,17 +30,22 @@ const ManagerDecision = z.object({
 })
 type ManagerDecision = z.infer<typeof ManagerDecision>
 
-const step = defineStep<ClaimState>()
+const step = defineStep<{ approved: boolean; reviewerNote?: string }>()
 
 export const approve = step({
   id: "approve",
+  input: z.object({ claimId: z.string(), employeeId: z.string(), amountCents: z.number().int() }),
+  output: z.object({ requestId: z.string() }),
   signals: { manager_decision: ManagerDecision },
-  run: ({ state, signalName, signalData, waitFor, next, done }) => {
+  // Executes ONCE: sends the Slack/email notification and persists `{ requestId }`.
+  run: ({ input, ctx }) => ctx.notifier.requestApproval(input),
+  // Signal wakeup re-enters `pipe` directly with the saved `input` and `output`—`run()` never executes twice.
+  pipe: ({ input, output, signalName, signalData, waitFor, next, fail }) => {
     if (signalName !== "manager_decision") {
       return waitFor("manager_decision", {
         meta: {
-          prompt: `Approve $${(state.amountCents / 100).toFixed(2)} for ${state.employeeId}?`,
-          amountCents: state.amountCents,
+          requestId: output.requestId,
+          prompt: `Approve $${(input.amountCents / 100).toFixed(2)} for ${input.employeeId}?`,
         },
         timeoutMs: 7 * 24 * 60 * 60 * 1000, // 7 days (default: 14 days)
         onTimeout: { goto: "escalate" },
@@ -50,15 +55,18 @@ export const approve = step({
     // Pipes validates declared signal schemas before resume; narrow unknown for TypeScript.
     const decision = signalData as ManagerDecision
     if (!decision.approved) {
-      return done({ approved: false, reviewerNote: decision.note ?? "Declined" })
+      return fail(decision.note ?? "Declined by manager", {
+        code: "claim_declined",
+        patch: { approved: false, reviewerNote: decision.note ?? "Declined" },
+      })
     }
     return next({ approved: true, reviewerNote: decision.note })
   },
 })
 ```
 
-<Aside type="caution" title="waitFor() always re-runs step.run() from line 1">
-  Whether `waitFor()` is returned from `run()` or `decide()`, waking invokes that step's `run()` from the top. Gate expensive LLM or API calls behind `state` or `signalName`—or isolate `waitFor()` in its own step—so work does not run twice.
+<Aside type="tip" title="waitFor() wakes directly into pipe()—never re-running run()">
+  When `client.signal()` or `onTimeout: "retry"` wakes a parked step, Pipes skips `run()`, preserves `input` and the saved `output`, and enters `pipe()` with `signalName`/`signalData` (or `timedOutSignal`) set. Chained `waitFor()` calls inside `pipe()` continue preserving `input` and `output`. For pure wait gates with no setup side effect, omit `run` altogether and define only `pipe`.
 </Aside>
 
 ### `waitFor` options
@@ -90,13 +98,15 @@ export const expenseFlow = defineWorkflow({
   },
   steps: ({ step }) => [
     step("verify", {
-      run: ({ next }) => next(),
+      pipe: ({ next }) => next(),
     }),
     step("approve", {
-      run: ({ signalName, signalData, waitFor, next, done }) => {
+      pipe: ({ signalName, signalData, waitFor, next, fail }) => {
         if (signalName !== "manager_decision") return waitFor("manager_decision")
         const decision = signalData as ManagerDecision
-        return decision.approved ? next({ approved: true }) : done({ approved: false })
+        return decision.approved
+          ? next({ approved: true })
+          : fail("Declined", { code: "claim_declined", patch: { approved: false } })
       },
     }),
     // Step-scoped override for a signal on one specific step:
@@ -104,15 +114,17 @@ export const expenseFlow = defineWorkflow({
       signals: {
         manager_decision: EscalatedDecision,
       },
-      run: ({ signalName, signalData, waitFor, next, done }) => {
+      pipe: ({ signalName, signalData, waitFor, next, fail }) => {
         // Always check `signalName`, never `!signalData` — omitted payloads default to `null`.
         if (signalName !== "manager_decision") return waitFor("manager_decision")
         const decision = signalData as EscalatedDecision
-        return decision.approved ? next({ approved: true }) : done({ approved: false })
+        return decision.approved
+          ? next({ approved: true })
+          : fail("Declined on escalation", { code: "claim_declined", patch: { approved: false } })
       },
     }),
     step("payout", {
-      run: ({ done }) => done(),
+      pipe: ({ done }) => done(),
     }),
   ],
 })
@@ -121,7 +133,7 @@ export const expenseFlow = defineWorkflow({
 Why check `signalName` instead of `if (!signalData)`?
 
 - [`client.signal()`](/docs/reference/pipe-client/) defaults omitted `data` to `null`. Checking `if (!signalData)` loops forever on `null`, `false`, `0`, or `""` payloads.
-- [`StepRunContext`](/docs/reference/steps/) types `signalData` as `unknown` because one step can handle multiple signal names. When a schema is declared under `defineWorkflow({ signals })` or `step({ signals })`, Pipes already validates the payload before waking the step—so handlers that check `signalName` can safely narrow `signalData` (for example, `signalData as ManagerDecision`) without mandatory double-parsing, or call `Schema.parse(signalData)` if you prefer runtime narrowing.
+- [`StepPipeContext`](/docs/reference/steps/) types `signalData` as `unknown` because one step can handle multiple signal names. When a schema is declared under `defineWorkflow({ signals })` or `step({ signals })`, Pipes validates the payload before waking `pipe()`—so handlers that check `signalName` can safely narrow `signalData` (for example, `signalData as ManagerDecision`) without mandatory double-parsing, or call `Schema.parse(signalData)` if you prefer runtime narrowing.
 
 Schema lookup order on resume:
 
@@ -181,7 +193,7 @@ console.log(receipt)
 
 - **`idempotencyKey`:** Guarantees at-most-once delivery across retries and webhook replays. Matching `(runId, name, idempotencyKey)` replays return the original `SignalReceipt` with `duplicate: true` (even after the run finishes); mismatched content throws `409` [`idempotency_conflict`](/docs/reference/errors/).
 - **`patch`:** Plain JSON object (not an Immer callback) merged into `state` and validated against `workflow.state` on consume. Invalid patches fail the run with [`state_validation_failed`](/docs/reference/errors/).
-- **`goto`:** Target step ID to jump to instead of resuming the parked step. Payload validation still uses the **parked** step's `signals` schema. Every explicit `goto` (including self-`goto`) increments `visit` and enforces `maxVisits`.
+- **`goto`:** Target step ID to jump to instead of resuming the parked step's `pipe()`. Payload validation still uses the **parked** step's `signals` schema. Every explicit `goto` (including self-`goto`) increments `visit`, enforces `maxVisits`, and runs the target step from `run()`.
 - **`note`:** Audit note recorded on the `signal_received` [`TransitionRecord`](/docs/reference/runs/#transitionrecord).
 
 ### Webhook callback pattern
@@ -208,32 +220,41 @@ if (run) {
 
 See [Webhooks](/docs/cookbook/webhooks/) for a complete runnable callback recipe, and [Delays & timeouts](/docs/cookbook/delays-and-timeouts/) for reminder timeout patterns.
 
-### Reading signal data in the resumed step
+### Reading signal data in the resumed `pipe()`
 
-Without `goto`, the parked step re-runs with `attempt = 1`, `infraAttempt = 1`, `signalName`, and `signalData`, while `run.stepVisits[stepId]` remains `1`. A `waitFor()` + `signal()` cycle persists two [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) rows in `listSteps()`: the first row records `status: "waiting"` and `directive: "wait"` when parking, and the second records `status: "succeeded"` (or the resumed outcome) on resume. Both `signalName` and `signalData` clear on the next transition—persist values later steps need into `state` via `next({ ... })` or `patch`.
+Without `goto`, the parked step resumes directly into `pipe()` with `attempt = 1`, `infraAttempt = 1`, preserved `input` and `output`, `signalName`, and `signalData`, while `run.stepVisits[stepId]` remains `1`. A `waitFor()` + `signal()` cycle persists two [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) rows in `listSteps()`: the first row records `status: "waiting"` and `directive: "wait"` when parking, and the second records `status: "succeeded"` (or `"failed"` on `fail()`) on resume. Both `signalName` and `signalData` clear on the next transition—persist values later steps need into `state` via `next({ ... })` or `patch`.
 
 ## Handling wait timeouts (`onTimeout`)
 
 | `onTimeout` policy | Outcome | State-machine behavior |
 | --- | --- | --- |
 | **`"fail"` (default)** | `wait_timeout` | Fails the run with [`wait_timeout`](/docs/reference/errors/) and marks the attempt failed. |
-| **`"retry"`** | `wait_timeout` | Resumes the **same** step with `attempt = 1`, unchanged `visit`, `signalName = null`, `signalData = undefined`, and `timedOutSignal` set to the timed-out signal name. Counts against `maxTransitions`. |
-| **`{ goto: stepId }`** | `wait_timeout` | Jumps to `stepId` with `timedOutSignal` set to the timed-out signal name, incrementing `visit` and enforcing `maxVisits` and `maxTransitions`. |
+| **`"retry"`** | `wait_timeout` | Resumes the **same** step's `pipe()` directly (without re-running `run()`) with `attempt = 1`, unchanged `visit`, preserved `input`/`output`, `signalName = undefined`, `signalData = undefined`, and `timedOutSignal` set to the timed-out signal name. Counts against `maxTransitions`. |
+| **`{ goto: stepId }`** | `wait_timeout` | Jumps to `stepId` (executing `run` + `pipe`) with `timedOutSignal` set to the timed-out signal name, incrementing `visit` and enforcing `maxVisits` and `maxTransitions`. |
 
-[`StepRunContext.timedOutSignal`](/docs/reference/steps/) (`string | null`) is `null` on initial entry, normal transitions, and after a real signal arrives, and is set to the timed-out signal name when `onTimeout: "retry"` or `onTimeout: { goto }` fires. That lets single-wait `onTimeout: "retry"` steps branch directly on timeout without synthetic state flags:
+[`StepPipeContext.timedOutSignal`](/docs/reference/steps/) (`string | undefined`) is `undefined` on initial entry, normal transitions, and after a real signal arrives, and is set to the timed-out signal name when `onTimeout: "retry"` or `onTimeout: { goto }` fires. That lets single-wait `onTimeout: "retry"` steps branch directly on timeout without synthetic state flags:
 
 ```ts
 const awaitApproval = step({
   id: "await_approval",
   signals: { approval: ManagerDecision },
-  run: ({ signalName, signalData, timedOutSignal, waitFor, next, done }) => {
+  pipe: ({ signalName, signalData, timedOutSignal, waitFor, next, fail }) => {
     if (signalName === "approval") {
       const decision = signalData as ManagerDecision
-      return decision.approved ? next({ approved: true }) : done({ approved: false })
+      return decision.approved
+        ? next({ approved: true })
+        : fail("Declined", { code: "claim_declined", patch: { approved: false } })
     }
 
     if (timedOutSignal === "approval") {
-      return done({ approved: false, reviewerNote: "Timed out waiting for approval" })
+      // Atomically persist a timeout note to state and fail the run in one transition.
+      return fail("Approval timed out", {
+        code: "approval_timeout",
+        note: "Approval timed out",
+        patch: draft => {
+          draft.notes.push("Timed out waiting for approval")
+        },
+      })
     }
 
     return waitFor("approval", {
@@ -250,7 +271,7 @@ To **retry a wait once and fail (or escalate) on the second timeout** without sy
 const awaitApproval = step({
   id: "await_approval",
   signals: { approval: ManagerDecision },
-  run: ({ signalName, signalData, timedOutSignal, waitFor, next, done }) => {
+  pipe: ({ signalName, signalData, timedOutSignal, waitFor, next, done }) => {
     if (signalName === "approval") {
       const decision = signalData as ManagerDecision
       return decision.approved ? next({ approved: true }) : done({ approved: false })
@@ -274,46 +295,23 @@ const awaitApproval = step({
 
 When sending three or more reminders across repeated `onTimeout: "retry"` cycles (where `visit` stays unchanged and `attempt` resets to `1`), combine `timedOutSignal` with a reminder counter patched onto `state` via `waitFor(name, { patch })`.
 
-### Persisting a timeout note before failing on timeout #1
+## Durable delays with `delayMs` and cancellation
 
-- **Complete early with a note:** Return `done(patch)` directly when `timedOutSignal` is set (as in the first `awaitApproval` example above) to commit the note and finish with `status: "completed"`.
-- **Fail on the first timeout with a persisted note:** Throwing [`NonRetriableError`](/docs/reference/errors/) directly commits no `StatePatch`. To end in `status: "failed"` on the **first** timeout with a custom error code *and* keep a timeout note in `run.state`, commit the patch in one transition before throwing—either jump via `goto("timeout_failed", { patch })` into a terminal step that throws `NonRetriableError`, or use a two-attempt `retry({ patch })` hop inside the same step (note: `retry()` advances immediately to `attempt = 2` without parking for a second wait):
-
-```ts
-import { NonRetriableError } from "@we-are-singular/pipes"
-
-// Inside an onTimeout: "retry" step (`onTimeout: "retry"` resets attempt to 1;
-// `retry()` increments attempt to 2 and clears `timedOutSignal`):
-if (attempt > 1) {
-  // Hop 2: gate on `attempt > 1` (not `notes.length`) so a later `client.retry(run.id)`
-  // starts cleanly at `attempt === 1` instead of immediately re-failing.
-  throw new NonRetriableError("Approval timed out", { code: "approval_timeout" })
-}
-
-if (timedOutSignal === "approval") {
-  // Hop 1: commit the timeout note durably to state before failing on attempt 2.
-  return retry({
-    note: "Approval timed out",
-    patch: draft => {
-      draft.notes.push("Timed out waiting for approval")
-    },
-  })
-}
-```
-
-## Durable timers with `sleep()` and cancellation
-
-Use [`sleep(durationMs, { patch? })`](/docs/reference/directives/) (`durationMs >= 0`, finite) for a fixed delay before advancing to the **next** step:
+Use optional `delayMs` (finite, `>= 0`) on [`next()`](/docs/reference/directives/), [`goto()`](/docs/reference/directives/), or [`retry()`](/docs/reference/directives/) to sleep durably at zero worker slots before moving the cursor:
 
 ```ts
 const cooldown = step({
   id: "cooldown",
-  run: ({ sleep }) => sleep(24 * 60 * 60 * 1000, { patch: { reminderQueued: true } }),
+  pipe: ({ next }) =>
+    next(
+      { reminderQueued: true },
+      { delayMs: 24 * 60 * 60 * 1000, note: "Wait 24h before sending reminder" }
+    ),
 })
 ```
 
-- `sleep()` commits `patch`, sets `run.status = "sleeping"`, frees the worker slot and any entity lock, and advances to the **next** step (or completes after the final step). In `client.listSteps()`, that attempt row permanently keeps `status: "sleeping"` and `directive: "sleep"` even after the timer elapses and the run advances or completes.
-- To pause and re-run the **same** step, use [`retry({ delayMs })`](/docs/reference/directives/).
+- `next(patch, { delayMs })` commits `patch`, records `StepAttemptRecord.status = "succeeded"` with the step's validated `output`, sets `run.status = "sleeping"`, frees the worker slot and any entity lock, and advances to `steps[i + 1]` (or completes on the final step) once `delayMs` elapses.
+- Use `goto(target, { delayMs, input?, patch? })` to sleep before jumping to another step, or `retry({ delayMs, input?, patch? })` to sleep before re-running the current step.
 - [`client.cancel(runId)`](/docs/reference/pipe-client/) cancels a `waiting` or `sleeping` run immediately; future signals reject with `410 run_finished` and expired timers do nothing.
 
 <CardGrid>
@@ -325,11 +323,11 @@ const cooldown = step({
   <LinkCard
     title="Delays & timeouts recipe"
     href="/docs/cookbook/delays-and-timeouts/"
-    description="Use sleep(), timedOutSignal, and onTimeout policies for reminder flows."
+    description="Use delayMs sleeps, timedOutSignal, and onTimeout policies for reminder flows."
   />
   <LinkCard
     title="Errors & retries"
     href="/docs/errors-and-retries/"
-    description="How retry(), step.retryPolicy, and NonRetriableError interact."
+    description="How fail(), retry(), step.retryPolicy, and NonRetriableError interact."
   />
 </CardGrid>

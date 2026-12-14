@@ -43,7 +43,7 @@ describe("expenseClaimWorkflow definition", () => {
       defineWorkflow({
         id: "bad id with spaces",
         state: ClaimState,
-        steps: ({ step }) => [step("verify", { run: ({ done }) => done() })],
+        steps: ({ step }) => [step("verify", { pipe: ({ done }) => done() })],
       })
     ).toThrow(PipeError)
   })
@@ -83,17 +83,20 @@ describe("support-triage workflow", () => {
     })
     stopServer = () => testServer.stop()
 
-    // Note: TestPipeServer.trigger takes `state` as the 2nd positional arg and returns typed PipeRun.
-    const created = await testServer.trigger("support-triage", { id: "t-1" })
-    const done = await testServer.waitForEnd(created.id)
+    // Trigger and wait in one call with `runUntilDone` (or call `trigger` + `waitForEnd`).
+    const done = await testServer.runUntilDone("support-triage", {
+      input: { id: "t-1", subject: "Resetting MFA" },
+    })
 
     expect(done.status).toBe("completed")
+    expect(done.input).toEqual({ id: "t-1", subject: "Resetting MFA" })
+    expect(done.output).toEqual({ ok: true, reason: "" })
     expect(done.state.approved).toBe(true)
     expect(done.state.notes).toEqual(["Add reproduction steps"])
     expect(done.stepVisits).toEqual({ draft: 2, review: 2 })
 
     // Default listHistory limit is 50; pass `{ limit: 200 }` or paginate for long cycles.
-    const transitions = await testServer.client.listHistory(created.id)
+    const transitions = await testServer.client.listHistory(done.id)
     expect(transitions.data.map(t => t.outcome)).toEqual([
       "created",
       "next",
@@ -105,15 +108,15 @@ describe("support-triage workflow", () => {
 })
 ```
 
-<Aside type="note" title="Signature difference: testServer.trigger vs client.trigger">
-  `testServer.trigger(workflowId, state, options?)` accepts `state` as the **second positional argument** and returns [`PipeRun`](/docs/reference/runs/#piperun) directly. [`PipeClient.trigger(workflowId, { state, ... })`](/docs/reference/pipe-client/) wraps `state` in an options object and returns `{ run, created }`.
+<Aside type="note" title="testServer.trigger vs client.trigger">
+  `testServer.trigger(workflowId, options?)` accepts the exact same `{ input?, state?, externalKey?, idempotencyKey?, startAt? }` object as [`PipeClient.trigger()`](/docs/reference/pipe-client/) (omitting the second argument when both `input` and `state` are optional), returning [`PipeRun`](/docs/reference/runs/#piperun) directly instead of `{ run, created }`. Use `testServer.runUntilDone(workflowId, options?)` or `testServer.runUntilWaiting(workflowId, options?)` to trigger and wait in a single call.
 </Aside>
 
-Key `TestPipeServer` helpers: `trigger`, `signal`, `cancel`, `retry`, `waitFor(runId, status | predicate, { timeoutMs? })`, `waitForEnd(runId, { timeoutMs? })` (10s default timeout), `events`, `hooksOf(name)`, `waitForHook(name, { after?, timeoutMs? })` (5s default timeout; rejects with a plain `Error`—not [`PipeError`](/docs/reference/errors/)—on timeout or `stop()`), and `stop()`. See [Testing harness reference](/docs/reference/testing/) for full signatures.
+Key `TestPipeServer` helpers: `trigger`, `runUntilDone`, `runUntilWaiting`, `signal`, `cancel`, `retry`, `waitFor(runId, status | predicate, { timeoutMs? })`, `waitForEnd(runId, { timeoutMs? })` (10s default timeout), `events`, `hooksOf(name)`, `recordedHooks(name?)`, `waitForHook(name, { after?, timeoutMs? })` (5s default timeout; rejects with a plain `Error`—not [`PipeError`](/docs/reference/errors/)—on timeout or `stop()`), and `stop()`. See [Testing harness reference](/docs/reference/testing/) for full signatures.
 
 ### Faster suites with a shared server
 
-`createTestServer().stop()` waits up to ~1 second for OpenWorkflow's background schedule-loop tick even when the server is idle. For larger suites, share one server across a `describe` block with `beforeAll`/`afterAll` and reset mutable fake stubs behind `defineContext()` in `beforeEach`:
+For larger suites, share one server across a `describe` block with `beforeAll`/`afterAll` and reset mutable fake stubs behind `defineContext()` in `beforeEach`:
 
 ```ts
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
@@ -143,8 +146,10 @@ describe("support-triage (shared server)", () => {
   })
 
   it("completes with the active stub", async () => {
-    const run = await testServer.trigger("support-triage", { id: "t-1" })
-    expect((await testServer.waitForEnd(run.id)).status).toBe("completed")
+    const done = await testServer.runUntilDone("support-triage", {
+      input: { id: "t-1", subject: "SSO login" },
+    })
+    expect(done.status).toBe("completed")
   })
 })
 ```
@@ -152,38 +157,39 @@ describe("support-triage (shared server)", () => {
 When reusing a server across tests, use unique `externalKey`/`idempotencyKey` values per test and pass `{ after: testServer.events.length }` to `waitForHook()`.
 
 <Aside type="caution" title="Do not use fake timers with createTestServer">
-  `TestPipeServer` and Pipes' worker loop rely on real Node timers (`setTimeout` / `setInterval`). Never call `vi.useFakeTimers()` in tests using `createTestServer`. Pass short `timeoutMs` or `delayMs` values (`50`–`150ms`) in fixtures instead. For **early buffered signals** (`signal()` before `waitFor()` parks), keep `waitForEnd` timeouts at `1_500ms` or higher so the 1-second sweeper has margin to wake the wait.
+  `TestPipeServer` and Pipes' worker loop rely on real Node timers (`setTimeout` / `setInterval`). Never call `vi.useFakeTimers()` in tests using `createTestServer`. Pass short `timeoutMs` or `delayMs` values (`50`–`150ms`) in fixtures instead. For **early buffered signals** (`signal()` before `waitFor()` parks), keep `waitForEnd` timeouts at `1_500ms` or higher so the sweeper has margin to wake the wait.
 </Aside>
 
 ## Testing `waitFor`, signals, and hooks
 
-Use `waitFor(run.id, "waiting")` (or a predicate `(run) => boolean`) and `waitForHook()` to assert pause/resume sequences deterministically:
+Use `runUntilWaiting()` / `waitFor(run.id, "waiting")` and `waitForHook()` to assert pause/resume sequences and enriched hook payloads deterministically:
 
 ```ts
-it("parks on specialist_help and resumes with validated advice", async () => {
+it("parks on specialist_help and resumes directly into pipe with validated advice", async () => {
   const testServer = await createTestServer({
     workflows: [approvalFlow],
     ctx,
   })
   stopServer = () => testServer.stop()
 
-  const run = await testServer.trigger("manual-approval", { ticketId: "t-7" })
-  const parked = await testServer.waitFor(
-    run.id,
-    r => r.status === "waiting" && r.waiting?.signal === "specialist_help"
-  )
+  const parked = await testServer.runUntilWaiting("manual-approval", {
+    externalKey: "ticket-7",
+    state: { ticketId: "t-7" },
+  })
 
   expect(parked.waiting?.signal).toBe("specialist_help")
 
   const parkedHook = await testServer.waitForHook("wait:parked")
+  expect(parkedHook.args[0].workflowId).toBe("manual-approval")
+  expect(parkedHook.args[0].externalKey).toBe("ticket-7")
   expect(parkedHook.args[0].waiting.signal).toBe("specialist_help")
 
-  await testServer.signal(run.id, "specialist_help", { advice: "Rotate API key" })
+  await testServer.signal(parked.id, "specialist_help", { advice: "Rotate API key" })
 
-  const finished = await testServer.waitForEnd(run.id)
+  const finished = await testServer.waitForEnd(parked.id)
   expect(finished.status).toBe("completed")
   expect(finished.state.resolution).toBe("Rotate API key")
-  expect(testServer.hooksOf("wait:resolved")).toHaveLength(1)
+  expect(testServer.recordedHooks("wait:resolved")).toHaveLength(1)
 })
 ```
 
@@ -218,7 +224,9 @@ const remote = PipeClient.http<typeof testServer.server>({
   fetch: req => api.fetch(req),
 })
 
-const { run } = await remote.trigger("support-triage", { state: { id: "t-http" } })
+const { run } = await remote.trigger("support-triage", {
+  input: { id: "t-http", subject: "HTTP test" },
+})
 const done = await remote.waitForRun(run.id)
 expect(done.status).toBe("completed")
 ```

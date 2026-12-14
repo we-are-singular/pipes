@@ -14,7 +14,7 @@ hero:
 
 import ArchitectureMap from "../../../components/docs/ArchitectureMap.astro"
 
-`@we-are-singular/pipes` is an embeddable TypeScript durable workflow orchestrator for Node.js 26+. Model workflows as typed steps over immutable JSON state validated by any [Standard Schema v1](https://standardschema.dev/) library (Zod, Valibot, or ArkType). Each step returns a [control directive](/docs/reference/directives/) (`next`, `done`, `goto`, `retry`, `waitFor`, or `sleep`), and [`PipeServer`](/docs/reference/pipe-server/) executes runs durably on SQLite or PostgreSQL.
+`@we-are-singular/pipes` is an embeddable TypeScript durable workflow orchestrator for Node.js 26+. Model workflows as typed steps over immutable JSON state validated by any [Standard Schema v1](https://standardschema.dev/) library (Zod, Valibot, or ArkType). Each step separates pure work (`run`: validated `input` + frozen `state` -> validated `output`) from state mutation and routing (optional `pipe`, defaulting to `next()`, returning one of six [control directives](/docs/reference/directives/): `next`, `goto`, `retry`, `waitFor`, `done`, or `fail`), and [`PipeServer`](/docs/reference/pipe-server/) executes runs durably on SQLite or PostgreSQL.
 
 Pipes stays framework-agnostic: wire AI SDKs, agent runtimes, browsers, or HTTP services once through [`defineContext()`](/docs/reference/context/) with static, per-step, or two-tier memoized lifecycles and automatic `[Symbol.asyncDispose]` cleanup.
 
@@ -23,7 +23,7 @@ import { type InferContext, defineContext, defineWorkflow } from "@we-are-singul
 import { z } from "zod"
 
 export const ctx = defineContext({
-  review: async (text: string) => text.length > 20,
+  review: async (text: string) => ({ ok: text.length > 20 }),
 })
 
 declare module "@we-are-singular/pipes" {
@@ -34,11 +34,15 @@ declare module "@we-are-singular/pipes" {
 
 export const reviewWorkflow = defineWorkflow({
   id: "review-doc",
-  state: z.object({ doc: z.string(), approved: z.boolean().default(false) }),
+  state: z.object({ approved: z.boolean().default(false) }),
   steps: ({ step }) => [
     step("check", {
-      run: async ({ state, ctx, signalName, done, waitFor }) => {
-        if (signalName !== "manual_override" && !(await ctx.review(state.doc))) {
+      input: z.object({ doc: z.string() }),
+      output: z.object({ ok: z.boolean() }),
+      run: ({ input, ctx }) => ctx.review(input.doc),
+      // Signal wakeups re-enter `pipe` directly with saved `output`—`ctx.review()` never runs twice.
+      pipe: ({ output, signalName, done, waitFor }) => {
+        if (!output.ok && signalName !== "manual_override") {
           return waitFor("manual_override")
         }
         return done({ approved: true })
@@ -57,11 +61,11 @@ export const reviewWorkflow = defineWorkflow({
 | [Quick Start](/docs/getting-started/) | Build a durable two-step workflow on SQLite `:memory:`, pause for a signal, and expose `/v1` HTTP routes. |
 | [Recommended project layout](/docs/project-layout/) | Register ambient context once, organize single-file or multi-file workflows, and connect remote callers via `import type`. |
 | [Core concepts](/docs/concepts/) | Understand execution roles, `defineContext()` lifecycles, deterministic replay, and the stateless HTTP control plane. |
-| [Workflows & state](/docs/workflows/) | Define workflows with compile-time `goto()` checking, immutable Immer JSON state, Standard Schema validation, and `concurrencyKey`. |
-| [Steps](/docs/steps/) | Author `run()`/`decide()` steps with `defineStep`, validate outputs, and inject disposable dependencies via `defineContext()`. |
-| [Directives & loops](/docs/directives/) | Control transitions with `next`, `done`, `goto`, `retry`, `waitFor`, `sleep`, state patches, and bounded loops. |
-| [Signals & human-in-the-loop](/docs/signals/) | Park runs at zero worker slots with declarative signal schemas and race-free buffering. |
-| [Errors & retries](/docs/errors-and-retries/) | Separate semantic `retry()` loops from infrastructure `retryPolicy` backoff and `NonRetriableError`. |
+| [Workflows & state](/docs/workflows/) | Define workflows with structural state slices, linear `A.output -> B.input` & `goto()` checking, immutable Immer JSON state, `uniqueExternalKey: "active"`, and `concurrencyKey`. |
+| [Steps](/docs/steps/) | Author strict `run` + optional `pipe` steps with typed `input`/`output`, `history.last`/`all`, and disposable `defineContext()` dependencies. |
+| [Directives & loops](/docs/directives/) | Control transitions with `next`, `goto`, `retry` (all with durable `delayMs`), `waitFor`, `done`, `fail`, Immer patches, and bounded loops. |
+| [Signals & human-in-the-loop](/docs/signals/) | Park runs at zero worker slots with declarative signal schemas, race-free buffering, and direct `pipe()` wakeup without re-running `run()`. |
+| [Errors & retries](/docs/errors-and-retries/) | Separate domain `fail()`, semantic `retry()` loops, infrastructure `retryPolicy` backoff, and `NonRetriableError`. |
 | [Cancellation & recovery](/docs/cancellation/) | Propagate `AbortSignal`, cancel runs durably across nodes, and recover terminal runs with `client.retry()`. |
 | [Deploying & operations](/docs/deploying/) | Run single-process SQLite or multi-node PostgreSQL topologies, worker lifecycle, migrations, telemetry, and hooks. |
 | [HTTP control plane](/docs/http-api/) | Expose a fail-closed `/v1` API via `api.listen()`, Node `http`, Fastify v5, Express, or Hono. |

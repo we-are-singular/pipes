@@ -9,7 +9,7 @@ Pipes treats cancellation and recovery as first-class durable operations. Active
 
 ## Cooperative cancellation and `AbortSignal` (`signal`)
 
-Every `step.run()`, `step.decide()`, and per-step [`defineContext()`](/docs/reference/context/) call receives a Web `AbortSignal` (`signal`). Forward it to `fetch()`, database drivers, and external SDK sessions. Four runtime events fire `signal`:
+Every `step.run()`, `step.pipe()`, and per-step [`defineContext()`](/docs/reference/context/) call receives a Web `AbortSignal` (`signal`). Forward it to `fetch()`, database drivers, and external SDK sessions. Four runtime events fire `signal`:
 
 | Event | Trigger | Behavior |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ export const callWebhook = step({
   id: "call_webhook",
   timeoutMs: 15_000,
   retryPolicy: { maximumAttempts: 3 },
-  run: async ({ state, signal, next }) => {
+  run: async ({ state, signal }) => {
     const response = await fetch(state.webhookUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -42,13 +42,14 @@ export const callWebhook = step({
       })
     }
     if (!response.ok) throw new Error(`Webhook transient failure (${response.status})`)
-    return next({ delivered: true })
+    return { status: response.status }
   },
+  pipe: ({ next }) => next({ delivered: true }),
 })
 ```
 
 <Aside type="caution" title="Never swallow AbortError inside step.run()">
-  When catching around `fetch(..., { signal })` or an SDK call, always re-throw if `signal.aborted` is `true`. Returning a normal directive after swallowing an abort prevents Pipes from classifying the timeout, cancel, or graceful shutdown yield.
+  When catching around `fetch(..., { signal })` or an SDK call, always re-throw if `signal.aborted` is `true`. Returning a normal value after swallowing an abort prevents Pipes from classifying the timeout, cancel, or graceful shutdown yield.
 </Aside>
 
 ## Safe cleanup on abort
@@ -62,18 +63,15 @@ Clean up step-scoped handles without masking `signal` aborts:
 export const syncBatch = step({
   id: "sync_batch",
   timeoutMs: 30_000,
-  run: async ({ state, ctx, signal, next }) => {
+  run: async ({ state, ctx, signal }) => {
     const handle = await ctx.openTempHandle(state.batchId)
     try {
-      const count = await handle.upload({ signal })
-      return next({ uploadedCount: count })
-    } catch (error) {
-      if (signal.aborted) throw error
-      throw error
+      return await handle.upload({ signal })
     } finally {
       await handle.release()
     }
   },
+  pipe: ({ output, next }) => next({ uploadedCount: output }),
 })
 ```
 
@@ -83,7 +81,7 @@ export const syncBatch = step({
 
 1. **Commits durably first:** Writes `status = "canceled"`, appends a `cancel` transition, expires pending buffered signals, and releases any `concurrencyKey` lock in one transaction. Mid-step workers are fenced by `transition_seq` and cannot overwrite state later.
 2. **Aborts active workers across nodes:** Aborts any local worker immediately and broadcasts cancellation to remote PostgreSQL workers via `LISTEN`/`NOTIFY` (`worker.cancelCheckMs` fallback polls durable cancels if notifications are disabled or interrupted).
-3. **Emits lifecycle hooks and stops waits:** Emits [`workflow:cancel`](/docs/reference/hooks/) and stops pending `waitFor()` waits or `sleep()` timers.
+3. **Emits lifecycle hooks and stops waits:** Emits [`workflow:cancel`](/docs/reference/hooks/) and stops pending `waitFor()` waits or `delayMs` sleep timers.
 
 Idempotency and error behavior:
 
@@ -102,6 +100,9 @@ const retried = await client.retry(failedRun.id, {
   // Omitted (`undefined`): resumes from `failedRun.currentStep`.
   // `null`: restarts from step 0. Or pass any declared step ID:
   startAt: "payout",
+  // Optional primer input override for the target step (validated eagerly against target step's `input` schema).
+  // When omitted, Pipes replays `failedRun.input` (at steps[0]) or the target step's last recorded `input`.
+  input: { claimId: "c-42", amountCents: 12_500, accountNumber: "corrected-iban-123" },
   // Optional partial state patch validated against workflow.state.
   patch: { accountNumber: "corrected-iban-123" },
   note: "Corrected beneficiary account after bank rejection",
@@ -117,7 +118,8 @@ Key rules for [`RetryOptions`](/docs/reference/pipe-client/):
 - **Only `failed` or `canceled` runs are retryable:** Active or `completed` runs throw `PipeError` (`409` [`run_not_retryable`](/docs/reference/errors/)).
 - **Not idempotent:** `RetryOptions` has no `idempotencyKey`; calling `retry()` twice creates two new runs.
 - **`startAt`:** Omit (`undefined`) to resume at `failedRun.currentStep`; pass `null` to restart at `steps[0]`; or pass any declared step ID.
-- **Fresh budgets & lineage:** Copies final state (plus optional `patch` validated against `workflow.state`), resets visit/transition counts and metrics to zero, sets `retriedFromRunId`, and inherits `externalKey` (exempt from `uniqueExternalKey: true` conflicts).
+- **Target step `input` replay or override:** Pass explicit `input` to override the target step's payload (validated eagerly against that step's `input` schema). When `input` is omitted, Pipes replays `failedRun.input` when starting at `steps[0]` or the target step's last recorded `input` from `pipes_step_attempts`, throwing HTTP `400` [`step_input_missing`](/docs/reference/errors/) eagerly if the target step requires input and none was ever recorded.
+- **Fresh budgets & lineage:** Copies final state (plus optional `patch` validated against `workflow.state`), resets visit/transition counts and metrics to zero, sets `retriedFromRunId`, and inherits `externalKey` (exempt from `uniqueExternalKey: true` conflicts; under `uniqueExternalKey: "active"`, succeeds as long as no other active run holds that `(workflowId, externalKey)`).
 
 <CardGrid>
   <LinkCard

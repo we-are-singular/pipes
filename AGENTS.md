@@ -16,20 +16,21 @@ Read the matching document before making architectural or contract changes:
 
 ## Module boundaries
 
-- `src/core/`: Pure Functional Core (`defineContext`, `PipeRegister`, `defineStep`, `defineWorkflow`, branded directives, Immer + Standard Schema state validation, pure deterministic reducer, step runner, errors). Zero database, HTTP, OpenWorkflow, or AI SDK imports belong here.
-- `src/runtime/` (Slice 2): OpenWorkflow execution bridge, `PipeServer`, `PipeClient` (`PipeClient.open` + `PipeClient.http`), `pipes_*` stores (SQLite and PostgreSQL), `ControlBus`, `AbortRegistry`, logger, and `hookable` lifecycle hooks.
-- `src/http/` and `src/client/` (Slice 3): Stateless Hono Web Standard `PipeApi`, fail-closed auth, Node, Fastify, Express, and Hono adapters, and remote HTTP client transport (`PipeClient.http`).
-- `src/testing/` (Slice 2): Deterministic test helpers for consumers.
-- `docs/` (Slice 4): Isolated static Astro + Starlight documentation site (excluded from library `tsconfig` and npm package files).
+- `src/core/`: Pure Functional Core (`defineContext`, `PipeRegister` with `ctx`/`meta`/`stepMeta`, `defineStep` with strict `run` + optional `pipe`, `defineWorkflow` with structural state-slice, linear `A.output -> B.input`, and `goto()` target/input checks, 6 branded directives (`next`, `goto`, `retry`, `waitFor`, `done`, `fail`) with unified `delayMs`, minimal 2-method `history`, Immer + Standard Schema state validation, pure deterministic reducer, step runner, errors). Zero database, HTTP, OpenWorkflow, or AI SDK imports belong here.
+- `src/runtime/`: OpenWorkflow execution bridge, `PipeServer`, `PipeClient` (`PipeClient.open` + `PipeClient.http`), `pipes_*` stores (SQLite and PostgreSQL, `uniqueExternalKey: boolean | "active"`), `ControlBus`, `AbortRegistry`, logger, and `hookable` lifecycle hooks.
+- `src/http/` and `src/client/`: Stateless Hono Web Standard `PipeApi`, fail-closed auth, Node, Fastify, Express, and Hono adapters, and remote HTTP client transport (`PipeClient.http`).
+- `src/testing/`: Deterministic test helpers for consumers.
+- `docs/`: Isolated static Astro + Starlight documentation site (excluded from library `tsconfig` and npm package files).
 
 ## Architecture invariants
 
 - **Zero agent-framework coupling:** Core types, state, and telemetry (`StepMetrics`, `RunMetrics`, `StepSpan`) stay completely agnostic of AML, LLMs, or AI SDKs. Agent runtimes plug in through `defineContext()` and `PipeServer`'s `ctx` option.
-- **Deterministic replay:** Workflow driver loops never read `pipes_*` tables, `Date.now()`, or `Math.random()`. All directives and Immer draft patches resolve inside `step.run`, returning plain JSON `DurableStepOutcome` values.
+- **Strict `run` + optional `pipe`:** `run` receives frozen read-only `state`, `input`, and `history`, never receives directives, and returns validated `output`. Optional `pipe` (defaulting to `next()`) owns all state mutations (via directive `patch`) and all routing; waking from `waitFor()` re-enters `pipe` directly with preserved `input` and `output` without re-running `run()`. Legacy `decide` hooks and standalone `sleep` directives are retired.
+- **Deterministic replay:** Workflow driver loops never read `pipes_*` tables, `Date.now()`, or `Math.random()`. All `run`/`pipe` execution, directives, and Immer draft patches resolve inside `step.run`, returning plain JSON `DurableStepOutcome` values (stored in internal `pipes_step_attempts.outcome`, separate from clean user `pipes_step_attempts.output`).
 - **OpenWorkflow boundaries:** Never wrap `step.sleep` or `step.waitForSignal` in outer `try/catch` (private unwind errors must propagate). Always pass `retryPolicy: { maximumAttempts: 1 }` to OpenWorkflow so `pipes` owns step retries and `NonRetriableError` classification.
 - **Resource ownership:** Never call `.end()` on externally injected database pools. Dispose `ctx` resources via `[Symbol.asyncDispose]` when present (per-step for per-step factories and two-tier inner closures; on `PipeServer.stop()` for static context objects and two-tier cached inner functions).
 - **Error model:** Use `PipeError` (with string `code`, optional HTTP `status`, and `details`) and branded `NonRetriableError`. Do not introduce one-off error subclasses unless callers need distinct runtime behavior.
-- **Migration immutability:** Entries in `pipesMigrations()` (`src/runtime/stores/schema.ts`) are immutable once shipped and locked by SHA-256 digests in `tests/unit/runtime/schema.test.ts`. Never edit existing migration versions; always append a new version entry.
+- **Migration immutability:** Shipped migrations `v1`, `v2`, and `v3` in `pipesMigrations()` (`src/runtime/stores/schema.ts`) are immutable once shipped and locked by SHA-256 digests in `tests/unit/runtime/schema.test.ts`. Never edit existing migration versions; always append a new version entry.
 
 ## Testing standards
 

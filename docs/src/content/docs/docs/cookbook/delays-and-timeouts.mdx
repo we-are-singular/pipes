@@ -1,6 +1,6 @@
 ---
 title: Delays & SLA timeouts
-description: Schedule durable cooldown timers with sleep(), send multi-stage SLA reminders and escalations with waitFor() timeouts, and fan out concurrent I/O with Promise.all.
+description: Schedule durable cooldown delays with delayMs, send multi-stage SLA reminders and escalations with waitFor() timeouts, and fan out concurrent I/O with Promise.all.
 sidebar:
   label: Delays & SLA timeouts
 ---
@@ -8,32 +8,32 @@ sidebar:
 import { Aside, Badge, Steps } from "@astrojs/starlight/components"
 
 <div class="cookbook-intro">
-  <p>Run parallel pre-checks inside a step, send reminders and escalate automatically when approvals miss their SLA window, and park runs on durable cooldown timers without holding worker slots.</p>
+  <p>Run parallel pre-checks inside a step, send reminders and escalate automatically when approvals miss their SLA window, and schedule durable cooldown delays without holding worker slots.</p>
   <div class="cookbook-intro__badges">
     <Badge text="SQLite" variant="note" />
   </div>
 </div>
 
 ```text
-  enrich (Promise.all fan-out) ──▶ awaitApproval ──▶ cooldown (sleep) ──▶ finalize (done)
-                                     │       ▲
-                      1st SLA timeout│       │onTimeout: "retry" (timedOutSignal)
-                                     ▼       │
-                                  sendReminder
-                                     │
-                      2nd SLA timeout│ onTimeout: { goto: "escalate" }
-                                     ▼
-                                  escalate (done)
+  enrich (Promise.all fan-out) ──▶ awaitApproval ──[next({ delayMs })]──▶ finalize (done)
+                                      │       ▲
+                       1st SLA timeout│       │onTimeout: "retry" (wakes into pipe)
+                                      ▼       │
+                                   sendReminder
+                                      │
+                       2nd SLA timeout│ onTimeout: { goto: "escalate" }
+                                      ▼
+                                   escalate (done)
 ```
 
-This standalone recipe runs on [SQLite](/docs/adapters/sqlite/) (`":memory:"`) with no external services or schedulers. All waits and sleeps persist in the database and survive worker restarts.
+This standalone recipe runs on [SQLite](/docs/adapters/sqlite/) (`":memory:"`) with no external services or schedulers. All waits and `delayMs` timers persist in the database and survive worker restarts.
 
 ## Goal
 
-- **In-step parallel fan-out:** run concurrent fraud and inventory checks with `Promise.all` bound to `signal` (`AbortSignal`), rolling both into [`recordMetrics()`](/docs/reference/steps/).
-- **Multi-stage SLA reminders:** park on [`waitFor("partner_approval", { timeoutMs, onTimeout: "retry" })`](/docs/reference/directives/) and check `timedOutSignal === "partner_approval"` to send a reminder when the first window expires.
-- **Automatic escalation:** arm `onTimeout: { goto: "escalate" }` for the second window so unanswered runs route to an escalation step instead of failing.
-- **Zero-slot durable delays:** park in `"sleeping"` with [`sleep(durationMs)`](/docs/reference/directives/) before advancing automatically to `finalize`.
+- **In-step parallel fan-out:** run concurrent fraud and inventory checks with `Promise.all` bound to `signal` (`AbortSignal`), rolling both into [`recordMetrics()`](/docs/reference/steps/#recording-metrics).
+- **Direct `pipe` wakeups on `waitFor()`:** call `requestPartnerApproval` once in `awaitApproval.run()`, then park in `awaitApproval.pipe()` with [`waitFor("partner_approval", { timeoutMs, onTimeout: "retry" })`](/docs/reference/directives/). Both signal delivery and `onTimeout: "retry"` wake directly into `pipe` with saved `input`/`output` without re-running `run()`.
+- **Multi-stage SLA reminders & escalation:** check `timedOutSignal === "partner_approval"` inside `pipe` to send a reminder and arm `onTimeout: { goto: "escalate" }` for the second window.
+- **Zero-slot durable delays:** pass `{ delayMs }` to [`next()`](/docs/reference/directives/) so the run parks in `"sleeping"` at zero worker slots before forwarding `output` to `finalize`.
 
 ## Prerequisites
 
@@ -47,6 +47,7 @@ Save as `delays-and-timeouts.ts` and run directly with Node 26.
 import { defineContext, defineWorkflow, PipeServer, type InferContext } from "@we-are-singular/pipes"
 import { z } from "zod"
 
+const approvalRequests: string[] = []
 const reminders: string[] = []
 const escalations: string[] = []
 const timeouts: string[] = []
@@ -63,6 +64,7 @@ const ctx = defineContext(() => ({
   },
   requestPartnerApproval: async (orderId: string, signal: AbortSignal) => {
     signal.throwIfAborted()
+    approvalRequests.push(orderId)
     return { partnerJobId: `pjob-${orderId}` }
   },
   sendReminder: async (orderId: string, partnerJobId: string, signal: AbortSignal) => {
@@ -84,22 +86,40 @@ declare module "@we-are-singular/pipes" {
   }
 }
 
-// 2. Workflow schemas & single-file definition
-const PartnerApproval = z.object({
-  approvalRef: z.string().min(1),
-})
-
-const OrderState = z.object({
+// 2. Primer input, linear step payloads, and mutable workflow state
+const OrderInput = z.object({
   orderId: z.string().min(1),
   sku: z.string().min(1),
   firstSlaMs: z.number().int().positive().default(150),
   finalSlaMs: z.number().int().positive().default(150),
   settleDelayMs: z.number().int().nonnegative().default(80),
+})
+
+const EnrichOutput = OrderInput.extend({
+  fraudScore: z.number(),
+})
+
+const PartnerRequest = EnrichOutput.extend({
+  partnerJobId: z.string(),
+})
+
+const PartnerApproval = z.object({
+  approvalRef: z.string().min(1),
+})
+
+const OrderReceipt = z.object({
+  orderId: z.string(),
+  approvalRef: z.string().nullable(),
+  status: z.enum(["fulfilled", "escalated"]),
+})
+
+const OrderState = z.object({
+  orderId: z.string().default(""),
   fraudScore: z.number().optional(),
   partnerJobId: z.string().optional(),
   approvalRef: z.string().optional(),
   status: z
-    .enum(["received", "awaiting_approval", "reminded", "approved", "cooling_down", "fulfilled", "escalated"])
+    .enum(["received", "awaiting_approval", "reminded", "approved", "fulfilled", "escalated"])
     .default("received"),
 })
 
@@ -110,72 +130,91 @@ const fulfillmentWorkflow = defineWorkflow({
   maxTransitions: 12,
   steps: ({ step }) => [
     step("enrich", {
-      run: async ({ state, ctx, signal, next, recordMetrics }) => {
+      input: OrderInput,
+      output: EnrichOutput,
+      run: async ({ input, ctx, signal, recordMetrics }) => {
         const startedAt = performance.now()
 
         // Fan out independent I/O inside one step; pass `signal` so cancel or timeout aborts both calls.
         const [fraud, stock] = await Promise.all([
-          ctx.checkFraud(state.orderId, signal),
-          ctx.reserveStock(state.sku, signal),
+          ctx.checkFraud(input.orderId, signal),
+          ctx.reserveStock(input.sku, signal),
         ])
-        const { partnerJobId } = await ctx.requestPartnerApproval(state.orderId, signal)
 
         recordMetrics({
           counters: { externalChecks: 2, stockReserved: stock.reserved ? 1 : 0 },
           spans: [{ name: "enrich.fanout", durationMs: Math.round(performance.now() - startedAt) }],
         })
 
-        return next({ fraudScore: fraud.score, partnerJobId, status: "awaiting_approval" })
+        return { ...input, fraudScore: fraud.score }
       },
+      pipe: ({ output, next }) =>
+        next({
+          orderId: output.orderId,
+          fraudScore: output.fraudScore,
+          status: "awaiting_approval",
+        }),
     }),
     step("awaitApproval", {
-      run: async ({ state, signalName, signalData, timedOutSignal, ctx, signal, waitFor, next }) => {
+      input: EnrichOutput,
+      output: PartnerRequest,
+      run: async ({ input, ctx, signal }) => {
+        // Executes once before `pipe` parks on `waitFor()`. Waking on signal or `onTimeout: "retry"`
+        // re-enters `pipe` directly with this saved `output`, never calling the partner API twice.
+        const { partnerJobId } = await ctx.requestPartnerApproval(input.orderId, signal)
+        return { ...input, partnerJobId }
+      },
+      pipe: async ({ output, signalName, signalData, timedOutSignal, ctx, signal, waitFor, next }) => {
         if (signalName === "partner_approval") {
           const event = PartnerApproval.parse(signalData)
-          return next({ status: "approved", approvalRef: event.approvalRef })
+          // Commit `approved`, park in `status: "sleeping"` for `settleDelayMs` at 0 worker slots,
+          // then advance to `finalize` forwarding `output`.
+          return next(
+            { status: "approved", approvalRef: event.approvalRef },
+            { delayMs: output.settleDelayMs, note: `Holding ${output.settleDelayMs}ms before fulfillment` }
+          )
         }
 
         if (timedOutSignal === "partner_approval") {
-          await ctx.sendReminder(state.orderId, state.partnerJobId ?? "unknown", signal)
+          await ctx.sendReminder(output.orderId, output.partnerJobId, signal)
           return waitFor("partner_approval", {
-            timeoutMs: state.finalSlaMs,
+            timeoutMs: output.finalSlaMs,
             onTimeout: { goto: "escalate" },
             patch: { status: "reminded" },
           })
         }
 
-        // First entry (`timedOutSignal === null`): park for the initial SLA window.
-        // `onTimeout: "retry"` re-enters this step with `timedOutSignal === "partner_approval"`.
+        // Initial entry (`timedOutSignal === undefined`): park for the first SLA window.
+        // `onTimeout: "retry"` wakes directly into `pipe` with `timedOutSignal === "partner_approval"`.
         return waitFor("partner_approval", {
-          timeoutMs: state.firstSlaMs,
+          timeoutMs: output.firstSlaMs,
           onTimeout: "retry",
-          patch: { status: "awaiting_approval" },
+          patch: { partnerJobId: output.partnerJobId, status: "awaiting_approval" },
         })
       },
     }),
-    step("cooldown", {
-      run: ({ state, sleep }) => {
-        // Parks durably in `status: "sleeping"` (0 worker slots), then advances automatically to `finalize`.
-        return sleep(state.settleDelayMs, { patch: { status: "cooling_down" } })
-      },
-    }),
     step("finalize", {
-      run: async ({ state, ctx, signal, done }) => {
-        await ctx.completeOrder(state.orderId, state.approvalRef ?? "", signal)
-        // Return `done()` so the happy path ends cleanly without falling through to `escalate`.
-        return done({ status: "fulfilled" })
+      input: PartnerRequest,
+      output: OrderReceipt,
+      run: async ({ input, state, ctx, signal }) => {
+        await ctx.completeOrder(input.orderId, state.approvalRef ?? "", signal)
+        return { orderId: input.orderId, approvalRef: state.approvalRef ?? null, status: "fulfilled" as const }
       },
+      // Return `done()` so the happy path completes and persists `OrderReceipt` on `run.output` without reaching `escalate`.
+      pipe: ({ done }) => done({ status: "fulfilled" }),
     }),
     step("escalate", {
-      run: async ({ state, ctx, signal, done }) => {
+      output: OrderReceipt,
+      run: async ({ state, ctx, signal }) => {
         await ctx.escalateOrder(state.orderId, signal)
-        return done({ status: "escalated" })
+        return { orderId: state.orderId, approvalRef: null, status: "escalated" as const }
       },
+      pipe: ({ done }) => done({ status: "escalated" }),
     }),
   ],
 })
 
-// 3. Runnable demo exercising approval + cooldown and SLA reminder -> escalation
+// 3. Runnable demo exercising approval + delayMs cooldown and SLA reminder -> escalation
 const server = new PipeServer({
   workflows: [fulfillmentWorkflow],
   ctx,
@@ -183,30 +222,32 @@ const server = new PipeServer({
   logger: { level: "silent" },
   hooks: {
     "wait:timeout": event => {
-      timeouts.push(`${event.stepId}:${event.signal}`)
+      timeouts.push(`${event.workflowId}:${event.externalKey}:${event.stepId}:${event.signal}`)
     },
   },
 })
 
 await server.start()
 try {
-  // Path A: Parallel fan-out -> partner approval -> durable sleep cooldown -> finalize
+  // Path A: Parallel fan-out -> partner approval -> durable `delayMs` cooldown -> finalize
   const { run: fast } = await server.client.trigger("order-fulfillment", {
     externalKey: "ord-100",
-    state: { orderId: "ord-100", sku: "SKU-42", firstSlaMs: 1_000, finalSlaMs: 1_000, settleDelayMs: 60 },
+    input: { orderId: "ord-100", sku: "SKU-42", firstSlaMs: 1_000, finalSlaMs: 1_000, settleDelayMs: 60 },
   })
   await server.client.signal(fast.id, "partner_approval", { approvalRef: "apr-100" })
   const fastDone = await server.client.waitForRun(fast.id, { timeoutMs: 5_000 })
-  console.info(`ord-100 -> status=${fastDone.state.status}, checks=${fastDone.metrics.counters.externalChecks}`)
+  console.info(
+    `ord-100 -> status=${fastDone.state.status}, output=${JSON.stringify(fastDone.output)}, checks=${fastDone.metrics.counters.externalChecks}`
+  )
 
   // Path B: First SLA timeout -> reminder sent -> second SLA timeout -> escalate
   const { run: stalled } = await server.client.trigger("order-fulfillment", {
     externalKey: "ord-200",
-    state: { orderId: "ord-200", sku: "SKU-99", firstSlaMs: 120, finalSlaMs: 120, settleDelayMs: 50 },
+    input: { orderId: "ord-200", sku: "SKU-99", firstSlaMs: 120, finalSlaMs: 120, settleDelayMs: 50 },
   })
   const stalledDone = await server.client.waitForRun(stalled.id, { timeoutMs: 5_000 })
   console.info(
-    `ord-200 -> status=${stalledDone.state.status}, reminders=${reminders.join(",")}, escalations=${escalations.join(",")}, timeouts=${timeouts.length}`
+    `ord-200 -> status=${stalledDone.state.status}, partnerCalls=${approvalRequests.filter(id => id === "ord-200").length}, reminders=${reminders.join(",")}, escalations=${escalations.join(",")}, timeouts=${timeouts.length}`
   )
 } finally {
   await server.stop()
@@ -220,23 +261,24 @@ node delays-and-timeouts.ts
 ```
 
 ```text
-ord-100 -> status=fulfilled, checks=2
-ord-200 -> status=escalated, reminders=ord-200:pjob-ord-200, escalations=ord-200, timeouts=2
+ord-100 -> status=fulfilled, output={"orderId":"ord-100","approvalRef":"apr-100","status":"fulfilled"}, checks=2
+ord-200 -> status=escalated, partnerCalls=1, reminders=ord-200:pjob-ord-200, escalations=ord-200, timeouts=2
 ```
 
 ## Key takeaways
 
 <Steps>
-1. **Detecting wait timeouts with `timedOutSignal`.** When [`waitFor()`](/docs/reference/directives/) expires with `onTimeout: "retry"` (or `onTimeout: { goto }`), Pipes sets `timedOutSignal` on [`StepRunContext`](/docs/reference/steps/) to the timed-out signal name (`null` on initial entry, normal hops, and after a real signal arrives). Checking `timedOutSignal === "partner_approval"` sends the reminder and arms `onTimeout: { goto: "escalate" }` without adding an extra boolean to state.
-2. **Zero-slot delays with [`sleep()`](/docs/reference/directives/).** `cooldown` releases the worker slot while `"sleeping"` and advances automatically to `finalize`. `finalize` returns [`done()`](/docs/reference/directives/) so completed orders never fall through to `escalate`.
+1. **`waitFor()` wakes directly into `pipe`.** `awaitApproval.run()` calls `requestPartnerApproval()` once and persists `PartnerRequest`. When the signal arrives or `onTimeout: "retry"` fires, Pipes re-enters only `pipe` with the saved `input`/`output` and `timedOutSignal === "partner_approval"` (`undefined` on initial entry and real signal delivery) — `partnerCalls` stays `1` even across SLA reminders.
+2. **Zero-slot durable delays with `delayMs`.** Passing `{ delayMs }` to [`next()`](/docs/reference/directives/) (also supported on `goto()` and `retry()`) commits the state patch, releases the worker slot while `status: "sleeping"`, and advances to `finalize` forwarding `output` once the delay elapses. `finalize` returns [`done()`](/docs/reference/directives/) so completed orders never fall through to `escalate`.
 3. **In-step `Promise.all` fan-out.** Steps run sequentially, while any single step can fan out concurrent I/O via `Promise.all([...])`. Pass `signal` to every branch so cancellation or `step.timeoutMs` aborts all calls together.
-4. **Observing SLA misses.** Subscribe to `"wait:timeout"` on [`PipeHooks`](/docs/reference/hooks/) to emit SLA breach metrics or alerts whenever a wait window expires.
+4. **Enriched SLA breach hooks.** `"wait:timeout"` on [`PipeHooks`](/docs/reference/hooks/) carries `workflowId`, `externalKey`, `stepId`, and `signal` so SLA alerts and metrics correlate straight back to your business ID.
 </Steps>
 
 ## Failure and operational notes
 
 - **Idempotent fan-out branches.** If one `Promise.all` branch fails or the worker crashes before `enrich` commits, `enrich` re-runs from the start. Key external side effects (`reserveStock`, `requestPartnerApproval`) by `orderId` or `runId`.
-- **Durable timers across restarts.** Both `sleep()` and `waitFor({ timeoutMs })` persist their wake deadline in SQLite or PostgreSQL — restarting the worker never resets or loses an active SLA clock.
+- **Durable timers across restarts.** Both `delayMs` holds and `waitFor({ timeoutMs })` persist their wake deadline in SQLite or PostgreSQL — restarting the worker never resets or loses an active SLA clock.
+- **`onTimeout: { goto }` targets.** Because `onTimeout: { goto: "escalate" }` does not pass an explicit `input` override, `escalate` omits a required `input` schema and reads `state.orderId`.
 - **Combining with inbound webhooks.** If the approval arrives from a third-party HTTP callback, verify signatures and deliver the signal idempotently using the pattern in [Webhooks](/docs/cookbook/webhooks/).
 
 <Aside type="tip" title="Testing timeouts deterministically">

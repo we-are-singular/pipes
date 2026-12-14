@@ -65,6 +65,9 @@ export const ctx = defineContext(async ({ logger }) => {
 declare module "@we-are-singular/pipes" {
   interface PipeRegister {
     ctx: InferContext<typeof ctx>
+    // Optional: type workflow `meta` and step `meta` across defineWorkflow, defineStep, and listWorkflows().
+    meta: { ownerTeam: string }
+    stepMeta: { kind: "agent" | "gate" | "io" }
   }
 }
 ```
@@ -91,16 +94,17 @@ import { z } from "zod"
 
 export const onboardingWorkflow = defineWorkflow({
   id: "onboarding",
+  meta: { ownerTeam: "people-ops" },
   state: z.object({
-    employeeId: z.string(),
     checked: z.boolean().default(false),
   }),
   steps: ({ step }) => [
     step("check", {
-      run: async ({ state, ctx, done }) => {
-        const res = await ctx.policyCheck({ employeeId: state.employeeId })
-        return done({ checked: res.ok })
-      },
+      meta: { kind: "io" },
+      input: z.object({ employeeId: z.string() }),
+      output: z.object({ ok: z.boolean() }),
+      run: ({ input, ctx }) => ctx.policyCheck({ employeeId: input.employeeId }),
+      pipe: ({ output, done }) => done({ checked: output.ok }),
     }),
   ],
 })
@@ -108,7 +112,7 @@ export const onboardingWorkflow = defineWorkflow({
 
 ### Multi-file workflow (`src/workflows/<name>/`)
 
-When step bodies grow larger or mix `.ts` and `.tsx` (for example, AML JSX steps), put schemas in `state.ts`, bind `const step = defineStep<ClaimState>()` in each step module, and assemble them in `workflow.ts`:
+When step bodies grow larger or mix `.ts` and `.tsx` (for example, AML JSX steps), put schemas in `state.ts`, bind each step to the structural slice of state it actually reads or patches (`defineStep<ApproveSlice>()`), and assemble the exported step definitions in `workflow.ts`:
 
 ```ts title="src/workflows/expense-claim/state.ts"
 import { z } from "zod"
@@ -133,13 +137,19 @@ export type ManagerDecision = z.infer<typeof ManagerDecisionSchema>
 
 ```ts title="src/workflows/expense-claim/steps/approve.ts"
 import { defineStep } from "@we-are-singular/pipes"
-import type { ClaimState, ManagerDecision } from "../state.ts"
+import type { ManagerDecision } from "../state.ts"
 
-const step = defineStep<ClaimState>()
+interface ApproveSlice {
+  approved: boolean
+  reviewerNote?: string
+}
+
+const step = defineStep<ApproveSlice>()
 
 export const approve = step({
   id: "approve",
-  run: ({ state, signalName, signalData, waitFor, next, done }) => {
+  meta: { kind: "gate" },
+  pipe: ({ state, signalName, signalData, waitFor, next, fail }) => {
     if (state.approved) return next()
     if (signalName !== "manager_decision") {
       return waitFor("manager_decision", {
@@ -149,7 +159,10 @@ export const approve = step({
     const decision = signalData as ManagerDecision
     return decision.approved
       ? next({ approved: true, reviewerNote: decision.note })
-      : done({ approved: false, reviewerNote: decision.note ?? "Rejected" })
+      : fail(decision.note ?? "Rejected by manager", {
+          code: "claim_rejected",
+          patch: { approved: false, reviewerNote: decision.note ?? "Rejected" },
+        })
   },
 })
 ```
@@ -164,6 +177,7 @@ import { verify } from "./steps/verify.ts"
 export const expenseClaimWorkflow = defineWorkflow({
   id: "expense-claim",
   version: "1",
+  meta: { ownerTeam: "finance" },
   state: ClaimState,
   maxTransitions: 15,
   concurrencyKey: state => `employee:${state.employeeId}`,
@@ -174,11 +188,11 @@ export const expenseClaimWorkflow = defineWorkflow({
 })
 ```
 
-`defineWorkflow` still verifies every literal `goto()` target across `verify.ts`, `approve.ts`, and `payout.ts` at compile time.
+`defineWorkflow` checks structural slice compatibility (`TStateOut extends TStepState`), linear `A.output -> B.input` handoffs, and every literal `goto()` target and `{ input }` across `verify.ts`, `approve.ts`, and `payout.ts` at compile time.
 
 #### Zero-schema step modules (`types.ts` + `workflow.ts`)
 
-If you prefer keeping Zod (or Valibot/ArkType) completely out of individual step files, place a plain TypeScript `interface` in `types.ts`, import it with `import type` in `steps/*.ts`, and keep the runtime Standard Schema validator in `workflow.ts`:
+If you prefer keeping Zod (or Valibot/ArkType) completely out of individual step files, place a plain TypeScript `interface` (or per-step slice interface) in `types.ts`, import it with `import type` in `steps/*.ts`, and keep the runtime Standard Schema validator in `workflow.ts`:
 
 ```ts title="src/workflows/release/types.ts"
 export interface ReleaseState {
@@ -193,13 +207,15 @@ export interface ReleaseState {
 import { defineStep } from "@we-are-singular/pipes"
 import type { ReleaseState } from "../types.ts"
 
-const step = defineStep<ReleaseState>()
+const step = defineStep<Pick<ReleaseState, "releaseId" | "artifacts">>()
 
 export const prepare = step({
   id: "prepare",
-  run: ({ state }) => draft => {
-    draft.artifacts.push(`${state.releaseId}.tar.gz`)
-  },
+  run: ({ state }) => `${state.releaseId}.tar.gz`,
+  pipe: ({ output, next }) =>
+    next(draft => {
+      draft.artifacts.push(output)
+    }),
 })
 ```
 
@@ -224,7 +240,7 @@ export const releaseWorkflow = defineWorkflow({
 
 Keep two TypeScript rules in mind when separating `interface` types from runtime schemas:
 
-- **Match `z.output<typeof Schema>` mutability on `interface State`:** `StepDefinition<TState>` is invariant in `TState`, so property and array mutability on `interface ReleaseState` must match the schema output type (for example `artifacts: string[]` for `z.array(z.string())`, not `readonly string[]`).
+- **Match `z.output<typeof Schema>` mutability on slice interfaces:** `defineWorkflow` checks `TStateOut extends TStepState`, and Immer drafts inside `pipe` mutate arrays in place, so property and array mutability on your state or slice interface must match the schema output type (for example `artifacts: string[]` for `z.array(z.string())`, not `readonly string[]`).
 - **Annotate `run.state` as `DeepReadonly<State>`:** [`PipeRun<ReleaseState>["state"]`](/docs/reference/runs/#piperun) is typed as `DeepReadonly<ReleaseState>` (making `artifacts` `readonly string[]` at read sites). In callers and tests, annotate snapshots with `DeepReadonly<ReleaseState>`, `PipeRun<ReleaseState>["state"]`, or [`InferWorkflowState<WorkerServer, "release">`](/docs/reference/pipe-client/#type-inference-helpers) rather than mutable `ReleaseState`.
 
 ### Parameterizing timeouts with a workflow factory
@@ -243,10 +259,10 @@ export function createOrderWorkflow(config: { readonly reviewTimeoutMs?: number 
     state: OrderState,
     steps: ({ step }) => [
       step("verify", {
-        run: ({ state, next }) => next({ verified: state.totalCents > 0 }),
+        pipe: ({ state, next }) => next({ verified: state.totalCents > 0 }),
       }),
       step("review", {
-        run: ({ signalName, waitFor, next }) =>
+        pipe: ({ signalName, waitFor, next }) =>
           signalName === "manager_decision"
             ? next({ approved: true })
             : waitFor("manager_decision", { timeoutMs: reviewTimeoutMs }),

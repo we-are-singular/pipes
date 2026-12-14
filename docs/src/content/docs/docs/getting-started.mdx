@@ -81,17 +81,12 @@ Define your dependencies once with [`defineContext`](/docs/reference/context/) a
 Create `src/triage.ts`:
 
 ```ts title="src/triage.ts"
-import {
-  type InferContext,
-  NonRetriableError,
-  defineContext,
-  defineWorkflow,
-} from "@we-are-singular/pipes"
+import { type InferContext, defineContext, defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 
 export const ctx = defineContext(() => ({
   review: async (draft: string) => ({
-    ok: draft.length >= 25,
+    ok: draft.length >= 40,
     reason: "Draft must include full troubleshooting steps",
   }),
 }))
@@ -102,9 +97,12 @@ declare module "@we-are-singular/pipes" {
   }
 }
 
+const TicketInput = z.object({
+  id: z.string().min(1),
+  subject: z.string().min(1),
+})
+
 const TicketState = z.object({
-  id: z.string(),
-  draft: z.string().optional(),
   notes: z.array(z.string()).default([]),
   approved: z.boolean().default(false),
 })
@@ -115,24 +113,27 @@ export const supportTriage = defineWorkflow({
   maxTransitions: 20,
   steps: ({ step }) => [
     step("draft", {
+      input: TicketInput,
+      output: z.object({ draft: z.string() }),
       maxVisits: 3,
-      run: ({ state, next, recordMetrics }) => {
-        if (!state.id.trim()) {
-          throw new NonRetriableError("Ticket id is required", { code: "invalid_input" })
-        }
+      run: ({ input, state, recordMetrics }) => {
         const text =
           state.notes.length > 0
-            ? `Revised article for ${state.id} (${state.notes.join("; ")})`
-            : `Draft for ${state.id}`
+            ? `Revised article for ${input.id} (${input.subject}): ${state.notes.join("; ")}`
+            : `Draft for ${input.id}: ${input.subject}`
 
         recordMetrics({ counters: { draftsGenerated: 1 } })
-        return next({ draft: text })
+        return { draft: text }
       },
+      // Omitting `pipe` defaults to `next()`, forwarding `output` to `review.input`.
     }),
     step("review", {
-      run: ({ state, ctx }) => ctx.review(state.draft ?? ""),
-      decide: ({ output, next, goto }) => {
+      input: z.object({ draft: z.string() }),
+      output: z.object({ ok: z.boolean(), reason: z.string() }),
+      run: ({ input, ctx }) => ctx.review(input.draft),
+      pipe: ({ output, next, goto }) => {
         if (!output.ok) {
+          // Bare `goto("draft")` replays `draft`'s last recorded input automatically.
           return goto("draft", {
             note: output.reason,
             patch: state => {
@@ -149,9 +150,9 @@ export const supportTriage = defineWorkflow({
 
 Key mechanics:
 
-- `run` executes side effects (`ctx.review`) and returns a typed value; `decide` inspects `output` and returns a [directive](/docs/reference/directives/).
-- [`goto("draft", ...)`](/docs/reference/directives/) jumps back to `draft` with an Immer [`StatePatch`](/docs/reference/directives/). `defineWorkflow` validates at compile time and runtime that every `goto` target matches a step ID in the workflow. Cross-step loops are bounded by `maxVisits` (default `5`, set to `3` above) and `maxTransitions`; same-step [`retry()`](/docs/reference/directives/) loops are bounded by `maxAttempts` (default `3`).
-- [`next(patch)`](/docs/reference/directives/) advances to the next step and completes the run on the final step (`review`). [`done(patch)`](/docs/reference/directives/) completes immediately from any step.
+- **`run` does the work; `pipe` mutates state and routes:** `run` receives validated `input`, frozen read-only `state`, `ctx`, and `history`, and returns validated `output`. It never receives directives. Optional `pipe` (defaulting to `next()`) receives `output` plus the six [directives](/docs/reference/directives/) (`next`, `goto`, `retry`, `waitFor`, `done`, `fail`).
+- **Typed step handoffs & `goto()` checks:** `defineWorkflow` verifies at compile time that `draft.output` matches `review.input` and that every `goto()` target matches a step ID in the workflow. Cross-step loops are bounded by `maxVisits` (default `5`, set to `3` above) and `maxTransitions`; same-step [`retry()`](/docs/reference/directives/) loops are bounded by `maxAttempts` (default `3`).
+- **Terminal completion:** [`next(patch)`](/docs/reference/directives/) advances to the next step and completes the run on the final step (`review`), persisting `review`'s `output` onto `run.output`. [`done(patch)`](/docs/reference/directives/) completes immediately from any step, and [`fail(message, { code?, patch?, note? })`](/docs/reference/directives/) fails terminally with an atomic state patch.
 
 ## 3. Run the workflow and inspect its audit trail
 
@@ -172,10 +173,10 @@ await server.start()
 
 try {
   const { run } = await server.client.trigger("support-triage", {
-    // Domain lookup key for listRuns({ externalKey }) (non-unique by default).
+    // Domain lookup key for listRuns({ externalKey }) (non-unique by default; set uniqueExternalKey: "active" to reject overlapping runs).
     // Use idempotencyKey instead to deduplicate retried trigger() calls.
     externalKey: "ticket-42",
-    state: { id: "t-42" },
+    input: { id: "t-42", subject: "Resetting MFA" },
   })
 
   // waitForRun() resolves for all terminal statuses ("completed", "failed", "canceled");
@@ -184,6 +185,8 @@ try {
   if (finished.status !== "completed") {
     console.error("Run did not complete:", finished.status, finished.error)
   } else {
+    console.log("Run input:", finished.input)
+    console.log("Run output:", finished.output)
     console.log("Final state:", finished.state)
     console.log("Metrics:", finished.metrics)
   }
@@ -212,25 +215,25 @@ node src/run.ts
 Execution trace:
 
 ```text
-trigger({ id: "t-42" })
-  -> draft (visit 1): "Draft for t-42" -> next()
+trigger({ input: { id: "t-42", subject: "Resetting MFA" } })
+  -> draft (visit 1): { draft: "Draft for t-42: Resetting MFA" } -> implicit next()
   -> review (visit 1): too short -> goto("draft", patch: notes.push(...))
-  -> draft (visit 2): "Revised article for t-42 (...)" -> next()
-  -> review (visit 2): approved -> next({ approved: true }) -> completed
+  -> draft (visit 2): replays TicketInput -> { draft: "Revised article for t-42 ..." } -> implicit next()
+  -> review (visit 2): approved -> next({ approved: true }) -> completed (run.output = { ok: true, ... })
 ```
 
 <Steps>
 
 1. `server.start()` opens SQLite, runs schema migrations, and starts the worker loop.
-2. `server.client.trigger()` infers allowed workflow IDs and `TicketState` input types at compile time and validates `state` at runtime against `TicketState` (invalid input throws [`state_validation_failed`](/docs/reference/errors/)).
-3. If `draft` throws [`NonRetriableError`](/docs/reference/errors/), `waitForRun()` resolves with `finished.status === "failed"` and `finished.error` populated (`{ code: "invalid_input", message, stepId: "draft", retryable: false }`).
-4. `listHistory()` returns the append-only [`TransitionRecord`](/docs/reference/runs/#transitionrecord) ledger with JSON patches for every state change.
+2. `server.client.trigger()` infers allowed workflow IDs, step 0's `input` type (`TicketInput`), and optional `state` (omitted here because every `TicketState` field has a default). Invalid payloads fail eagerly with HTTP `400` ([`step_input_invalid`](/docs/reference/errors/) or `state_validation_failed`).
+3. Every [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) from `listSteps()` stores clean user `input` and `output` alongside metrics and status, ready for backoffice and admin UIs.
+4. `listHistory()` returns the append-only [`TransitionRecord`](/docs/reference/runs/#transitionrecord) ledger with RFC-6902 JSON patches for every state change.
 
 </Steps>
 
 ## 4. Pause for human input with `waitFor` and `signal`
 
-Steps can park durably for hours or days at zero worker slots. Create `src/wait-example.ts`:
+Steps can park durably for hours or days at zero worker slots. Steps with no side effects can define `pipe` alone, and steps with both `run` and `pipe` never re-run `run()` when a signal arrives—Pipes preserves `input` and `output` and re-enters `pipe()` directly. Create `src/wait-example.ts`:
 
 ```ts title="src/wait-example.ts"
 import { PipeServer, defineWorkflow } from "@we-are-singular/pipes"
@@ -252,7 +255,8 @@ const approvalFlow = defineWorkflow({
   },
   steps: ({ step }) => [
     step("await_approval", {
-      run: ({ signalName, signalData, waitFor, done }) => {
+      // Pure wait step: `run` is omitted and `pipe` owns parking and resuming.
+      pipe: ({ signalName, signalData, waitFor, done }) => {
         // Check signalName (not !signalData) so null/empty payloads never re-park in a loop.
         if (signalName !== "specialist_help") {
           return waitFor("specialist_help", {
@@ -293,11 +297,11 @@ try {
 }
 ```
 
-When `specialist_help` arrives, Pipes validates the payload against `SpecialistHelpSchema` before resuming and re-runs `await_approval` from line 1 with `signalName` and `signalData` set on [`StepRunContext`](/docs/reference/steps/).
+When `specialist_help` arrives, Pipes validates the payload against `SpecialistHelpSchema` before resuming and enters `await_approval`'s `pipe()` directly with `signalName` and `signalData` set on [`StepPipeContext`](/docs/reference/steps/).
 
 ## 5. Expose the HTTP control plane
 
-Add an `http` block to [`PipeServer`](/docs/reference/pipe-server/) or call `server.api(...)` on a running server. [`PipeApi`](/docs/reference/pipe-api/) is fail-closed: configure `auth` (or pass `allowUnauthenticated: true` for local development). Export `type WorkerServer = typeof server` so remote callers get full workflow and signal type inference via `import type` with zero runtime worker imports.
+Add an `http` block to [`PipeServer`](/docs/reference/pipe-server/) or call `server.api(...)` on a running server. [`PipeApi`](/docs/reference/pipe-api/) is fail-closed: configure `auth` (or pass `allowUnauthenticated: true` for local development). Export `type WorkerServer = typeof server` so remote callers get full workflow, input, output, and signal type inference via `import type` with zero runtime worker imports.
 
 ```ts title="src/serve.ts"
 import { PipeClient, PipeServer } from "@we-are-singular/pipes"
@@ -323,9 +327,11 @@ try {
     token: process.env.PIPES_TOKEN ?? "dev-secret",
   })
 
-  const { run } = await remote.trigger("support-triage", { state: { id: "t-100" } })
+  const { run } = await remote.trigger("support-triage", {
+    input: { id: "t-100", subject: "SSO login" },
+  })
   const finished = await remote.waitForRun(run.id)
-  console.log(finished.status, finished.state)
+  console.log(finished.status, finished.output, finished.state)
 } finally {
   await server.stop()
 }

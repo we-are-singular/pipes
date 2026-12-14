@@ -67,6 +67,7 @@ import { claimWorkflow } from "./workflows/claims.ts"
 const server = new PipeServer({
   workflows: [claimWorkflow],
   database: { sqlite: "./claims.db" }, // create parent folders first if using a subfolder like .pipes/
+  uniqueExternalKey: "active",
 })
 await server.start()
 
@@ -76,7 +77,7 @@ const app = Fastify()
 app.post("/claims", async (request, reply) => {
   const body = request.body as { id: string; amount: number }
   const { run, created } = await server.client.trigger("claims", {
-    state: body,
+    input: body,
     externalKey: body.id,
     idempotencyKey: `claim:${body.id}`,
   })

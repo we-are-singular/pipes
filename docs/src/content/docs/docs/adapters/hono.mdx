@@ -144,7 +144,10 @@ const response = await api.fetch(
       Authorization: `Bearer ${process.env.PIPES_TOKEN!}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ state: { ticketId: "T-101", body: "Cannot sign in" } }),
+    body: JSON.stringify({
+      input: { ticketId: "T-101", body: "Cannot sign in" },
+      state: { priority: "normal" },
+    }),
   })
 )
 ```

@@ -1,11 +1,11 @@
 ---
 title: Reference index
-description: Package exports map, Node 26+ ESM requirements, optional peer dependencies, and API index for @we-are-singular/pipes.
+description: Package exports map, Node 26+ ESM requirements, optional peer dependencies, and v0.3 API index for @we-are-singular/pipes.
 ---
 
 import { Aside } from "@astrojs/starlight/components"
 
-Public APIs, dependency injection, directives, transition rules, run inspection, HTTP endpoints, and testing helpers for `@we-are-singular/pipes`. For conceptual walkthroughs, see [Core concepts](/docs/concepts/); for production operations, see [Deploying](/docs/deploying/); for runnable end-to-end patterns, see the [Cookbook](/docs/cookbook/).
+Public APIs, dependency injection, strict `run` + `pipe` steps, six branded directives, transition rules, UI-ready run inspection, HTTP endpoints, and testing helpers for `@we-are-singular/pipes`. For conceptual walkthroughs, see [Core concepts](/docs/concepts/); for production operations, see [Deploying](/docs/deploying/); for runnable end-to-end patterns, see the [Cookbook](/docs/cookbook/).
 
 ## Reference pages
 
@@ -17,7 +17,7 @@ Public APIs, dependency injection, directives, transition rules, run inspection,
       <code>Context</code>
       <span>Authoring</span>
     </div>
-    <p><code>defineContext</code>, the three context lifecycles, <code>PipeRegister</code> ambient typing, <code>PipeCtxInfo</code>, <code>Symbol.asyncDispose</code> cleanup, and retry semantics.</p>
+    <p><code>defineContext</code>, the three context lifecycles, <code>PipeRegister</code> (<code>ctx</code>, <code>meta</code>, <code>stepMeta</code>), <code>PipeCtxInfo</code>, and <code>Symbol.asyncDispose</code> cleanup.</p>
     <strong><a href="/docs/reference/context/">Open Context →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -25,7 +25,7 @@ Public APIs, dependency injection, directives, transition rules, run inspection,
       <code>Workflows</code>
       <span>Authoring</span>
     </div>
-    <p><code>defineWorkflow</code>, compile-time <code>goto()</code> checks, <code>WorkflowOptions</code>, <code>WorkflowGraph</code>, default bounds, and JSON state rules.</p>
+    <p><code>defineWorkflow</code>, structural state slices, linear <code>A.output -&gt; B.input</code> and <code>goto()</code> input checks, <code>WorkflowGraph</code>, and <code>InferWorkflowInput</code> / <code>InferWorkflowOutput</code>.</p>
     <strong><a href="/docs/reference/workflows/">Open Workflows →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -33,7 +33,7 @@ Public APIs, dependency injection, directives, transition rules, run inspection,
       <code>Steps</code>
       <span>Authoring</span>
     </div>
-    <p><code>defineStep</code>, inline <code>step()</code>, execution contexts, <code>recordMetrics()</code> (<code>StepMetrics</code>, <code>RunMetrics</code>, <code>StepSpan</code>), and <code>StepRetryPolicy</code>.</p>
+    <p><code>defineStep</code>, strict <code>run</code> (<code>StepRunContext</code>) and optional <code>pipe</code> (<code>StepPipeContext</code>), <code>input</code>/<code>output</code> schemas, <code>history.last</code>/<code>all</code>, <code>recordMetrics()</code>, and <code>StepRetryPolicy</code>.</p>
     <strong><a href="/docs/reference/steps/">Open Steps →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -41,7 +41,7 @@ Public APIs, dependency injection, directives, transition rules, run inspection,
       <code>Directives</code>
       <span>Control flow</span>
     </div>
-    <p><code>next</code>, <code>done</code>, <code>goto</code>, <code>retry</code>, <code>waitFor</code>, <code>sleep</code>, <code>StatePatch</code>, exhaustion/timeout policies, and the counter transition table.</p>
+    <p>All six directives (<code>next</code>, <code>goto</code>, <code>retry</code>, <code>waitFor</code>, <code>done</code>, <code>fail</code>), unified <code>delayMs</code>, <code>StatePatch</code>, exhaustion/timeout policies, and the counter transition table.</p>
     <strong><a href="/docs/reference/directives/">Open Directives →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -49,7 +49,7 @@ Public APIs, dependency injection, directives, transition rules, run inspection,
       <code>Errors</code>
       <span>Diagnostics</span>
     </div>
-    <p><code>PipeError</code>, <code>NonRetriableError</code>, <code>isNonRetriableError</code>, and the complete catalog of machine-readable error codes.</p>
+    <p><code>PipeError</code>, <code>PipeErrorCode</code>, <code>NonRetriableError</code>, <code>isNonRetriableError</code>, and the complete catalog of machine-readable error codes.</p>
     <strong><a href="/docs/reference/errors/">Open Errors →</a></strong>
   </div>
 </div>
@@ -62,7 +62,7 @@ Public APIs, dependency injection, directives, transition rules, run inspection,
       <code>PipeServer</code>
       <span>Worker runtime</span>
     </div>
-    <p><code>PipeServer</code>, worker defaults, context wiring, graceful shutdown, <code>DatabaseConfig</code>, and <code>PipeLogger</code>.</p>
+    <p><code>PipeServer</code>, <code>uniqueExternalKey</code> (<code>boolean | "active"</code>), worker defaults, context wiring, graceful shutdown, <code>DatabaseConfig</code>, and <code>PipeLogger</code>.</p>
     <strong><a href="/docs/reference/pipe-server/">Open PipeServer →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -70,7 +70,7 @@ Public APIs, dependency injection, directives, transition rules, run inspection,
       <code>PipeClient</code>
       <span>Control plane</span>
     </div>
-    <p><code>server.client</code>, <code>PipeClient.open</code>, <code>PipeClient.http&lt;TSource&gt;</code>, type inference helpers, workflow inspection, and typed run control methods.</p>
+    <p><code>server.client</code>, <code>PipeClient.open</code>, <code>PipeClient.http&lt;TSource&gt;</code>, typed primer <code>input</code> on <code>trigger()</code> and <code>retry()</code>, inference helpers, and workflow inspection.</p>
     <strong><a href="/docs/reference/pipe-client/">Open PipeClient →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -78,7 +78,7 @@ Public APIs, dependency injection, directives, transition rules, run inspection,
       <code>Runs &amp; history</code>
       <span>Inspection</span>
     </div>
-    <p><code>PipeRun</code>, <code>RunStatus</code>, <code>WaitInfo</code>, <code>RunError</code>, <code>StepAttemptRecord</code>, <code>TransitionRecord</code> patch diffs, pagination, and filters.</p>
+    <p>UI-ready <code>PipeRun</code> (<code>input</code>, <code>output</code>, <code>state</code>), clean <code>StepAttemptRecord</code>, <code>TransitionRecord</code> RFC-6902 patch diffs, <code>WorkflowInfo</code>/<code>WorkflowDetail</code>, and cursor pagination.</p>
     <strong><a href="/docs/reference/runs/">Open Runs &amp; history →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -86,7 +86,7 @@ Public APIs, dependency injection, directives, transition rules, run inspection,
       <code>Lifecycle hooks</code>
       <span>Observability</span>
     </div>
-    <p>All 14 hooks, event payloads, commit ordering, split-node cancel notes, and error isolation.</p>
+    <p>All 14 hooks with <code>workflowId</code> and <code>externalKey</code> routing metadata, event payloads, commit ordering, split-node cancel notes, and error isolation.</p>
     <strong><a href="/docs/reference/hooks/">Open Lifecycle hooks →</a></strong>
   </div>
 </div>
@@ -107,7 +107,7 @@ Public APIs, dependency injection, directives, transition rules, run inspection,
       <code>HTTP /v1 endpoints</code>
       <span>REST contract</span>
     </div>
-    <p>All 12 <code>/v1</code> routes with methods, headers, query parameters, JSON request/response envelopes, and status codes.</p>
+    <p>All 12 <code>/v1</code> routes with v0.3 JSON request/response payloads (<code>input</code>, <code>output</code>, typed <code>meta</code>), headers, query parameters, and error codes.</p>
     <strong><a href="/docs/reference/http-endpoints/">Open HTTP /v1 endpoints →</a></strong>
   </div>
 </div>
@@ -120,7 +120,7 @@ Public APIs, dependency injection, directives, transition rules, run inspection,
       <code>Testing harness</code>
       <span>pipes/testing</span>
     </div>
-    <p><code>createTestServer</code>, <code>waitFor</code>, run/hook waiters, recorded hook events, and timeout behavior.</p>
+    <p><code>createTestServer</code>, <code>runUntilDone</code>, <code>runUntilWaiting</code>, <code>recordedHooks</code>, run/hook waiters, and timeout semantics.</p>
     <strong><a href="/docs/reference/testing/">Open Testing harness →</a></strong>
   </div>
 </div>
@@ -150,18 +150,18 @@ Every runtime export from `@we-are-singular/pipes` and its companion types, grou
 
 | Page | Runtime exports | Main types |
 | --- | --- | --- |
-| [Context](/docs/reference/context/) | `defineContext` | `PipeRegister`, `RegisteredAppCtx`, `InferContext`, `PipeContextDefinition`, `PipeContextInput`, `PipeCtxFactory`, `PipeCtxInfo` |
-| [Workflows](/docs/reference/workflows/) | `defineWorkflow`, `DEFAULT_MAX_ATTEMPTS`, `DEFAULT_MAX_VISITS`, `DEFAULT_MAX_TRANSITIONS`, `DEFAULT_WAIT_TIMEOUT_MS` | `WorkflowDefinition`, `AnyWorkflowDefinition`, `WorkflowOptions`, `WorkflowDefaults`, `WorkflowInlineHelpers`, `WorkflowInlineStep`, `WorkflowGraph`, `WorkflowGraphNode`, `WorkflowGraphEdge`, `SignalSchemas` |
-| [Steps](/docs/reference/steps/) | `defineStep`, `DEFAULT_STEP_RETRY_POLICY` | `StepDefinition`, `BoundStateStep`, `StepBaseConfig`, `DirectStepConfig`, `DecidedStepConfig`, `SchemaDecidedStepConfig`, `StepRunContext`, `StepDecideContext`, `StepRetryPolicy`, `StepMetrics`, `RunMetrics`, `StepSpan` |
-| [Directives](/docs/reference/directives/) | `isPipeDirective` | `StepHelpers`, `StepDirective`, `StepDirectiveKind`, `StatePatch`, `ExhaustedPolicy`, `WaitTimeoutPolicy` |
-| [Errors](/docs/reference/errors/) | `PipeError`, `NonRetriableError`, `isNonRetriableError` | `PipeError`, `NonRetriableError` |
-| [PipeServer](/docs/reference/pipe-server/) | `PipeServer` | `PipeServerOptions`, `PipeServerBaseOptions`, `PipeServerCtxValue`, `DatabaseConfig`, `PipeLogger` |
-| [PipeClient](/docs/reference/pipe-client/) | `PipeClient` (`PipeClient.open`, `PipeClient.http`) | `PipeClient`, `PipeClientOptions`, `OwnedPipeClient`, `HttpPipeClientOptions`, `ExtractWorkflows`, `InferWorkflowStateInput`, `InferWorkflowState`, `InferSignalPayload`, `WorkflowInfo`, `WorkflowDetail`, `WorkflowRunCounts`, `TriggerOptions`, `TriggerOptionsFor`, `TriggerResult`, `SignalOptions`, `SignalOptionsFor`, `SignalPayloadFor`, `SignalReceipt`, `RetryOptions`, `RetryOptionsFor`, `WaitForRunOptions`, `ListRunsFilterFor`, `RunForWorkflow`, `WorkflowIdArg` |
+| [Context](/docs/reference/context/) | `defineContext` | `PipeRegister`, `RegisteredAppCtx`, `RegisteredWorkflowMeta`, `RegisteredStepMeta`, `InferContext`, `PipeContextDefinition`, `PipeContextInput`, `PipeCtxFactory`, `PipeCtxInfo` |
+| [Workflows](/docs/reference/workflows/) | `defineWorkflow`, `DEFAULT_MAX_ATTEMPTS`, `DEFAULT_MAX_VISITS`, `DEFAULT_MAX_TRANSITIONS`, `DEFAULT_WAIT_TIMEOUT_MS` | `WorkflowDefinition`, `AnyWorkflowDefinition`, `WorkflowOptions`, `WorkflowDefaults`, `WorkflowInlineHelpers`, `WorkflowInlineStep`, `WorkflowGraph`, `WorkflowGraphNode`, `WorkflowGraphEdge`, `SignalSchemas`, `WorkflowInputOf`, `WorkflowOutputOf`, `WorkflowStepInputOf`, `InferWorkflowInput`, `InferWorkflowOutput` |
+| [Steps](/docs/reference/steps/) | `defineStep`, `DEFAULT_STEP_RETRY_POLICY` | `StepDefinition`, `AnyStepDefinition`, `BoundStateStep`, `StepBaseConfig`, `RunStepConfig`, `SchemaRunStepConfig`, `PipeOnlyStepConfig`, `StepRunContext`, `StepPipeContext`, `StepExecutionPhase`, `StepHistory`, `StepHistoryEntry`, `StepRef`, `StepRetryPolicy`, `StepMetrics`, `RunMetrics`, `StepSpan` |
+| [Directives](/docs/reference/directives/) | `isPipeDirective` | `StepHelpers`, `StepDirective`, `StepDirectiveKind`, `NextDirective`, `GotoDirective`, `RetryDirective`, `WaitDirective`, `DoneDirective`, `FailDirective`, `StatePatch`, `SliceStatePatch`, `ExhaustedPolicy`, `WaitTimeoutPolicy` |
+| [Errors](/docs/reference/errors/) | `PipeError`, `NonRetriableError`, `isNonRetriableError` | `PipeError`, `NonRetriableError`, `PipeErrorCode` |
+| [PipeServer](/docs/reference/pipe-server/) | `PipeServer` | `PipeServerOptions`, `PipeServerBaseOptions`, `PipeServerCtxValue`, `UniqueExternalKeyMode`, `DatabaseConfig`, `PipeLogger` |
+| [PipeClient](/docs/reference/pipe-client/) | `PipeClient` (`PipeClient.open`, `PipeClient.http`) | `PipeClient`, `PipeClientOptions`, `OwnedPipeClient`, `HttpPipeClientOptions`, `ExtractWorkflows`, `InferWorkflowInput`, `InferWorkflowOutput`, `InferWorkflowStateInput`, `InferWorkflowState`, `InferSignalPayload`, `InferSignalOptions`, `InferRetryOptions`, `WorkflowInfo`, `WorkflowDetail`, `WorkflowRunCounts`, `TriggerOptions`, `TriggerOptionsFor`, `TriggerResult`, `SignalOptions`, `SignalOptionsFor`, `SignalPayloadFor`, `SignalReceipt`, `RetryOptions`, `RetryOptionsFor`, `WaitForRunOptions`, `ListRunsFilterFor`, `RunForWorkflow`, `WorkflowIdArg` |
 | [Runs & history](/docs/reference/runs/) | — | `PipeRun`, `DeepReadonly`, `RunStatus`, `WaitInfo`, `RunError`, `StepAttemptRecord`, `TransitionRecord`, `Page`, `PageRequest`, `ListRunsFilter` |
-| [Lifecycle hooks](/docs/reference/hooks/) | — | `PipeHooks`, `PipeHookName`, `PipeHookRegistry`, `RunEvent`, `StepEvent`, `TransitionEvent` |
+| [Lifecycle hooks](/docs/reference/hooks/) | — | `PipeHooks`, `PipeHookName`, `PipeHookRegistry`, `RunEvent`, `StepEvent`, `TransitionEvent`, `WaitParkedEvent`, `WaitResolvedEvent`, `WaitTimeoutEvent` |
 | [PipeApi](/docs/reference/pipe-api/) | `PipeApi` | `PipeApiOptions`, `PipeApiDeps`, `PipeApiBindOptions`, `StandalonePipeApiOptions`, `PipeApiListenOptions`, `PipeApiAddress`, `PipeAuth`, `BearerAuth`, `VerifyAuth`, `PipeApiAuthOptions`, `Readiness` |
 | [HTTP `/v1` endpoints](/docs/reference/http-endpoints/) | — | *(REST wire contract for `PipeApi` and `PipeClient.http`)* |
-| [Testing harness](/docs/reference/testing/) | *(`@we-are-singular/pipes/testing`: `createTestServer`)* | *(`TestPipeServer`, `TestServerOptions`, `HookEvent`)* |
+| [Testing harness](/docs/reference/testing/) | *(`@we-are-singular/pipes/testing`: `createTestServer`)* | *(`TestPipeServer`, `TestServerOptions`, `TestTriggerOptions`, `HookEvent`, `HookArgs`, `WaitOptions`, `HookWaitOptions`)* |
 
 ## Runtime requirements
 
@@ -178,7 +178,7 @@ Core runtime dependencies install automatically with `@we-are-singular/pipes`:
 
 | Dependency | Purpose |
 | --- | --- |
-| `@standard-schema/spec` | Standard Schema v1 contract for workflow state, step output, and signal validation. |
+| `@standard-schema/spec` | Standard Schema v1 contract for workflow state, step input/output, and signal validation. |
 | `@we-are-singular/logger` | Structured logger with `errorMode: "safe"` default and per-step immutable child loggers. |
 | `hono` | Web Standard router powering `PipeApi` and `@we-are-singular/pipes/http/hono`. |
 | `hookable` | Typed lifecycle hook registry (`PipeServer.hooks`). |

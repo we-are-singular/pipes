@@ -1,6 +1,6 @@
 ---
 title: PipeServer
-description: Reference for PipeServer, PipeServerOptions, context wiring, worker defaults, DatabaseConfig, and PipeLogger.
+description: Reference for PipeServer, PipeServerOptions, uniqueExternalKey modes, context wiring, worker defaults, DatabaseConfig, and PipeLogger.
 ---
 
 `PipeServer` runs registered workflows against SQLite or PostgreSQL, resolves [`defineContext()`](/docs/reference/context/) dependencies, manages worker concurrency and `concurrencyKey` locks, reconciles durable cancels and buffered signals, and optionally serves [`PipeApi`](/docs/reference/pipe-api/). All symbols on this page are exported from `@we-are-singular/pipes`.
@@ -17,7 +17,7 @@ export const ctx = defineContext(info => ({ db: openDb(info.runId) }))
 const server = new PipeServer({
   workflows: [orderWorkflow],
   database: { sqlite: "./data/pipes.db", namespace: "prod" },
-  uniqueExternalKey: true, // optional: one non-retried run per (workflowId, externalKey)
+  uniqueExternalKey: "active", // false (default) | true | "active"
   ctx,
   logger: { level: "info" },
   hooks: {
@@ -41,7 +41,7 @@ export type WorkerServer = typeof server
 await server.start()
 server.isRunning // true
 server.address   // { host: "127.0.0.1", port: 3000, url: "http://127.0.0.1:3000/v1" }
-server.client    // PipeClient<typeof [orderWorkflow]> sharing this server's DB connection
+server.client    // PipeClient<readonly [typeof orderWorkflow]> sharing this server's DB connection
 server.hooks     // hook registry for adding listeners anytime
 server.logger    // resolved LoggerClass instance
 
@@ -51,17 +51,7 @@ const api = server.api({ auth: { type: "bearer", token: process.env.PIPES_TOKEN!
 await server.stop()
 ```
 
-```ts
-export class PipeServer<
-  TAppCtx extends object = RegisteredAppCtx,
-  const TWorkflows extends readonly AnyWorkflowDefinition<TAppCtx>[] = readonly AnyWorkflowDefinition<TAppCtx>[],
-> {
-  constructor(options: PipeServerOptions<TAppCtx, TWorkflows>)
-  get client(): PipeClient<TWorkflows>
-  api(options?: PipeApiOptions): PipeApi<TWorkflows>
-  // start(), stop(), isRunning, address, hooks, logger
-}
-```
+`PipeServer<TAppCtx, const TWorkflows>` preserves your workflow tuple so `server.client`, `server.api()`, and `PipeClient.http<typeof server>()` narrow workflow IDs, entry `input`, `state`, completion `output`, step IDs, and signal payloads statically.
 
 ## `PipeServerOptions`
 
@@ -69,7 +59,7 @@ export class PipeServer<
 | --- | --- | --- | --- | --- |
 | `workflows` | `readonly WorkflowDefinition[]` | Yes | — | Executable workflows (`TWorkflows` tuple preserved for typed `server.client` and `PipeClient.http<typeof server>`). Duplicate `workflow.id` values or `maxTransitions > 300` throw [`PipeError`](/docs/reference/errors/#pipeerror) (`invalid_config`). |
 | `database` | [`DatabaseConfig`](#databaseconfig) | No | `{ sqlite: ":memory:" }` | SQLite path, PostgreSQL URL, or explicit database config object. |
-| `uniqueExternalKey` | `boolean` | No | `false` | Creates a partial unique index enforcing one non-retried run per `(workflowId, externalKey)` in this namespace. Retried runs stay exempt. Additive only: later opening with `false` never drops the index. See [Database & migrations](/docs/deploying/database/). |
+| `uniqueExternalKey` | `UniqueExternalKeyMode` (`boolean \| "active"`) | No | `false` | Controls `(workflowId, externalKey)` uniqueness enforcement (see [`uniqueExternalKey` modes](#uniqueexternalkey-modes) below). Inherited by `server.client` and `server.api()`. |
 | `ctx` | `PipeContextDefinition<TAppCtx> \| PipeContextInput<TAppCtx>` | Conditional | `undefined` | Static object, per-step factory, or two-tier memoized closure via [`defineContext(...)`](/docs/reference/context/) or raw input. Required at compile time when `TAppCtx` (`RegisteredAppCtx`) is non-empty. |
 | `logger` | [`PipeLogger`](#pipelogger) | No | `createLogger({ app: "pipes", errorMode: "safe" })` | Pre-built `LoggerClass` instance or `@we-are-singular/logger` `LoggerOptions` merged over Pipes defaults. |
 | `hooks` | [`Partial<PipeHooks>`](/docs/reference/hooks/#pipehooks) | No | `undefined` | Lifecycle handlers registered before `start()` (so `"server:ready"` is captured). Additional handlers can be added anytime on `server.hooks`. |
@@ -80,6 +70,18 @@ export class PipeServer<
 | `worker.shutdownMs` | `number` | No | `30_000` | Maximum time `stop()` waits for in-flight steps to yield before closing resources. Positive integer. |
 | `handleSignals` | `boolean` | No | `false` | When `true`, installs one-shot `SIGINT` and `SIGTERM` handlers that call `stop()`, detach handlers, and re-raise the signal. A second signal forces exit. |
 | `http` | `false \|` [`PipeApiListenOptions`](/docs/reference/pipe-api/#option-interfaces) | No | `undefined` | When provided (and not `false`), creates and binds a [`PipeApi`](/docs/reference/pipe-api/) at the end of `start()`. Fail-closed: requires `auth` or `allowUnauthenticated: true`. |
+
+### `uniqueExternalKey` modes
+
+`uniqueExternalKey` (`UniqueExternalKeyMode = boolean | "active"`) enforces database-level uniqueness on `(namespace_id, workflow_id, external_key)` when `externalKey` is non-null:
+
+| Value | Partial unique index | Conflict error | Behavior |
+| --- | --- | --- | --- |
+| `false` *(default)* | None added | — | Allows multiple runs (active or historical) with the same `(workflowId, externalKey)`. |
+| `true` | `pipes_runs_unique_external_key_idx` (`WHERE external_key IS NOT NULL AND retried_from_run_id IS NULL`) | `409` [`duplicate_external_key`](/docs/reference/errors/#client-and-control-plane-errors) | Permits at most one non-retried run ever for a given `(workflowId, externalKey)`. Runs created by `client.retry()` stay exempt. |
+| `"active"` | `pipes_runs_unique_active_external_key_idx` (`WHERE external_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')`) | `409` [`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors) | Prevents overlapping active runs for the same `(workflowId, externalKey)`, while allowing a fresh run to start as soon as the prior run reaches `"completed"`, `"failed"`, or `"canceled"`. |
+
+Index creation is additive only: opening the database later with `uniqueExternalKey: false` never drops an existing unique index. See [Database & migrations](/docs/deploying/database/) for index deployment details.
 
 ## Lifecycle methods and properties
 

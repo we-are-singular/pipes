@@ -1,48 +1,22 @@
 ---
 title: Runs & history
-description: Reference for inspecting durable runs with PipeRun, StepAttemptRecord, TransitionRecord, and cursor-based pagination and filtering.
+description: Reference for UI-ready durable run models (PipeRun, StepAttemptRecord, TransitionRecord, WorkflowInfo/WorkflowDetail) and cursor-based pagination and filtering.
 ---
 
-Every workflow run in Pipes maintains three durable projections: the current run snapshot (`PipeRun`), the per-attempt execution ledger (`StepAttemptRecord`), and the append-only transition and state-diff log (`TransitionRecord`). These types are exported from `@we-are-singular/pipes` and returned identically by [`PipeClient`](/docs/reference/pipe-client/), the [HTTP `/v1` endpoints](/docs/reference/http-endpoints/), [lifecycle hooks](/docs/reference/hooks/), and [`@we-are-singular/pipes/testing`](/docs/reference/testing/).
+Every workflow run in Pipes maintains three durable projections designed to power admin dashboards, backoffice timelines, and audit tools directly without extra joins: the live run snapshot (`PipeRun`), the per-attempt execution ledger (`StepAttemptRecord`), and the append-only transition and state-diff log (`TransitionRecord`). Alongside `WorkflowInfo`, `WorkflowDetail`, and `WorkflowGraphNode`, these types are exported from `@we-are-singular/pipes` and returned identically by [`PipeClient`](/docs/reference/pipe-client/), the [HTTP `/v1` endpoints](/docs/reference/http-endpoints/), [lifecycle hooks](/docs/reference/hooks/), and [`@we-are-singular/pipes/testing`](/docs/reference/testing/).
 
 ## `PipeRun`
 
-`PipeRun<TState, TStepId>` is the live snapshot of a workflow run returned by [`trigger()`](/docs/reference/pipe-client/#method-semantics), [`getRun()`](/docs/reference/pipe-client/#method-semantics), [`listRuns()`](/docs/reference/pipe-client/#method-semantics), [`cancel()`](/docs/reference/pipe-client/#method-semantics), [`retry()`](/docs/reference/pipe-client/#method-semantics), [`waitForRun()`](/docs/reference/pipe-client/#method-semantics), and [`GET /v1/runs/:runId`](/docs/reference/http-endpoints/#7-get-runsrunid).
+`PipeRun<TState, TStepId, TInput, TOutput>` is the live snapshot of a workflow run returned by [`trigger()`](/docs/reference/pipe-client/#method-semantics), [`getRun()`](/docs/reference/pipe-client/#method-semantics), [`listRuns()`](/docs/reference/pipe-client/#method-semantics), [`cancel()`](/docs/reference/pipe-client/#method-semantics), [`retry()`](/docs/reference/pipe-client/#method-semantics), [`waitForRun()`](/docs/reference/pipe-client/#method-semantics), and [`GET /v1/runs/:runId`](/docs/reference/http-endpoints/#7-get-runsrunid).
 
-```ts
-export interface PipeRun<
-  TState extends object = Record<string, unknown>,
-  TStepId extends string = string,
-> {
-  readonly id: string
-  readonly workflowId: string
-  readonly workflowVersion: string
-  readonly externalKey: string | null
-  readonly retriedFromRunId: string | null
-  readonly status: RunStatus
-  readonly currentStep: TStepId | null
-  readonly state: DeepReadonly<TState>
-  readonly waiting: WaitInfo | null
-  readonly error: RunError | null
-  readonly metrics: RunMetrics
-  readonly totalTransitions: number
-  readonly stepVisits: Readonly<Record<string, number>>
-  readonly transitionSeq: number
-  readonly createdAt: string
-  readonly startedAt: string | null
-  readonly updatedAt: string
-  readonly finishedAt: string | null
-}
-```
+`run.state` is typed as `DeepReadonly<TState>` (matching Immer's runtime freeze), `run.input` preserves the immutable primer input passed at trigger/retry time (`TInput | null`), and `run.output` holds the final step's output once `status === "completed"` (`TOutput | null`). When passing `run.state` to helper functions outside step handlers, annotate parameters with `DeepReadonly<MyState>`, `PipeRun<MyState>["state"]`, or [`InferWorkflowState<WorkerServer, "my-workflow">`](/docs/reference/pipe-client/#type-inference-helpers).
 
-`run.state` is typed as `DeepReadonly<TState>` (recursively marking nested objects and arrays `readonly`, matching Immer's runtime freeze). When passing `run.state` to helper functions outside step handlers, annotate parameters with `DeepReadonly<MyState>`, `PipeRun<MyState>["state"]`, or [`InferWorkflowState<WorkerServer, "my-workflow">`](/docs/reference/pipe-client/#type-inference-helpers) instead of a mutable interface.
-
-### Inspecting status, waits, errors, and metrics
-
-Branch on `run.status` to render UI state, surface pending human actions from `run.waiting` (`WaitInfo`), inspect fatal failures from `run.error` (`RunError`), or read rolled-up [`RunMetrics`](/docs/reference/steps/#recording-metrics):
+### Inspecting inputs, outputs, waits, errors, and metrics
 
 ```ts
 const run = await client.getRun<"order-fulfillment">(runId)
+
+console.log("Trigger input:", run.input)
 
 switch (run.status) {
   case "waiting": {
@@ -56,10 +30,12 @@ switch (run.status) {
     // run.error (RunError) holds the failure code, message, stepId, and retryable flag
     const err = run.error!
     console.error(`Failed at ${err.stepId ?? "workflow"} [${err.code}]: ${err.message}`)
-    // Failed runs can be retried with client.retry(run.id)
+    // Failed runs can be retried with client.retry(run.id, { patch?, input?, startAt?, note? })
     break
   }
   case "completed": {
+    // run.output holds the final step's clean JSON output (or null if void)
+    console.log("Final output:", run.output)
     // run.metrics (RunMetrics) rolls up durationMs, stepCount, and additive counters across attempts
     console.log(
       `Completed in ${run.metrics.durationMs}ms across ${run.metrics.stepCount} step attempts`,
@@ -88,7 +64,9 @@ switch (run.status) {
 | `status` | `RunStatus` | Active states: `"pending"`, `"running"`, `"waiting"`, `"sleeping"`. Terminal states: `"completed"`, `"failed"`, `"canceled"`. |
 | `currentStep` | `TStepId \| null` | Step currently executing, parked, or where execution last stopped; `null` only if unset. |
 | `state` | `DeepReadonly<TState>` | Frozen snapshot of the latest committed, schema-validated JSON state. |
-| `waiting` | `WaitInfo \| null` | Non-null while `status === "waiting"`, populated by [`waitFor()`](/docs/reference/directives/#stephelpers) or [`onExhausted: { waitFor }`](/docs/reference/directives/#exhaustedpolicy). Carries `{ signal, stepId, waitKey, meta?, requestedAt, expiresAt }`. |
+| `input` | `TInput \| null` | Immutable workflow primer input passed at `trigger()` or `retry()` time, or `null` when omitted / `void`. |
+| `output` | `TOutput \| null` | Final step output persisted when `status === "completed"`, or `null` while active, failed, canceled, or when the final step returned `void`. |
+| `waiting` | `WaitInfo \| null` | Non-null while `status === "waiting"`, populated by [`waitFor()`](/docs/reference/directives/#pause-directive) or [`onExhausted: { waitFor }`](/docs/reference/directives/#exhaustedpolicy). Carries `{ signal, stepId, waitKey, meta?, requestedAt, expiresAt }`. |
 | `error` | `RunError \| null` | Non-null when `status === "failed"`. Carries `{ code, message, stepId, retryable }`. See [Errors & error codes](/docs/reference/errors/) for all `code` values. |
 | `metrics` | `RunMetrics` | Cumulative `{ durationMs, stepCount, counters }` rollup across finalized attempts. See [Recording metrics](/docs/reference/steps/#recording-metrics). |
 | `totalTransitions` | `number` | Count of semantic transitions applied so far (bounded by `workflow.maxTransitions`). |
@@ -98,7 +76,9 @@ switch (run.status) {
 
 ## `StepAttemptRecord`
 
-`client.listSteps(runId, page?)` (and [`GET /v1/runs/:runId/steps`](/docs/reference/http-endpoints/#8-get-runsrunidsteps)) returns one `StepAttemptRecord` row for every step execution attempt, ordered chronologically by `createdAt` ascending, then `id` ascending. Use it to diagnose flaky dependencies, separate explicit `retry()` loops from automatic `retryPolicy` retries, inspect per-attempt telemetry, and verify why a step parked or failed.
+`client.listSteps(runId, page?)` (and [`GET /v1/runs/:runId/steps`](/docs/reference/http-endpoints/#8-get-runsrunidsteps)) returns one `StepAttemptRecord` row for every step execution attempt, ordered chronologically by `createdAt` ascending, then `id` ascending.
+
+Every row exposes clean user `input` and clean user `output` suitable for rendering directly in admin UIs and step inspectors — internal crash-recovery envelopes (`DurableStepOutcome`) stay separated in the database's internal `outcome` column and are never leaked onto `StepAttemptRecord`.
 
 ```ts
 const { data: attempts } = await client.listSteps(runId, { limit: 100 })
@@ -114,6 +94,7 @@ for (const attempt of attempts) {
   console.log(
     `[${attempt.stepId} v${attempt.visit} ${retryTag}] status=${attempt.status} directive=${attempt.directive ?? "none"}`
   )
+  console.log("  input:", attempt.input, "output:", attempt.output)
 
   if (attempt.status === "failed") {
     console.warn(`  error ${attempt.errorCode}: ${attempt.errorMessage}`)
@@ -129,21 +110,22 @@ for (const attempt of attempts) {
 | Field | Type | Meaning and behavior |
 | --- | --- | --- |
 | `id`, `runId`, `stepId` | `string` | Unique attempt row ID, owning run ID, and step ID. |
-| `stepKey` | `string` | Deterministic execution key encoding `(stepId, visit, attempt, waitEpoch, infraAttempt)` — unique across every replay and retry in a run. |
+| `stepKey` | `string` | Deterministic execution key encoding `(stepId, visit, attempt, waitEpoch, infraAttempt, execEpoch)` — unique across every replay and retry in a run. |
 | `visit` | `number` | 1-based count of how many times the workflow has entered `stepId` (increments on `goto` or loop re-entry). |
 | `attempt` | `number` | 1-based semantic attempt counter incremented by explicit `retry()` directives (`onTimeout: "retry"` resets `attempt` to `1`). |
 | `infraAttempt` | `number` | 1-based infrastructure retry counter incremented when a thrown error is retried via [`step.retryPolicy`](/docs/reference/steps/#stepretrypolicy). |
-| `waitEpoch` | `number` | 0-based counter incremented each time this step resumes from a `waitFor()` signal on the same visit and attempt. |
-| `status` | `"running" \| "succeeded" \| "waiting" \| "sleeping" \| "failed" \| "canceled"` | Final (or in-flight `"running"`) outcome of this attempt row. Attempts that park on `waitFor()` or `sleep()` permanently keep `"waiting"` or `"sleeping"` (including a final step that returns `sleep()` before the run reaches `"completed"`). |
-| `directive` | `"next" \| "done" \| "goto" \| "retry" \| "wait" \| "sleep" \| null` | Directive returned by the step handler, or `null` if the attempt failed, canceled, or is still running. |
-| `output` | `unknown` | Serialized step result payload stored for debugging and inspection. |
-| `metrics` | `StepMetrics \| null` | Per-attempt timing, additive `counters`, `spans`, and `meta` recorded via [`metrics`](/docs/reference/steps/#recording-metrics), or `null`. |
-| `errorCode`, `errorMessage` | `string \| null` | Populated when the attempt failed or triggered an infrastructure retry; otherwise `null`. |
+| `waitEpoch` | `number` | 0-based counter incremented each time this step parks on `waitFor()` and resumes into `pipe()`. |
+| `status` | `"running" \| "succeeded" \| "waiting" \| "sleeping" \| "failed" \| "canceled"` | Final (or in-flight `"running"`) outcome of this attempt row. Attempts returning `next`, `goto`, `retry`, or `done` (with or without `delayMs`) record `"succeeded"`; `waitFor()` records `"waiting"`; `fail()` and thrown errors record `"failed"`; `shutdown_yield` records `"sleeping"`; cancel records `"canceled"`. |
+| `directive` | `"next" \| "done" \| "goto" \| "retry" \| "wait" \| "fail" \| null` | Directive returned by `step.pipe()` (or implicit `"next"` when `pipe` is omitted), or `null` if the attempt threw, canceled, or is still running. |
+| `input` | `unknown` | Clean JSON input payload passed into this step attempt, or `null` when omitted / `void`. |
+| `output` | `unknown` | Clean JSON user output returned by `step.run()` (never an internal `DurableStepOutcome`), or `null` when `run` is omitted, returned `void`, or threw before producing output. Preserved even when `pipe()` returns `fail()`. |
+| `metrics` | `StepMetrics \| null` | Per-attempt timing, additive `counters`, `spans`, and `meta` recorded via [`recordMetrics()`](/docs/reference/steps/#recording-metrics), or `null`. |
+| `errorCode`, `errorMessage` | `string \| null` | Populated when the attempt failed via `fail()` or a thrown error/timeout; otherwise `null`. |
 | `startedAt`, `finishedAt` | `string` / `string \| null` | ISO-8601 UTC timestamps (`finishedAt` is `null` while `status === "running"`). |
 
 ## `TransitionRecord`
 
-`client.listHistory(runId, page?)` (and [`GET /v1/runs/:runId/history`](/docs/reference/http-endpoints/#9-get-runsrunidhistory)) returns the append-only audit ledger of every state and status transition in a run, ordered by `seq` ascending. Every step directive, signal receipt, wait timeout, retry, exhaustion policy, and failure appends a row with its Immer RFC-6902 `patches` diff and optional operator `note`. Calling `client.cancel()` updates `PipeRun.status` and `finishedAt` and emits [`"workflow:cancel"`](/docs/reference/hooks/#event-types) without appending a `pipes_transitions` row. The [`"step:transition"`](/docs/reference/hooks/#event-types) lifecycle hook emits the same shape (`TransitionEvent`) without the database `id`.
+`client.listHistory(runId, page?)` (and [`GET /v1/runs/:runId/history`](/docs/reference/http-endpoints/#9-get-runsrunidhistory)) returns the append-only audit ledger of every state and status transition in a run, ordered by `seq` ascending. Every step directive, signal receipt, wait timeout, retry, exhaustion policy, and failure appends a row with its Immer RFC-6902 `patches` diff, optional operator `note`, and step `metrics`. Calling `client.cancel()` updates `PipeRun.status` and `finishedAt` and emits [`"workflow:cancel"`](/docs/reference/hooks/#event-types) without appending a `pipes_transitions` row. The [`"step:transition"`](/docs/reference/hooks/#event-types) lifecycle hook emits the same shape (`TransitionEvent`) minus `id` and plus `workflowId` and `externalKey`.
 
 ```ts
 const { data: history } = await client.listHistory(runId, { limit: 100 })
@@ -172,14 +154,24 @@ for (const entry of history) {
 | `stepKey` | `string \| null` | Matching [`StepAttemptRecord.stepKey`](#stepattemptrecord) for step-driven transitions, or `null` for run-level events (`created`, `wait_timeout`, etc.). |
 | `fromStep`, `toStep` | `TStepId \| null` | Step active before and after the transition. |
 | `fromStatus`, `toStatus` | `RunStatus \| null` / `RunStatus` | Run status before (`null` on `"created"`) and after the transition. |
-| `outcome` | Transition outcome union | One of `"created"`, `"next"`, `"done"`, `"goto"`, `"retry"`, `"infra_retry"`, `"wait"`, `"signal_received"`, `"wait_timeout"`, `"sleep"`, `"exhausted"`, `"fail"`, or `"cancel"` (`"cancel"` is reserved in `TransitionRecord["outcome"]` and is not currently emitted by `listHistory()` — `cancel()` updates `PipeRun.status` / `finishedAt` and emits `"workflow:cancel"` without appending a `pipes_transitions` row). |
+| `outcome` | Transition outcome union | One of `"created"`, `"next"`, `"done"`, `"goto"`, `"retry"`, `"infra_retry"`, `"wait"`, `"signal_received"`, `"wait_timeout"`, `"sleep"` (used when a final-step `next(..., { delayMs })` parks before completion), `"exhausted"`, `"fail"`, or `"cancel"` (`"cancel"` is reserved; `cancel()` updates `PipeRun.status` / `finishedAt` and emits `"workflow:cancel"` without appending a transition row). |
 | `visit`, `attempt` | `number` | Active visit and semantic attempt counters recorded with this transition. |
 | `patches` | `readonly Patch[] \| null` | Immer RFC-6902 state diff (`{ op: "add" \| "replace" \| "remove", path, value? }`) applied on this transition, or `null` when state did not change. |
-| `note` | `string \| null` | Human-readable annotation from `goto(..., { note })`, `retry({ note })`, `signal(..., { note })`, or `client.retry(..., { note })`. |
+| `note` | `string \| null` | Human-readable annotation from `next(..., { note })`, `done(..., { note })`, `goto(..., { note })`, `retry({ note })`, `fail(..., { note })`, `signal(..., { note })`, or `client.retry(..., { note })`. |
 | `metrics` | `StepMetrics \| null` | Per-step telemetry snapshot captured on step transitions, or `null`. |
 | `createdAt` | `string` | ISO-8601 UTC timestamp when the transition committed. |
 
 See the [Counter transition table](/docs/reference/directives/#counter-transition-table) for exact rules on how each `outcome` advances `visit`, `attempt`, `totalTransitions`, and `transitionSeq`.
+
+## `WorkflowInfo`, `WorkflowDetail`, and `WorkflowGraphNode`
+
+Admin UIs and workflow catalogs inspect registered workflow topology and live queue depths via `listWorkflows()` and `getWorkflow(workflowId)` (backed by `GET /v1/workflows` and `GET /v1/workflows/:workflowId`). Metadata fields automatically inherit your project's [`PipeRegister`](/docs/reference/context/#ambient-typing-with-piperegister) `meta` and `stepMeta` types:
+
+| Type | Key fields | Description |
+| --- | --- | --- |
+| `WorkflowInfo` | `id`, `version`, `maxTransitions`, `steps`, `graph`, `meta?: RegisteredWorkflowMeta` | Static workflow descriptor returned by `listWorkflows()`. |
+| `WorkflowDetail` | All `WorkflowInfo` fields + `counts: WorkflowRunCounts` | Static descriptor combined with live run counts (`counts.status` per `RunStatus` and `counts.steps` active backlog sorted most crowded first). |
+| `WorkflowGraphNode` | `id`, `index`, `label?`, `meta?: RegisteredStepMeta`, `maxAttempts?`, `maxVisits?`, `timeoutMs?` | Step metadata node inside `graph.steps[]` for rendering step cards, owners, and bounds in backoffice UIs. |
 
 ## Pagination and filtering
 

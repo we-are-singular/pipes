@@ -1,41 +1,43 @@
 ---
 title: Directives & loops
-description: Control step transitions with branded directives (next, done, goto, retry, waitFor, sleep), apply shallow or Immer draft state patches, and bound loops with maxAttempts, maxVisits, maxTransitions, and onExhausted.
+description: Control step transitions from pipe() with six branded directives (next, goto, retry, waitFor, done, fail), unified durable delayMs sleeps, Immer state patches, and bounded loops.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 
-Every step returns a branded [control directive](/docs/reference/directives/) describing the next state transition and an optional `StatePatch`. Because directives are explicit and bounded, every workflow path is auditable and guaranteed to terminate.
+Every step mutates state and routes by returning one of six branded [control directives](/docs/reference/directives/) from `pipe()` (if `pipe` is omitted, Pipes defaults to `next()`). Because directives are explicit and bounded, every workflow path is auditable and guaranteed to terminate.
 
 ## The six branded control directives
 
-| Directive | Signature | Behavior |
-| --- | --- | --- |
-| **`next`** | `next(patch?)` | Applies optional `patch` and advances to the next step. On the final step, marks the run `completed`. |
-| **`done`** | `done(patch?)` | Applies optional `patch` and marks the run `completed` immediately. |
-| **`goto`** | `goto(stepId, { patch?, note? })` | Applies `patch` and jumps to `stepId` (checked at compile time by [`defineWorkflow`](/docs/workflows/)). Resets `attempt = 1`, `infraAttempt = 1`, and increments `visit` on `stepId` (including self-`goto`). |
-| **`retry`** | `retry({ patch?, note?, delayMs? })` | Applies `patch` and re-runs the **current** step (`attempt + 1`, `infraAttempt = 1`). `delayMs > 0` parks in `sleeping`. Escalates via `onExhausted` past `maxAttempts`. |
-| **`waitFor`** | `waitFor(signal, { patch?, meta?, timeoutMs?, onTimeout? })` | Applies `patch` and parks in `waiting` (0 worker slots) until [`client.signal()`](/docs/reference/pipe-client/) arrives or `timeoutMs` (default 14 days) expires. |
-| **`sleep`** | `sleep(durationMs, { patch? })` | Applies `patch`, parks in `sleeping` (0 worker slots) for `durationMs`, then **advances to the next step** (or completes on the final step). |
+Directives fall into three categories—**Move**, **Pause**, and **Terminate**. Durable zero-slot delays use optional `delayMs` directly on Move directives (`next`, `goto`, `retry`):
 
-<Aside type="caution" title="waitFor() re-runs the current step; sleep() advances">
-  When a signal wakes `waitFor()`, Pipes invokes the **current step's `run()` from line 1** with `signalName` and `signalData` set. Gate pre-wait side effects on `state` or `signalName`. By contrast, `sleep()` advances to the **next** step when the timer expires.
-</Aside>
+| Category | Directive | Signature | Behavior |
+| --- | --- | --- | --- |
+| **Move** | **`next`** | `next(patch?, { delayMs?, note? }?)` | Applies `patch`, optionally sleeps `delayMs` at 0 worker slots, and advances to `steps[i + 1]` forwarding `output` (or completes on the final step, persisting `output` as `run.output`). |
+| **Move** | **`goto`** | `goto(stepId, { input?, patch?, delayMs?, note? }?)` | Applies `patch`, optionally sleeps `delayMs` at 0 slots, and jumps to `stepId` (checked at compile time by [`defineWorkflow`](/docs/workflows/)). Forwards explicit `{ input }` or replays `stepId`'s last recorded `input` from history. Resets `attempt = 1`, `infraAttempt = 1`, and increments `visit` on `stepId`. |
+| **Move** | **`retry`** | `retry({ input?, patch?, delayMs?, note? }?)` | Applies `patch`, optionally sleeps `delayMs` at 0 slots, and re-runs the **current** step (`run` + `pipe`) on the same `visit` (`attempt + 1`, `infraAttempt = 1`), preserving or overriding `input`. Escalates via `onExhausted` past `maxAttempts`. |
+| **Pause** | **`waitFor`** | `waitFor(signal, { patch?, meta?, timeoutMs?, onTimeout? })` | Applies `patch`, parks in `waiting` at 0 worker slots, preserves `input` and `output`, and wakes directly into `pipe()` on [`client.signal()`](/docs/reference/pipe-client/) or `onTimeout`. |
+| **Terminate** | **`done`** | `done(patch?, { note? }?)` | Applies `patch`, persists `output` as `run.output`, and marks the run `completed` immediately from any step. |
+| **Terminate** | **`fail`** | `fail(message, { code?, patch?, note? }?)` | Atomically commits `patch` and `note`, preserves `output` on the attempt row, and marks the run `failed` immediately (default `code: "step_failed"`). |
+
+- **`delayMs` rules:** Must be a non-negative finite number (`delayMs === 0` or omitted advances immediately without parking). When `delayMs > 0`, `PipeRun.status` parks in `"sleeping"` at 0 worker slots and releases any `concurrencyKey` lock until the timer elapses, while `StepAttemptRecord.status` records `"succeeded"` with the step's validated `output` so `history.last(step)` sees `{ ok: true, output }`.
+- **`waitFor()` wakeup:** Because `waitFor()` is returned from `pipe()` after `run()` already completed and persisted its validated `output`, waking from a signal or `onTimeout: "retry"` re-enters **only `pipe()`** with the saved `input` and `output`—`run()` never executes twice.
+- **`fail()` vs. thrown errors:** Return `fail()` from `pipe()` when a domain check fails and you want to commit a state patch, audit note, and clean step `output` atomically. Throw `NonRetriableError` from helpers or `defineContext()` factories when no state patch is needed.
 
 Invalid directive arguments fail synchronously with [`NonRetriableError`](/docs/reference/errors/) (`code: "invalid_directive"`). See [Directives & transitions reference](/docs/reference/directives/) for validation rules and exact counter transitions.
 
-## Updating state with `StatePatch<TState>`
+## Updating state with `StatePatch<TStepState>`
 
-Because [`state`](/docs/workflows/) is deeply frozen inside every step, all state mutations pass through a [`StatePatch<TState>`](/docs/reference/directives/):
+Because [`state`](/docs/workflows/) is deeply frozen inside every step, all state mutations happen through a [`StatePatch<TStepState>`](/docs/reference/directives/) passed to a directive in `pipe()`:
 
-1. **Shallow partial object (`Partial<TState>`):** Replaces listed top-level fields. Setting a key to `undefined` deletes that optional key.
-2. **Immer draft recipe (`(draft: Draft<TState>) => void | TState`):** Mutates nested objects or arrays on `draft`, or returns a replacement state object.
+1. **Shallow partial object (`Partial<TStepState>`):** Replaces listed top-level fields on the step's state slice. Setting a key to `undefined` deletes that optional key.
+2. **Void-only Immer draft recipe (`(draft: Draft<TStepState>) => void`):** Mutates nested objects or arrays on `draft` in place and returns `undefined` (never replacing the entire root state object, so structural slice steps cannot clobber sibling keys).
 
 ```ts
 // 1. Shallow partial object
-return next({ draft: "Updated text", approved: true })
+return next({ approved: true }, { delayMs: 5_000, note: "Waiting for cache propagation" })
 
-// 2. Immer draft recipe — use `{ ... }` braces so the arrow returns `void`.
+// 2. Void-only Immer draft recipe — use `{ ... }` braces so the arrow returns `undefined`.
 return goto("draft", {
   note: "Missing refund policy link",
   patch: draft => {
@@ -45,8 +47,8 @@ return goto("draft", {
 })
 ```
 
-<Aside type="caution" title="Avoid implicit-return arrow functions in Immer patches">
-  `patch: draft => draft.notes.push("x")` mutates `draft` **and** implicitly returns the new array length. Immer forbids mutating a draft and returning a value, so wrap draft mutations in curly braces (`draft => { draft.notes.push("x") }`).
+<Aside type="caution" title="Immer draft recipes must return undefined">
+  `patch: draft => draft.notes.push("x")` mutates `draft` **and** implicitly returns the new array length. Pipes enforces void-only draft recipes so slice steps never overwrite root state keys—always wrap draft mutations in curly braces (`draft => { draft.notes.push("x") }`).
 </Aside>
 
 After applying a patch, Pipes checks JSON serializability (`state_not_serializable`) and validates the resulting object against `workflow.state` (`state_validation_failed`). See [Workflows & state](/docs/workflows/) for the allowed JSON types.
@@ -86,14 +88,15 @@ export const contentPipeline = defineWorkflow({
       maxAttempts: 2,
       maxVisits: 3,
       onExhausted: { goto: "escalate" },
-      run: ({ state, next, retry }) =>
-        state.ready ? next() : retry({ note: "Waiting for content check" }),
+      run: ({ state, ctx }) => ctx.checkContent(state.docId),
+      pipe: ({ output, next, retry }) =>
+        output.ready ? next() : retry({ delayMs: 2_000, note: "Waiting for content check" }),
     }),
     step("review", {
-      run: ({ next }) => next(),
+      pipe: ({ next }) => next(),
     }),
     step("escalate", {
-      run: ({ done }) => done({ escalated: true }),
+      pipe: ({ done }) => done({ escalated: true }),
     }),
   ],
 })
@@ -112,26 +115,22 @@ export const releasePipeline = defineWorkflow({
       // Evaluated when canary calls goto("build"): 3rd visit redirects straight to rollback.
       maxVisits: 2,
       onExhausted: { goto: "rollback" },
-      run: async ({ state, ctx, next }) => {
-        const artifact = await ctx.buildArtifact(state.releaseId)
-        return next(draft => {
-          draft.artifacts.push(artifact)
-        })
-      },
+      run: ({ state, ctx }) => ctx.buildArtifact(state.releaseId),
+      pipe: ({ output, next }) =>
+        next(draft => {
+          draft.artifacts.push(output)
+        }),
     }),
     step("canary", {
       maxVisits: 2,
       onExhausted: { goto: "rollback" },
-      run: async ({ state, ctx, done, goto }) => {
-        const healthy = await ctx.checkCanary(state.releaseId)
-        return healthy ? done({ status: "released" }) : goto("build", { note: "Canary failed" })
-      },
+      run: ({ state, ctx }) => ctx.checkCanary(state.releaseId),
+      pipe: ({ output, done, goto }) =>
+        output.healthy ? done({ status: "released" }) : goto("build", { note: "Canary failed" }),
     }),
     step("rollback", {
-      run: async ({ state, ctx, done }) => {
-        await ctx.rollback(state.releaseId)
-        return done({ status: "rolled_back" })
-      },
+      run: ({ state, ctx }) => ctx.rollback(state.releaseId),
+      pipe: ({ done }) => done({ status: "rolled_back" }),
     }),
   ],
 })
@@ -139,9 +138,9 @@ export const releasePipeline = defineWorkflow({
 
 ### Semantic `retry()` vs infrastructure `step.retryPolicy`
 
-- **Semantic `retry()`:** Step runs cleanly, inspects its result, and returns `retry({ note, patch, delayMs })`. Commits `patch`, increments `attempt` (bounded by `maxAttempts`), resets `infraAttempt = 1`, and escalates via `onExhausted`.
-- **Infrastructure `step.retryPolicy`:** Step throws an uncaught error. Never patches state, increments `infraAttempt` up to `maximumAttempts` (default `1`), and fails the run directly when exhausted without triggering `onExhausted`.
-- **Attempt status on `waitFor()` and `sleep()`:** Each `StepAttemptRecord` in `client.listSteps()` permanently records the directive returned by that attempt (`status: "waiting"` for `waitFor()`, `status: "sleeping"` for `sleep()`), even after a signal wakes the step or a final-step `sleep()` finishes and the run reaches `"completed"`.
+- **Semantic `retry()`:** `run` executes cleanly, `pipe` inspects `output`, and returns `retry({ input?, patch?, delayMs?, note? })`. Commits `patch`, increments `attempt` (bounded by `maxAttempts`), resets `infraAttempt = 1`, re-runs both `run` and `pipe`, and escalates via `onExhausted`.
+- **Infrastructure `step.retryPolicy`:** An uncaught error is thrown in `run`, `pipe`, or `ctx`. Never patches state, increments `infraAttempt` up to `maximumAttempts` (default `1`), and fails the run directly when exhausted without triggering `onExhausted`.
+- **Attempt status on `waitFor()`, `delayMs`, and `fail()`:** In `client.listSteps()`, `waitFor()` records `status: "waiting"` and `directive: "wait"`; `next`/`goto`/`retry` (with or without `delayMs`) record `status: "succeeded"` with the clean user `output`; and `fail()` records `status: "failed"` and `directive: "fail"` while preserving the step's validated `output` for debugging and admin UIs.
 
 See [Errors & retries](/docs/errors-and-retries/) for the full failure and backoff model.
 
@@ -149,16 +148,16 @@ See [Errors & retries](/docs/errors-and-retries/) for the full failure and backo
   <LinkCard
     title="Signals & human-in-the-loop"
     href="/docs/signals/"
-    description="Park runs durably with waitFor, declarative schemas, race-free buffering, and onTimeout."
+    description="Park runs durably with waitFor, declarative schemas, direct pipe() resume, and onTimeout."
   />
   <LinkCard
     title="Errors & retries"
     href="/docs/errors-and-retries/"
-    description="Separate semantic retries from infrastructure retryPolicy backoff and NonRetriableError."
+    description="Separate domain fail(), semantic retry() loops, infrastructure retryPolicy backoff, and NonRetriableError."
   />
   <LinkCard
     title="Directives & transitions reference"
     href="/docs/reference/directives/"
-    description="Exhaustive directive signatures, validation rules, and counter transitions."
+    description="Exhaustive directive signatures, delayMs rules, and counter transitions."
   />
 </CardGrid>

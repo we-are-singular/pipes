@@ -21,7 +21,7 @@ Code written against [`PipeClient`](/docs/reference/pipe-client/) runs unchanged
 
 ## Connecting with `PipeClient.http<TSource>()`
 
-Pass your worker's `typeof server` (or `typeof api`, a workflow tuple, or a single workflow definition) as the type argument using `import type` so TypeScript infers workflow IDs, state schemas, and signal payloads with zero runtime worker imports:
+Pass your worker's `typeof server` (or `typeof api`, a workflow tuple, or a single workflow definition) as the type argument using `import type` so TypeScript infers workflow IDs, primer `input`, final `output`, state schemas, typed workflow `meta`, and signal payloads with zero runtime worker imports:
 
 ```ts
 import { PipeClient } from "@we-are-singular/pipes"
@@ -36,7 +36,7 @@ const client = PipeClient.http<WorkerServer>({
 })
 
 const { run, created } = await client.trigger("support-triage", {
-  state: { id: "t-42" },
+  input: { id: "t-42", subject: "Resetting MFA" },
   externalKey: "ticket-42",
   idempotencyKey: "webhook-evt-9981",
 })
@@ -47,17 +47,18 @@ const finalRun = await client.waitForRun(run.id, {
 })
 ```
 
-When `TSource` is omitted (`PipeClient.http({ baseUrl, token })`), workflow IDs widen gracefully to `string` and `state` widens to `Record<string, unknown>`.
+When `TSource` is omitted (`PipeClient.http({ baseUrl, token })`), workflow IDs widen gracefully to `string` and `input`/`state` widen to untyped JSON payloads.
 
 ### Typing domain client wrappers
 
-When wrapping `PipeClient.http<WorkerServer>()` inside a domain service or SDK module with zero runtime worker imports, extract input states, [`DeepReadonly`](/docs/reference/runs/#piperun) frozen `run.state` snapshots, and signal payloads directly with [`InferWorkflowStateInput`](/docs/reference/pipe-client/#type-inference-helpers), `InferWorkflowState`, and `InferSignalPayload`:
+When wrapping `PipeClient.http<WorkerServer>()` inside a domain service or SDK module with zero runtime worker imports, extract primer inputs, final outputs, [`DeepReadonly`](/docs/reference/runs/#piperun) frozen `run.state` snapshots, and signal payloads directly with [`InferWorkflowInput`](/docs/reference/pipe-client/#type-inference-helpers), `InferWorkflowOutput`, `InferWorkflowState`, and `InferSignalPayload`:
 
 ```ts
 import {
   type InferSignalPayload,
+  type InferWorkflowInput,
+  type InferWorkflowOutput,
   type InferWorkflowState,
-  type InferWorkflowStateInput,
   PipeClient,
   type SignalOptions,
 } from "@we-are-singular/pipes"
@@ -70,11 +71,11 @@ export class TriageRemoteClient {
     this.#client = PipeClient.http<WorkerServer>({ baseUrl, token })
   }
 
-  startTriage(state: InferWorkflowStateInput<WorkerServer, "support-triage">) {
-    return this.#client.trigger("support-triage", { state })
+  startTriage(input: InferWorkflowInput<WorkerServer, "support-triage">) {
+    return this.#client.trigger("support-triage", { input })
   }
 
-  decide(
+  submitDecision(
     runId: string,
     payload: InferSignalPayload<WorkerServer, "manager_decision">,
     options?: SignalOptions
@@ -82,8 +83,12 @@ export class TriageRemoteClient {
     return this.#client.signal(runId, "manager_decision", payload, options)
   }
 
-  async readState(runId: string): Promise<InferWorkflowState<WorkerServer, "support-triage">> {
-    return (await this.#client.getRun<"support-triage">(runId)).state
+  async readOutcome(runId: string): Promise<{
+    state: InferWorkflowState<WorkerServer, "support-triage">
+    output: InferWorkflowOutput<WorkerServer, "support-triage"> | null
+  }> {
+    const run = await this.#client.getRun<"support-triage">(runId)
+    return { state: run.state, output: run.output }
   }
 }
 ```
@@ -107,11 +112,14 @@ try {
 } catch (error) {
   if (error instanceof PipeError) {
     switch (error.code) {
+      case "step_input_missing": // status 400
+      case "step_input_invalid": // status 400
       case "state_validation_failed": // status 400
       case "unauthorized": // status 401
       case "workflow_not_found": // status 404
       case "run_not_found": // status 404
-      case "duplicate_external_key": // status 409
+      case "external_key_conflict": // status 409 (uniqueExternalKey: "active")
+      case "duplicate_external_key": // status 409 (uniqueExternalKey: true)
       case "idempotency_conflict": // status 409
       case "run_not_retryable": // status 409
       case "run_finished": // status 410 (signal) or 409 (cancel)
@@ -143,19 +151,19 @@ Pass a non-empty `idempotencyKey` to make network retries safe (see [`TriggerOpt
 
 ```ts
 const first = await client.trigger("invoice-sync", {
-  state: { invoiceId: "inv-7" },
+  input: { invoiceId: "inv-7" },
   idempotencyKey: "sync-inv-7",
 })
 // first.created === true (HTTP 201)
 
 const replay = await client.trigger("invoice-sync", {
-  state: { invoiceId: "inv-7" },
+  input: { invoiceId: "inv-7" },
   idempotencyKey: "sync-inv-7",
 })
 // replay.created === false (HTTP 200), replay.run.id === first.run.id
 ```
 
-- **Key scoping:** Triggers scope per **`(workflowId, idempotencyKey)`** (checking `{ state, startAt, externalKey }`); signals scope per **`(runId, signal, idempotencyKey)`** (checking `{ signal, data, patch, goto, note }`).
+- **Key scoping:** Triggers scope per **`(workflowId, idempotencyKey)`** (checking `{ input, state, startAt, externalKey }`); signals scope per **`(runId, signal, idempotencyKey)`** (checking `{ signal, data, patch, goto, note }`).
 - **Replay vs conflict:** Matching content returns the original result (`created: false` / `duplicate: true`); differing content throws `409` [`idempotency_conflict`](/docs/reference/errors/). Key order differences never trigger false conflicts.
 - **Caveats:** `client.retry()` is **not** idempotent (no `idempotencyKey`), and `PipeClient.http` ignores empty-string `idempotencyKey: ""`.
 

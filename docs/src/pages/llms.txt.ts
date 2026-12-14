@@ -60,11 +60,15 @@ export async function GET({ site }: APIContext): Promise<Response> {
 ## Key rules
 
 - Node.js 26+ and ESM (\`"type": "module"\`) only; bring any Standard Schema v1 library (\`zod\`, \`valibot\`, or \`arktype\`).
-- Never mutate \`state\` directly; return a partial patch, an Immer draft updater (\`next(d => { ... })\`), or an explicit directive (\`next\`, \`done\`, \`goto\`, \`retry\`, \`waitFor\`, \`sleep\`).
-- Register shared dependencies once with \`defineContext()\` + \`PipeRegister\` ambient module augmentation, and use \`import type { WorkerServer }\` with \`PipeClient.http<WorkerServer>()\` so remote web/API callers import zero worker runtime code.
+- Every step separates work (\`run\`) from state mutation and routing (\`pipe\`): \`run\` takes validated \`input\`, frozen read-only \`state\`, \`ctx\`, and \`history\`, never receives directives, and returns validated \`output\`. Optional \`pipe\` (defaults to \`next()\`) owns all state mutations (via directive \`patch\`) and all routing. At least one of \`run\` or \`pipe\` must be defined.
+- Six branded directives returned from \`pipe\`: Move (\`next\`, \`goto\`, \`retry\` — all accept durable zero-slot \`delayMs\`), Pause (\`waitFor\`), and Terminate (\`done\`, \`fail\`). Never mutate \`state\` directly; pass a partial object or void-returning Immer draft recipe in \`patch\`. \`fail(message, { code?, patch?, note? })\` commits \`patch\` + \`note\` atomically, preserves \`output\` on the attempt row, and marks the run \`"failed"\`.
+- \`waitFor()\` parks at zero worker slots, preserves \`input\` and \`output\`, and wakes directly into \`pipe\` with \`signalName\`/\`signalData\` (or \`timedOutSignal\` on \`onTimeout: "retry"\`) without re-running \`run()\`.
+- Steps compose via structural state slices (\`TStateOut extends TStepState\`), compile-time linear \`A.output -> B.input\` checking, compile-time \`goto(target, { input })\` target and input checking, and read-only \`history.last(step?)\` / \`history.all(step?)\`.
+- Trigger workflows with \`client.trigger(id, { input?, state?, externalKey?, startAt? })\` and retry with \`client.retry(runId, { startAt?, input?, patch?, note? })\`. Set \`uniqueExternalKey: "active"\` to reject overlapping active runs with \`409 external_key_conflict\` while permitting re-triggers after terminal completion.
+- Register shared dependencies and typed metadata once with \`defineContext()\` + \`PipeRegister\` (\`ctx\`, optional \`meta\`, optional \`stepMeta\`), and use \`import type { WorkerServer }\` with \`PipeClient.http<WorkerServer>()\` so remote web/API callers import zero worker runtime code.
 - Inject AI SDKs, DB clients, and tools via \`defineContext()\` (static object, per-step factory, or two-tier memoized closure) and \`new PipeServer({ ctx })\`, with automatic \`[Symbol.asyncDispose]()\` cleanup.
-- Pass \`maxRetries: 0\` to nested AI SDK calls (for example Vercel AI \`generateText\`), honor \`signal\` (\`AbortSignal\`), and throw \`NonRetriableError\` for permanent failures.
-- \`PipeApi\` is fail-closed and requires \`auth\` (\`bearer\` or custom \`verify\`) or an explicit \`allowUnauthenticated: true\`; call \`server.api()\` only after \`await server.start()\`.
+- Pass \`maxRetries: 0\` to nested AI SDK calls (for example Vercel AI \`generateText\`), honor \`signal\` (\`AbortSignal\`), and throw \`NonRetriableError\` for permanent helper failures or return \`fail()\` from \`pipe\` for domain failures with state patches.
+- \`PipeApi\` is fail-closed and requires \`auth\` (\`bearer\` or custom \`verify\`) or an explicit \`allowUnauthenticated: true\`; call \`server.api()\` only after \`await server.start()\`. \`/v1\` responses expose UI-ready \`PipeRun.input\`/\`output\`, clean \`StepAttemptRecord.input\`/\`output\`, \`TransitionRecord.patches\`, and typed workflow/step \`meta\`.
 - Append \`.md\` to any \`/docs/...\` URL to fetch raw Markdown directly.
 
 ## Subpath exports

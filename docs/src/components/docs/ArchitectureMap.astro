@@ -15,7 +15,7 @@ import { withBase } from "../../config/site"
         <span class="arch-link-hint" aria-hidden="true">Workflows &amp; state ↗</span>
       </div>
       <strong><code>defineWorkflow</code></strong>
-      <small>State schema, ordered steps, and signals.</small>
+      <small>State schema, <code>run</code> + <code>pipe</code> steps, and signals.</small>
     </a>
 
     <div class="arch-connector" aria-hidden="true">
@@ -37,7 +37,7 @@ import { withBase } from "../../config/site"
           <span class="arch-link-hint" aria-hidden="true">PipeApi ↗</span>
         </div>
         <strong><code>PipeApi</code> / <code>PipeClient</code></strong>
-        <small>Trigger, signal, cancel, and read runs.</small>
+        <small>Trigger with <code>input</code>, signal, cancel, and read runs.</small>
       </a>
 
       <a class="arch-node arch-node--blue" href={withBase("docs/reference/pipe-server/")}>
@@ -67,7 +67,7 @@ import { withBase } from "../../config/site"
         <span class="arch-link-hint" aria-hidden="true">Storage adapters ↗</span>
       </div>
       <strong>SQLite / PostgreSQL</strong>
-      <small>Durable state, history, signals, and locks.</small>
+      <small>Durable state, clean I/O, history, signals, and locks.</small>
     </a>
   </div>
 </figure>

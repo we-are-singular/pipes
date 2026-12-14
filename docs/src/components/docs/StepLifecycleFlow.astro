@@ -11,7 +11,7 @@
           <span class="sf-pill sf-pill--blue">01 · Run</span>
           <strong><code>step.run()</code></strong>
         </div>
-        <small>Receives frozen state, resolved <code>ctx</code>, and directive helpers.</small>
+        <small>Validates <code>input</code>, executes with frozen <code>state</code>, <code>ctx</code>, and <code>history</code>, then validates <code>output</code>.</small>
       </div>
 
       <div class="sf-branch-svg" aria-hidden="true">
@@ -30,21 +30,21 @@
 
       <div class="sf-paths">
         <div class="sf-path sf-path--emerald">
-          <span class="sf-pill sf-pill--emerald">Directive</span>
-          <b>Returns directive</b>
-          <small><code>next()</code>, <code>done()</code>, <code>goto()</code>, <code>retry()</code>, <code>waitFor()</code>, <code>sleep()</code></small>
+          <span class="sf-pill sf-pill--emerald">Default</span>
+          <b>Omitted <code>pipe</code></b>
+          <small>Implicit <code>next()</code> forwards <code>output</code> to the next step (or completes).</small>
         </div>
 
         <div class="sf-path sf-path--blue">
-          <span class="sf-pill sf-pill--blue">Decided</span>
-          <b>Value → <code>decide()</code></b>
-          <small>Validates optional <code>output</code>, then maps to directive.</small>
+          <span class="sf-pill sf-pill--blue">Pipe</span>
+          <b><code>step.pipe()</code></b>
+          <small>Returns Move (<code>next</code>, <code>goto</code>, <code>retry</code> + <code>delayMs</code>), Pause (<code>waitFor</code>), or Terminate (<code>done</code>, <code>fail</code>).</small>
         </div>
 
         <div class="sf-path sf-path--gold">
-          <span class="sf-pill sf-pill--gold">Direct</span>
-          <b>Patch / <code>void</code></b>
-          <small>Wraps returned patch or <code>void</code> as implicit <code>next()</code>.</small>
+          <span class="sf-pill sf-pill--gold">Wakeup</span>
+          <b><code>waitFor()</code> resume</b>
+          <small>Re-enters <code>pipe()</code> directly with saved <code>input</code>, <code>output</code>, and <code>signalData</code>—never re-running <code>run()</code>.</small>
         </div>
       </div>
 
@@ -65,7 +65,7 @@
           <span class="sf-pill sf-pill--emerald">02 · Commit</span>
           <strong>Validate &amp; commit</strong>
         </div>
-        <small>Applies Immer patch, validates <code>workflow.state</code>, commits frozen state.</small>
+        <small>Applies Immer patch, validates <code>workflow.state</code>, persists clean <code>input</code>/<code>output</code> and frozen state.</small>
       </div>
     </div>
 
@@ -73,8 +73,8 @@
       <span class="sf-pill sf-pill--red">On error / timeout</span>
 
       <div class="sf-error-item sf-error-item--red">
-        <b><code>NonRetriableError</code> / schema</b>
-        <small>Fails run immediately.</small>
+        <b><code>NonRetriableError</code> / <code>fail()</code> / schema</b>
+        <small>Fails run immediately (<code>fail()</code> commits patch &amp; note).</small>
       </div>
 
       <div class="sf-error-item sf-error-item--gold">

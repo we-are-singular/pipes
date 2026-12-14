@@ -40,7 +40,7 @@ For horizontal scaling and failure isolation, separate HTTP ingress from workflo
 
 - **Worker pods** run [`PipeServer`](/docs/reference/pipe-server/) with [`defineWorkflow()`](/docs/reference/workflows/) definitions and your [`defineContext()`](/docs/reference/context/) dependencies, exporting `export type WorkerServer = typeof server` for remote callers.
 - **API pods** call [`PipeApi.open({ workflows: [orderWorkflow], database, auth })`](/docs/reference/pipe-api/) importing only the `WorkflowDefinition`. Because external SDKs live inside `defineContext()` (`ctx.ts`), API pods validate triggers, buffer signals, serve run queries, and commit cancels without loading worker SDKs or running a worker loop.
-- **Web and edge callers** use [`PipeClient.http<WorkerServer>({ baseUrl, token })`](/docs/reference/pipe-client/#pipeclienthttp) with TypeScript `import type`, preserving full workflow ID, state, and signal types with zero runtime worker or database imports.
+- **Web and edge callers** use [`PipeClient.http<WorkerServer>({ baseUrl, token })`](/docs/reference/pipe-client/#pipeclienthttp) with TypeScript `import type`, preserving full workflow ID, `input`, `output`, `state`, and signal types with zero runtime worker or database imports.
 
 ```ts
 // worker.ts — horizontally scaled worker pod
@@ -52,7 +52,7 @@ const server = new PipeServer({
   workflows: [orderWorkflow],
   ctx,
   database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
-  uniqueExternalKey: true,
+  uniqueExternalKey: "active",
   handleSignals: true,
   worker: { concurrency: 8, shutdownMs: 20_000 },
 })
@@ -70,7 +70,7 @@ import { orderWorkflow } from "./workflows/order.ts"
 const api = await PipeApi.open({
   workflows: [orderWorkflow],
   database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
-  uniqueExternalKey: true,
+  uniqueExternalKey: "active",
   auth: { type: "bearer", token: process.env.PIPES_API_TOKEN! },
 })
 await api.listen({ host: "0.0.0.0", port: 8080 })
@@ -111,7 +111,7 @@ export const accountSync = defineWorkflow({
 - **Evaluated once:** Computed from initial state at [`client.trigger()`](/docs/reference/pipe-client/) or `client.retry()`. Later state mutations do not change the key; returning `null` skips locking for that run.
 - **Namespace-wide scope:** Locks are shared across every workflow in the same `namespace`—always prefix keys by entity type (for example, `` `account:${state.accountId}` ``).
 - **Non-blocking admission:** When another run already holds the key, the contended run yields back to the queue immediately without holding a worker slot or consuming `maxAttempts`, `maxVisits`, or `maxTransitions`.
-- **Released while parked:** Locks release immediately when a run enters `waitFor()`, `sleep()`, retry backoff, or a terminal status.
+- **Released while parked:** Locks release immediately when a run enters `waitFor()`, a `delayMs` sleep on `next()`/`goto()`/`retry()`, infrastructure retry backoff, or a terminal status.
 
 ## Crash takeover (`leaseDurationMs`)
 

@@ -1,9 +1,9 @@
 ---
 title: Errors & error codes
-description: Complete reference for PipeError, NonRetriableError, isNonRetriableError, and every machine-readable error code emitted by Pipes.
+description: Complete reference for PipeError, PipeErrorCode, NonRetriableError, isNonRetriableError, and every machine-readable error code emitted by Pipes.
 ---
 
-Pipes uses two error classes — `PipeError` and `NonRetriableError` — with stable snake_case `code` strings preserved across in-process calls, [HTTP `/v1` error envelopes](/docs/reference/pipe-api/#response-envelopes), and [`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp). Branching on `err.code` lets callers handle missing runs, conflicts, validation issues, and terminal step failures consistently without parsing error messages. All symbols on this page are exported from `@we-are-singular/pipes`.
+Pipes uses two error classes — `PipeError` and `NonRetriableError` — with stable snake_case `code` strings (`PipeErrorCode`) preserved across in-process calls, [HTTP `/v1` error envelopes](/docs/reference/pipe-api/#response-envelopes), and [`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp). Branching on `err.code` lets callers handle missing runs, key conflicts, input/state validation issues, and terminal step failures consistently without parsing error messages. All symbols on this page are exported from `@we-are-singular/pipes`.
 
 ## `PipeError`
 
@@ -13,16 +13,21 @@ Base error class for workflow authoring, configuration, runtime, client, and HTT
 import { PipeError } from "@we-are-singular/pipes"
 
 try {
-  await client.trigger("order-fulfillment", { orderId: "ord_123" }, { externalKey: "ord_123" })
+  await client.trigger("order-fulfillment", {
+    input: { sku: "widget-1", qty: 2 },
+    state: { orderId: "ord_123" },
+    externalKey: "ord_123",
+  })
 } catch (err) {
   if (err instanceof PipeError) {
-    if (err.code === "duplicate_external_key") {
-      // HTTP 409 — another non-retried run already owns this externalKey
-      return await client.findByExternalKey("order-fulfillment", "ord_123")
+    if (err.code === "external_key_conflict" || err.code === "duplicate_external_key") {
+      // HTTP 409 — find the existing run for this externalKey
+      const { data } = await client.listRuns({ workflowId: "order-fulfillment", externalKey: "ord_123" }, { limit: 1 })
+      return data[0]
     }
-    if (err.code === "state_validation_failed") {
+    if (err.code === "step_input_invalid" || err.code === "state_validation_failed") {
       // HTTP 400 — err.details contains Standard Schema validation issues
-      console.error("Invalid initial state:", err.details)
+      console.error("Invalid trigger payload:", err.code, err.details)
     }
   }
   throw err
@@ -40,14 +45,16 @@ throw new PipeError("Custom control error", {
 | Property | Type | Description |
 | --- | --- | --- |
 | `name` | `string` | Set to `new.target.name` (`"PipeError"` or `"NonRetriableError"`). |
-| `code` | `string` | Stable snake_case identifier mirrored in HTTP `{ error: { code, message, details? } }` responses and [`RunError.code`](/docs/reference/runs/#piperun). |
+| `code` | `string` (`PipeErrorCode`) | Stable snake_case identifier mirrored in HTTP `{ error: { code, message, details? } }` responses and [`RunError.code`](/docs/reference/runs/#piperun). |
 | `status` | `number \| undefined` | HTTP status code when applicable (`400`, `401`, `404`, `409`, `410`, `413`, `415`, `500`). |
 | `details` | `unknown` | Optional structured diagnostics (Standard Schema issues, conflicting keys, limits, or abort reason). |
 | `cause` | `unknown` | Standard `Error.cause` preserving the underlying exception. |
 
 ## `NonRetriableError`
 
-Subclass of `PipeError` thrown inside `step.run`, `step.decide`, or [`defineContext()`](/docs/reference/context/#error-and-retry-semantics) when a failure is permanent and retrying would waste attempts or cause duplicate side effects. Throwing `NonRetriableError` bypasses [`step.retryPolicy`](/docs/reference/steps/#stepretrypolicy) and fails the run immediately with `retryable: false`.
+Subclass of `PipeError` thrown inside `step.run`, `step.pipe`, shared helper functions, or [`defineContext()`](/docs/reference/context/#error-and-retry-semantics) when a failure is permanent and retrying would waste attempts or cause duplicate side effects. Throwing `NonRetriableError` bypasses [`step.retryPolicy`](/docs/reference/steps/#stepretrypolicy) and fails the run immediately with `retryable: false`.
+
+> When you need to commit a final state `patch` or preserve `run()`'s output on failure inside `step.pipe()`, prefer returning [`fail(message, { code?, patch?, note? })`](/docs/reference/directives/#terminate-directives) instead of throwing. Throw `NonRetriableError` from `step.run()`, helper libraries, or `defineContext()` factories where directives are not in scope.
 
 ```ts
 import { NonRetriableError } from "@we-are-singular/pipes"
@@ -55,18 +62,20 @@ import { NonRetriableError } from "@we-are-singular/pipes"
 export const chargeOrder = step({
   id: "charge",
   retryPolicy: { maximumAttempts: 4 }, // retries transient 5xx / network errors
-  async run({ state, ctx, signal, next }) {
+  async run({ state, ctx, signal }) {
     const res = await ctx.payments.charge(state.orderId, { signal })
     if (res.declined) {
       // Permanent business failure: skip remaining retryPolicy attempts immediately
       throw new NonRetriableError("Payment card declined", {
-        code: "card_declined",                          // optional (default: "non_retriable")
-        details: { declineCode: res.declineCode },      // optional
-        cause: res.rawError,                            // optional
+        code: "card_declined",                     // optional (default: "non_retriable")
+        status: 422,                               // optional HTTP status when surfaced directly
+        details: { declineCode: res.declineCode }, // optional
+        cause: res.rawError,                       // optional
       })
     }
-    return next({ chargeId: res.id })
+    return { chargeId: res.id }
   },
+  pipe: ({ output, next }) => next({ chargeId: output.chargeId }),
 })
 ```
 
@@ -92,7 +101,7 @@ try {
 
 ## Complete error code catalog
 
-Every `PipeError` and [`RunError`](/docs/reference/runs/#piperun) produced by Pipes uses one of the stable `code` strings below. See [Errors & retries](/docs/errors-and-retries/) and [Cancellation & recovery](/docs/cancellation/) for retry and recovery patterns.
+Every `PipeError` and [`RunError`](/docs/reference/runs/#piperun) produced by Pipes uses one of the stable `code` strings below (`PipeErrorCode` also permits custom application codes via `(string & {})`). See [Errors & retries](/docs/errors-and-retries/) and [Cancellation & recovery](/docs/cancellation/) for retry and recovery patterns.
 
 ### HTTP and request guard errors
 
@@ -100,7 +109,7 @@ Every `PipeError` and [`RunError`](/docs/reference/runs/#piperun) produced by Pi
 | --- | --- | --- | --- |
 | `unauthorized` | `401` | [`PipeApi`](/docs/reference/pipe-api/#authentication-pipeauth) | Missing or invalid bearer token, or `verify(request)` returned `false` or threw. Includes `WWW-Authenticate: Bearer realm="pipes"`. |
 | `not_found` | `404` | [`PipeApi`](/docs/reference/pipe-api/) | No control-plane route matches method and path. |
-| `invalid_request` | `400` | [`PipeClient`](/docs/reference/pipe-client/) / `PipeApi` / adapters | Invalid JSON body, wrong field type, unknown `startAt` / `status` / `goto`, or out-of-range `limit`. |
+| `invalid_request` | `400` | [`PipeClient`](/docs/reference/pipe-client/) / `PipeApi` / adapters | Invalid JSON body, wrong field type (including non-object or explicit `null` `state`), unknown `startAt` / `status` / `goto`, or out-of-range `limit`. |
 | `invalid_cursor` | `400` | `PipeClient` / `PipeApi` | Malformed base64url pagination cursor in [`PageRequest.cursor`](/docs/reference/runs/#pagination-and-filtering). |
 | `unsupported_media_type` | `415` | `PipeApi` / [Fastify adapter](/docs/reference/pipe-api/#we-are-singularpipeshttpfastify) | Non-empty request body without `Content-Type: application/json`. |
 | `payload_too_large` | `413` | `PipeApi` / Fastify / Express | Request body exceeds `maxBodyBytes` (or adapter `bodyLimit`). |
@@ -112,8 +121,9 @@ Every `PipeError` and [`RunError`](/docs/reference/runs/#piperun) produced by Pi
 | --- | --- | --- | --- |
 | `workflow_not_found` | `404` | [`PipeClient`](/docs/reference/pipe-client/) / `PipeApi` | Workflow ID is not registered on this client or API. |
 | `run_not_found` | `404` | `PipeClient` / `PipeApi` | Run ID does not exist in this namespace. |
-| `duplicate_external_key` | `409` | `PipeClient` / [`PipeServer`](/docs/reference/pipe-server/) | [`uniqueExternalKey: true`](/docs/deploying/database/) rejected a second non-retried run for `(workflowId, externalKey)`, or existing duplicates blocked index creation. |
-| `idempotency_conflict` | `409` | `PipeClient` | Existing trigger or signal `idempotencyKey` was reused with different parameters or content. |
+| `external_key_conflict` | `409` | `PipeClient` / [`PipeServer`](/docs/reference/pipe-server/) | [`uniqueExternalKey: "active"`](/docs/reference/pipe-server/#pipeserveroptions) rejected an overlapping active run (`pending`, `running`, `waiting`, or `sleeping`) for `(workflowId, externalKey)`, or existing overlapping active runs blocked index creation. |
+| `duplicate_external_key` | `409` | `PipeClient` / [`PipeServer`](/docs/reference/pipe-server/) | [`uniqueExternalKey: true`](/docs/reference/pipe-server/#pipeserveroptions) rejected a second non-retried run for `(workflowId, externalKey)`, or existing duplicates blocked index creation. |
+| `idempotency_conflict` | `409` | `PipeClient` | Existing trigger or signal `idempotencyKey` was reused with different parameters (including different canonical `input`, `state`, `startAt`, or `externalKey` on trigger, or different payload/patch/goto/note on signal). |
 | `run_finished` | `410` (signal) / `409` (cancel) | `PipeClient` | Signal sent to a terminal run (`410`), or cancel called on a `"completed"` or `"failed"` run (`409`). |
 | `run_not_retryable` | `409` | `PipeClient` | `retry()` called on an active or `"completed"` run. |
 | `signal_invalid` | `400` | `PipeClient` | Signal payload or patch is not JSON-serializable. |
@@ -126,7 +136,7 @@ Every `PipeError` and [`RunError`](/docs/reference/runs/#piperun) produced by Pi
 
 | Error code | HTTP status | Source | Meaning |
 | --- | --- | --- | --- |
-| `definition_error` | — | [`defineContext`](/docs/reference/context/) / [`defineWorkflow`](/docs/reference/workflows/#defineworkflow) / [`defineStep`](/docs/reference/steps/#definestep) | Invalid workflow/step ID, missing or duplicate step, invalid bounds, invalid `onExhausted` / `signals` key, or two-tier `defineContext` outer function accessing per-step [`PipeCtxInfo`](/docs/reference/context/#pipectxinfo) properties (`signal`, `runId`, `stepId`, `workflowId`, `externalKey`). |
+| `definition_error` | — | [`defineContext`](/docs/reference/context/) / [`defineWorkflow`](/docs/reference/workflows/#defineworkflow) / [`defineStep`](/docs/reference/steps/#definestep) | Invalid workflow/step ID, missing both `run` and `pipe`, `output` schema without `run`, empty/duplicate steps, invalid bounds, invalid `onExhausted` / `signals` key, or two-tier `defineContext` outer function accessing per-step [`PipeCtxInfo`](/docs/reference/context/#pipectxinfo) properties (`signal`, `runId`, `stepId`, `workflowId`, `externalKey`). |
 | `invalid_config` | — | [`PipeServer`](/docs/reference/pipe-server/) / [`PipeApi`](/docs/reference/pipe-api/) / [`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp) | Invalid auth combination, `maxBodyBytes`, `worker.*` option, `maxTransitions > 300`, duplicate workflow ID, bad [`DatabaseConfig`](/docs/reference/pipe-server/#databaseconfig), invalid HTTP client `timeoutMs`, throwing `headers()` factory, or already-listening `PipeApi`. |
 | `server_not_started` | — | `PipeServer` | Accessed `server.client` or `server.api()` before `start()` resolved or after `stop()`. |
 | `http_listen_failed` | — | `PipeApi` | `api.listen()` failed to bind `host:port` (for example, `EADDRINUSE`). |
@@ -136,16 +146,19 @@ Every `PipeError` and [`RunError`](/docs/reference/runs/#piperun) produced by Pi
 
 | Error code | HTTP status | Source | Meaning |
 | --- | --- | --- | --- |
+| `step_input_missing` | `400` (or run error) | `PipeClient` / Step execution | Required step `input` was `undefined` at `trigger()`, `retry()` (when no prior input exists for the target step), or runtime step entry (for example, bare `goto("target")` to a step that never ran). Non-retriable (`details: issues`). |
+| `step_input_invalid` | `400` (or run error) | `PipeClient` / Step execution | Step `input` failed `step.input` Standard Schema validation or JSON serializability at `trigger()`, `retry()`, `goto`/`retry` directive construction, or runtime step entry. Non-retriable (`details: issues` or `{ path }`). |
+| `step_output_invalid` | *(run error)* | Step execution | `step.run()` return value failed `step.output` Standard Schema validation or JSON serializability (`details: issues` or `{ path }`). Non-retriable. |
+| `step_failed` | *(run error)* | Step execution | Default `RunError.code` emitted by [`fail(message)`](/docs/reference/directives/#terminate-directives) when `opts.code` is omitted. Non-retriable. |
 | `state_validation_failed` | `400` (or run error) | `PipeClient` / Step execution | Initial state, step patch, retry patch, or signal patch failed `workflow.state` Standard Schema validation (`details: issues`). |
 | `state_not_serializable` | `400` (or run error) | `PipeClient` / Step execution | State, patch, `waiting.meta`, or [`StepMetrics`](/docs/reference/steps/#recording-metrics) violated [JSON state rules](/docs/reference/workflows/#json-state-rules) (`details: { path }`). |
-| `output_validation_failed` | *(run error)* | Step execution | `step.run()` output failed `step.output` Standard Schema validation (non-retriable, `details: issues`). |
 | `signal_validation_failed` | *(run error)* | Step execution | Delivered signal failed step or workflow declarative `signals[name]` schema validation or carried a malformed envelope. |
-| `invalid_directive` | *(run error)* | Step execution | Invalid `retry.delayMs`, `waitFor` signal/timeout, `sleep.durationMs`, non-directive `decide()` return, or `goto()` unknown step. See [Directive validation rules](/docs/reference/directives/#directive-validation-rules). |
+| `invalid_directive` | *(run error)* | Step execution | Invalid `delayMs`, `waitFor` signal/timeout, empty `fail` code, directive returned from `step.run()`, non-directive returned from `step.pipe()`, or dynamic `goto()` unknown step. See [Directive validation rules](/docs/reference/directives/#directive-validation-rules). |
 | `attempts_exhausted` | *(run error)* | Step execution | Semantic `retry()` exceeded `maxAttempts` under `onExhausted: "fail"`. |
 | `cycle_limit_exceeded` | *(run error)* | Step execution | Step exceeded `maxVisits` under `onExhausted: "fail"`, or run exceeded `maxTransitions`. |
 | `wait_timeout` | *(run error)* | Step execution | Parked `waitFor()` expired under `onTimeout: "fail"`. |
 | `step_timeout` | *(run error)* | Step execution | Step attempt aborted after `step.timeoutMs` or `worker.stepTimeoutMs`. Retriable under `step.retryPolicy`. |
-| `uncaught_error` | *(run error)* | Step execution | Uncaught retriable exception thrown by `step.run`, `step.decide`, or [`ctx`](/docs/reference/context/#error-and-retry-semantics). |
+| `uncaught_error` | *(run error)* | Step execution | Uncaught retriable exception thrown by `step.run`, `step.pipe`, or [`ctx`](/docs/reference/context/#error-and-retry-semantics). |
 | `non_retriable` | *(run error)* | Step execution | Default `code` for `new NonRetriableError(message)` when no custom `code` is supplied. |
 | `run_aborted` | — | Step execution | Attached as `StepRunContext.signal.reason` (`PipeError`) when a running step is aborted on cancel, shutdown, or lease loss (`details: { reason }`). |
 | `invalid_run_input` | *(run error)* | `PipeServer` | Persisted run input failed structural validation on execution. |

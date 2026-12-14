@@ -1,15 +1,15 @@
 ---
 title: Workflows & state
-description: Define typed workflows with defineWorkflow and defineStep, enforce compile-time goto() targets, validate immutable Immer JSON state with Standard Schema v1, serialize entity access with concurrencyKey, and inspect graphs with toGraph().
+description: Define typed workflows with defineWorkflow and defineStep, structural state slices, compile-time linear I/O and goto() checking, immutable Immer JSON state, uniqueExternalKey, and concurrencyKey.
 ---
 
 import { Aside, CardGrid, LinkCard, TabItem, Tabs } from "@astrojs/starlight/components"
 
-A Pipes workflow is an ordered list of named steps over one canonical JSON state object. Steps read deeply frozen state, perform work, and return a branded [directive](/docs/directives/) describing the next transition and an optional [`StatePatch`](/docs/reference/directives/).
+A Pipes workflow is an ordered pipeline of named steps over one canonical JSON state object. Each step validates its `input`, performs work in `run` against frozen state, and mutates state or routes via a branded [directive](/docs/directives/) returned from optional `pipe`.
 
 ## Authoring styles
 
-[`defineWorkflow`](/docs/reference/workflows/) supports both single-file inline callbacks and multi-file step arrays. Both forms produce an identical [`WorkflowDefinition`](/docs/reference/workflows/) and enforce **compile-time `goto()` target checking**:
+[`defineWorkflow`](/docs/reference/workflows/) supports both single-file inline callbacks and multi-file step arrays. Both forms produce an identical [`WorkflowDefinition`](/docs/reference/workflows/) and enforce **compile-time structural state-slice, linear `A.output -> B.input`, and `goto()` target/input checking**:
 
 <Tabs>
   <TabItem label="Single-file (Inline callback)">
@@ -20,9 +20,13 @@ Pass `steps: ({ step }) => [...]` to define steps inline without repeating `stat
 import { defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 
-const OrderState = z.object({
+const OrderInput = z.object({
   orderId: z.string(),
   totalCents: z.number().int().nonnegative(),
+})
+
+const OrderState = z.object({
+  orderId: z.string(),
   verified: z.boolean().default(false),
   shippedAt: z.string().optional(),
 })
@@ -36,20 +40,26 @@ export const orderWorkflow = defineWorkflow({
   steps: ({ step }) => [
     step("verify", {
       label: "Verify order total",
-      run: ({ state, next, goto }) =>
-        state.totalCents > 0 ? next({ verified: true }) : goto("manual_review"),
+      input: OrderInput,
+      output: z.object({ orderId: z.string(), ok: z.boolean() }),
+      run: ({ input }) => ({ orderId: input.orderId, ok: input.totalCents > 0 }),
+      pipe: ({ output, next, goto }) =>
+        output.ok ? next({ verified: true }) : goto("manual_review", { input: { orderId: output.orderId } }),
     }),
     step("manual_review", {
-      run: ({ waitFor, signalName, next }) =>
+      input: z.object({ orderId: z.string() }),
+      output: z.object({ orderId: z.string() }),
+      run: ({ input }) => ({ orderId: input.orderId }),
+      pipe: ({ waitFor, signalName, next }) =>
         signalName === "approved" ? next({ verified: true }) : waitFor("approved"),
     }),
     step("ship", {
+      input: z.object({ orderId: z.string() }),
+      output: z.object({ shippedAt: z.string() }),
       timeoutMs: 30_000,
       retryPolicy: { maximumAttempts: 3, initialIntervalMs: 1_000 },
-      run: async ({ state, ctx, done }) => {
-        const shippedAt = await ctx.shipOrder(state.orderId)
-        return done({ shippedAt })
-      },
+      run: async ({ input, ctx }) => ({ shippedAt: await ctx.shipOrder(input.orderId) }),
+      pipe: ({ output, done }) => done({ shippedAt: output.shippedAt }),
     }),
   ],
 })
@@ -58,14 +68,18 @@ export const orderWorkflow = defineWorkflow({
   </TabItem>
   <TabItem label="Multi-file (Step modules)">
 
-For larger workflows or JSX agent steps (`.tsx`), bind the state type once with `const step = defineStep<OrderState>()` and assemble the exported step definitions in `defineWorkflow({ steps: [...] })`:
+For larger workflows or JSX agent steps (`.tsx`), bind each step to only the structural state slice it reads or patches with `defineStep<Slice>()` and assemble the exported step definitions in `defineWorkflow({ steps: [...] })`:
 
 ```ts title="src/workflows/order/state.ts"
 import { z } from "zod"
 
-export const OrderState = z.object({
+export const OrderInput = z.object({
   orderId: z.string(),
   totalCents: z.number().int().nonnegative(),
+})
+
+export const OrderState = z.object({
+  orderId: z.string(),
   verified: z.boolean().default(false),
   shippedAt: z.string().optional(),
 })
@@ -75,30 +89,36 @@ export type OrderState = z.infer<typeof OrderState>
 
 ```ts title="src/workflows/order/steps/verify.ts"
 import { defineStep } from "@we-are-singular/pipes"
-import type { OrderState } from "../state.ts"
+import { z } from "zod"
+import { OrderInput } from "../state.ts"
 
-const step = defineStep<OrderState>()
+const step = defineStep<{ verified: boolean }>()
 
 export const verify = step({
   id: "verify",
-  run: ({ state, next, goto }) =>
-    state.totalCents > 0 ? next({ verified: true }) : goto("ship"),
+  input: OrderInput,
+  output: z.object({ orderId: z.string(), ok: z.boolean() }),
+  run: ({ input }) => ({ orderId: input.orderId, ok: input.totalCents > 0 }),
+  pipe: ({ output, next, fail }) =>
+    output.ok
+      ? next({ verified: true })
+      : fail("Order total must be positive", { code: "invalid_total", patch: { verified: false } }),
 })
 ```
 
 ```ts title="src/workflows/order/steps/ship.ts"
 import { defineStep } from "@we-are-singular/pipes"
-import type { OrderState } from "../state.ts"
+import { z } from "zod"
 
-const step = defineStep<OrderState>()
+const step = defineStep<{ shippedAt?: string }>()
 
 export const ship = step({
   id: "ship",
+  input: z.object({ orderId: z.string() }),
+  output: z.object({ shippedAt: z.string() }),
   timeoutMs: 30_000,
-  run: async ({ state, ctx, done }) => {
-    const shippedAt = await ctx.shipOrder(state.orderId)
-    return done({ shippedAt })
-  },
+  run: async ({ input, ctx }) => ({ shippedAt: await ctx.shipOrder(input.orderId) }),
+  pipe: ({ output, done }) => done({ shippedAt: output.shippedAt }),
 })
 ```
 
@@ -118,9 +138,30 @@ export const orderWorkflow = defineWorkflow({
   </TabItem>
 </Tabs>
 
-### Compile-time `goto()` target verification
+## Compile-time graph & type checks
 
-Every `goto("target")`, `waitFor(..., { onTimeout: { goto: "target" } })`, and `onExhausted: { goto: "target" }` captures its literal target step ID in the step's type signature. `defineWorkflow` collects all literal targets across `steps` (and `defaults.onExhausted`) and produces a **compile-time TypeScript error** if any target is missing from the workflow's step list, alongside runtime `PipeError` (`code: "definition_error"`) validation for duplicate or unknown step IDs.
+`defineWorkflow` validates three structural contracts at compile time before a run ever starts:
+
+- **Structural state slices (`TStateOut extends TStepState`):** Any step declared with `defineStep<TStepState>()` composes into any workflow whose state output type satisfies `TStateOut extends TStepState` (stateless `defineStep()` steps work in every workflow). Slice steps patch via `Partial<TStepState>` or void-returning Immer draft mutations (`draft => { draft.notes.push(...) }`), so they can never overwrite sibling root keys outside their slice.
+- **Linear `A.output -> B.input` checking:** Whenever `steps[i + 1]` declares a non-`void` `input` schema and `steps[i]` can fall through or call `next()`, TypeScript verifies that `steps[i]`'s output is assignable to `steps[i + 1]`'s input.
+- **`goto()` target & `{ input }` checking:** Every literal `goto("target", { input? })`, `waitFor(..., { onTimeout: { goto: "target" } })`, and `onExhausted: { goto: "target" }` captures its literal target step ID and optional input type. Missing step IDs or mismatched `goto` inputs fail at compile time, and duplicate or unknown step IDs also fail synchronously at runtime with `PipeError` (`code: "definition_error"`).
+
+At runtime, Pipes validates every incoming payload against `step.input` before running `step.run()`. Invalid payloads fail terminally with non-retriable `step_input_invalid`, and missing required input (such as bare `goto("target")` to a step that has never run) fails terminally with `step_input_missing`.
+
+### Typed `meta` and `stepMeta` via `PipeRegister`
+
+Augment `PipeRegister` alongside `ctx` when you want structured metadata on workflows and steps (for admin UIs, ownership routing, or SLA tiers):
+
+```ts
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    meta: { ownerTeam: string; slaMinutes?: number }
+    stepMeta: { kind: "agent" | "gate" | "io" }
+  }
+}
+```
+
+When unaugmented, `meta` and `stepMeta` default to `Readonly<Record<string, unknown>>`. Typed metadata flows automatically through `defineWorkflow`, `defineStep`, `toGraph()`, `GET /v1/workflows`, and `PipeClient.http<WorkerServer>().listWorkflows()`.
 
 ### Workflow options and ID rules
 
@@ -134,23 +175,23 @@ Configure a workflow with:
 - **`signals`:** Workflow-wide declarative Standard Schema v1 validators for [`waitFor()`](/docs/signals/).
 - **`defaults`:** Workflow-wide defaults for `maxAttempts`, `maxVisits`, and `onExhausted` (see [Directives & loops](/docs/directives/)).
 - **`maxTransitions`:** Hard workflow-wide transition ceiling (default `25`; [`PipeServer`](/docs/reference/pipe-server/) rejects values above `300`).
-- **`meta`:** Optional JSON-serializable metadata exposed on `toGraph()`.
+- **`meta`:** Optional JSON-serializable metadata typed by `PipeRegister["meta"]` and exposed on `toGraph()` and `listWorkflows()`.
 
 Invalid definitions throw [`PipeError`](/docs/reference/errors/) (`code: "definition_error"`) synchronously. See [Workflows reference](/docs/reference/workflows/) for every option and default constant.
 
 ## Immutable JSON state & Standard Schema v1
 
-Workflow `state`, step `output`, and declarative `signals` accept any [Standard Schema v1](https://standardschema.dev/) validator (Zod, Valibot, ArkType), sync or async. [`client.trigger()`](/docs/reference/pipe-client/) validates initial input against `workflow.state` and deeply freezes it via Immer before step 0 runs. Root state must be a plain JSON object.
+Workflow `state`, step `input`/`output`, and declarative `signals` accept any [Standard Schema v1](https://standardschema.dev/) validator (Zod, Valibot, ArkType), sync or async. [`client.trigger()`](/docs/reference/pipe-client/) validates primer `input` against the entry step's `input` schema (when declared) and `state` against `workflow.state` (defaulting `state` to `{}` when omitted), then deeply freezes `state` via Immer before step 0 runs. Root state must be a plain JSON object.
 
-Inside `run()` and `decide()`, `state` is deeply frozen on both fresh and replayed runs—direct mutation throws a `TypeError`. Apply all updates through a shallow partial object or Immer draft recipe on a [directive](/docs/directives/).
+Inside `run()` and `pipe()`, `state` is deeply frozen on both fresh and replayed runs—direct mutation throws a `TypeError`. Apply all updates through a shallow partial object or a void-returning Immer draft recipe on a [directive](/docs/directives/) returned from `pipe()`.
 
 ### Validation and JSON serializability
 
 After patching, Pipes validates the next state with `workflow.state` (preserving schema `.default()`/`.transform()` normalizations in both state and transition patches). Validation failures fail the run immediately with [`NonRetriableError`](/docs/reference/errors/) (`code: "state_validation_failed"`).
 
-Before and after validation, Pipes enforces JSON serializability for SQLite `TEXT` and PostgreSQL `jsonb`. Non-JSON values throw `NonRetriableError` (`code: "state_not_serializable"`, `details: { path }`):
+Before and after validation, Pipes enforces JSON serializability for SQLite `TEXT` and PostgreSQL `jsonb` across `state`, step `input`/`output`, wait `meta`, and signal payloads. Non-JSON values throw `NonRetriableError` (`code: "state_not_serializable"`, `details: { path }`):
 
-| Allowed in state | Rejected (`state_not_serializable`) |
+| Allowed in state / I/O | Rejected (`state_not_serializable`) |
 | --- | --- |
 | Plain objects (`{}` or `Object.create(null)`), arrays, strings, finite numbers, booleans, `null` | `Date`, `Map`, `Set`, `RegExp`, `Error`, class instances |
 | Optional properties with value `undefined` (stripped cleanly) | `BigInt`, `NaN`, `Infinity`, `-Infinity`, functions, symbol keys |
@@ -159,13 +200,16 @@ Before and after validation, Pipes enforces JSON serializability for SQLite `TEX
 
 Store timestamps as ISO-8601 strings or epoch milliseconds; keep non-JSON handles (database pools, SDK clients, `AbortSignal`) in [`defineContext()`](/docs/reference/context/).
 
-<Aside type="tip" title="Wire-shape trigger() validation vs. durable step-0 business validation">
-  `workflow.state` runs synchronously inside [`client.trigger()`](/docs/reference/pipe-client/) **before any run record is created**, rejecting malformed inputs with HTTP `400` (`state_validation_failed`). Keep structural wire-shape checks in `workflow.state`, and enforce business rules that should produce an auditable failed run with a domain error code (for example `amountCents <= 0` throwing `new NonRetriableError("Amount must be positive", { code: "invalid_invoice" })`) inside step 0 so `trigger()` admits the run and records the domain failure durably.
+<Aside type="tip" title="Primer input vs. durable state & business validation">
+  Keep immutable trigger payloads in step 0's `input` schema (persisted on `run.input`) and mutable cross-step data in `workflow.state` (persisted on `run.state`). Both run eagerly inside [`client.trigger()`](/docs/reference/pipe-client/) **before any run record is created**, rejecting malformed wire shapes with HTTP `400` (`step_input_missing`, `step_input_invalid`, or `state_validation_failed`). Enforce business rules that should produce an auditable failed run (for example a policy check returning `fail("Policy violation", { code: "not_payable", patch: { status: "rejected" } })`) inside step 0 so `trigger()` admits the run and records the domain failure durably.
 </Aside>
 
-## Entity serialization with `concurrencyKey`
+## Active deduplication (`uniqueExternalKey`) & entity locks (`concurrencyKey`)
 
-Declare `concurrencyKey` on [`defineWorkflow`](/docs/reference/workflows/) when two runs must not mutate the same customer, repository, or account concurrently:
+Pipes offers two complementary ways to coordinate runs for the same business entity:
+
+- **`uniqueExternalKey` (on `PipeServer`, `PipeClient.open`, and `PipeApi.open`):** Defaults to `false` (allows arbitrary runs with the same `externalKey`). Set `uniqueExternalKey: "active"` to reject overlapping active runs (`pending`, `running`, `waiting`, `sleeping`) for the same `(workflowId, externalKey)` with HTTP `409` (`external_key_conflict`), while permitting a fresh run once the previous run finishes (`completed`, `failed`, or `canceled`). Set `uniqueExternalKey: true` to enforce permanent uniqueness across all non-retry runs (`409 duplicate_external_key`).
+- **`concurrencyKey` (on `defineWorkflow`):** Serializes execution across concurrent runs instead of rejecting them:
 
 ```ts
 export const accountSync = defineWorkflow({
@@ -179,11 +223,11 @@ export const accountSync = defineWorkflow({
 - **Evaluated once:** Computed from initial state at [`client.trigger()`](/docs/reference/pipe-client/)/`retry()`. Later state patches do not change the key; returning `null` skips locking.
 - **Namespace-wide scope:** Shared across all workflows in the database—always prefix by entity type (for example, `` `account:${state.accountId}` ``).
 - **Non-blocking admission:** Competing runs yield back to the queue without occupying a worker slot or spending `maxAttempts`, `maxVisits`, or `maxTransitions`.
-- **Released while parked:** Locks release immediately on `waitFor()`, `sleep()`, backoff, or completion. See [Worker lifecycle & concurrency](/docs/deploying/worker-lifecycle/) for lease expiry behavior.
+- **Released while parked:** Locks release immediately on `waitFor()`, `delayMs` sleep, backoff, or completion. See [Worker lifecycle & concurrency](/docs/deploying/worker-lifecycle/) for lease expiry behavior.
 
 ## Static graph inspection (`toGraph()`)
 
-Every `WorkflowDefinition` exposes `toGraph()`, returning a serializable [`WorkflowGraph`](/docs/reference/workflows/) (`id`, `version`, `maxTransitions`, `steps`, `edges`, and `meta`). [`GET /v1/workflows` and `GET /v1/workflows/:workflowId`](/docs/reference/http-endpoints/) serve this graph directly.
+Every `WorkflowDefinition` exposes `toGraph()`, returning a serializable [`WorkflowGraph`](/docs/reference/workflows/) (`id`, `version`, `maxTransitions`, `steps`, `edges`, and typed `meta` / `steps[].meta`). [`GET /v1/workflows` and `GET /v1/workflows/:workflowId`](/docs/reference/http-endpoints/) serve this graph directly.
 
 <Aside type="tip" title="Zero-import remote client typing">
   Remote web apps and API gateways do not need to import `WorkflowDefinition` modules at runtime. Export `export type WorkerServer = typeof server` from your worker module and pass it to `PipeClient.http<WorkerServer>({ baseUrl, token })`. See [Recommended project layout](/docs/project-layout/).
@@ -193,16 +237,16 @@ Every `WorkflowDefinition` exposes `toGraph()`, returning a serializable [`Workf
   <LinkCard
     title="Steps"
     href="/docs/steps/"
-    description="Write run() and decide() handlers, validate outputs, and configure defineContext() dependencies."
+    description="Write strict run() and optional pipe() handlers, validate input/output, read history, and configure defineContext() dependencies."
   />
   <LinkCard
     title="Directives & loops"
     href="/docs/directives/"
-    description="Use next, done, goto, retry, waitFor, sleep, Immer patches, and bounded loop policies."
+    description="Use next, goto, retry (with delayMs), waitFor, done, fail, Immer patches, and bounded loop policies."
   />
   <LinkCard
     title="Workflows reference"
     href="/docs/reference/workflows/"
-    description="Complete API signatures for defineWorkflow, WorkflowDefinition, and default constants."
+    description="Complete API signatures for defineWorkflow, WorkflowDefinition, InferWorkflowInput/Output, and default constants."
   />
 </CardGrid>

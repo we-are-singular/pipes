@@ -9,14 +9,14 @@ Pipes provides framework-agnostic step and run telemetry (`StepMetrics`, `RunMet
 
 ## Recording step metrics (`recordMetrics()`)
 
-Call `recordMetrics()` one or more times inside `step.run()` or `step.decide()`:
+Call `recordMetrics()` one or more times inside `step.run()` or `step.pipe()`:
 
 ```ts
 const step = defineStep<TicketState>()
 
 export const draft = step({
   id: "draft",
-  run: async ({ state, ctx, recordMetrics, next }) => {
+  run: async ({ state, ctx, recordMetrics }) => {
     const started = performance.now()
     const result = await ctx.llm.generate(state.prompt)
 
@@ -37,8 +37,9 @@ export const draft = step({
       meta: { provider: result.provider },
     })
 
-    return next({ draft: result.text })
+    return { text: result.text }
   },
+  pipe: ({ output, next }) => next({ draft: output.text }),
 })
 ```
 
@@ -59,16 +60,17 @@ Subscribe to [`step:after`](/docs/deploying/hooks/) and [`step:error`](/docs/dep
 server.hooks.hook("step:after", event => {
   const metrics = event.outcome.metrics
   stepDurationHistogram.observe(
-    { step: event.stepId, directive: event.outcome.directive.kind },
+    { workflow: event.workflowId, step: event.stepId, directive: event.outcome.directive.kind },
     metrics?.durationMs ?? 0
   )
   for (const [name, value] of Object.entries(metrics?.counters ?? {})) {
-    stepCounterTotals.inc({ step: event.stepId, counter: name }, value)
+    stepCounterTotals.inc({ workflow: event.workflowId, step: event.stepId, counter: name }, value)
   }
 })
 
 server.hooks.hook("step:error", event => {
   stepErrorCounter.inc({
+    workflow: event.workflowId,
     step: event.stepId,
     code: event.error.code,
     retryable: String(event.error.retryable),
@@ -88,6 +90,7 @@ server.hooks.hook("step:after", event => {
     const span = otelTracer.startSpan(entry.name, {
       startTime: finishedAt - entry.durationMs,
       attributes: {
+        "pipes.workflow_id": event.workflowId,
         "pipes.run_id": event.runId,
         "pipes.step_id": event.stepId,
         "pipes.attempt": event.attempt,
@@ -105,7 +108,7 @@ Hooks are awaited on the commit path—keep exporter calls in-memory or queued a
 
 Every run keeps two permanent, cursor-paginated ledgers (`limit` default `50`, max `200`) exposed via [`PipeClient`](/docs/reference/pipe-client/) and the [`/v1` HTTP endpoints](/docs/reference/http-endpoints/):
 
-- **`client.listSteps(runId, page?)`:** One [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) per attempt (`stepId`, `stepKey`, `visit`, `attempt`, `infraAttempt`, `waitEpoch`, `status`, `directive`, `output`, `metrics`, `errorCode`, `errorMessage`, `startedAt`, `finishedAt`).
+- **`client.listSteps(runId, page?)`:** One [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) per attempt (`stepId`, `stepKey`, `visit`, `attempt`, `infraAttempt`, `waitEpoch`, `status`, `directive`, `input`, `output`, `metrics`, `errorCode`, `errorMessage`, `startedAt`, `finishedAt`).
 - **`client.listHistory(runId, page?)`:** Append-only [`TransitionRecord`](/docs/reference/runs/#transitionrecord) sequence (`seq = 0, 1, 2, ...`) with `fromStep`, `toStep`, `fromStatus`, `toStatus`, `outcome`, `note`, `metrics`, and RFC-6902 state `patches`.
 
 ```ts

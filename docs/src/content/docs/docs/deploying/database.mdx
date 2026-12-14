@@ -17,8 +17,8 @@ Pipes manages five `pipes_*` tables plus `pipes_migrations`. The underlying **Op
 
 | Table | Owner | Operational role |
 | --- | --- | --- |
-| `pipes_runs` | Pipes | Queryable projection of every run (status, current step, validated JSON state, waiting snapshot, error, rolled-up metrics, timestamps, idempotency metadata). |
-| `pipes_step_attempts` | Pipes | Per-attempt execution ledger recording step runs, retry counters, status, directive, metrics, and error diagnostics. |
+| `pipes_runs` | Pipes | Queryable projection of every run (status, current step, validated JSON state, immutable primer `input`, final `output` when completed, waiting snapshot, error, rolled-up metrics, timestamps, idempotency metadata). |
+| `pipes_step_attempts` | Pipes | Per-attempt execution ledger recording clean user `input` and `output` (for UIs and backoffices), internal crash-adoption `outcome`, retry counters, status, directive, metrics, and error diagnostics. |
 | `pipes_transitions` | Pipes | Append-only audit log of every state transition and RFC-6902 Immer patch applied to a run. |
 | `pipes_signal_buffer` | Pipes | Durable FIFO queue holding early or unconsumed signals until a parked run consumes them or they expire. |
 | `pipes_entity_locks` | Pipes | Active lease table serializing concurrent runs sharing a [`workflow.concurrencyKey(state)`](/docs/reference/workflows/). |
@@ -38,7 +38,7 @@ Pipes manages five `pipes_*` tables plus `pipes_migrations`. The underlying **Op
 ## Migrations and `runMigrations` behavior
 
 - **`pipes_*` migrations auto-run safely on every open:** `PipeServer.start()`, `PipeClient.open()`, and `PipeApi.open()` check `pipes_migrations` automatically. On PostgreSQL, migrations acquire `pg_advisory_xact_lock` before any DDL so concurrent replicas never race on `CREATE SCHEMA` or `CREATE TABLE`. On SQLite, migrations run inside an immediate transaction. Steady-state startups perform only a lightweight read check.
-- **Schema version immutability:** Applied version numbers in `pipes_migrations` are never rewritten; upgrades only append new versions.
+- **Schema version immutability (v1–v3):** Shipped migrations `v1`, `v2`, and `v3` (`003_inputs_outputs_and_outcome`, adding `pipes_runs.input`, `pipes_runs.output`, `pipes_step_attempts.input`, and `pipes_step_attempts.outcome`) in `pipesMigrations()` are immutable and locked by SHA-256 digests in `tests/unit/runtime/schema.test.ts`. Applied version numbers in `pipes_migrations` are never rewritten; upgrades only append new versions.
 - **What `DatabaseConfig.runMigrations: false` controls:** Setting `runMigrations: false` skips **OpenWorkflow's** DDL migrations on startup (useful when a dedicated deploy job initializes OpenWorkflow tables ahead of application pods). It does **not** skip Pipes' `pipes_*` migration check.
 
 ### Separate migrator job vs application boot
@@ -52,7 +52,7 @@ import { orderWorkflow } from "./workflows/order.ts"
 
 const client = await PipeClient.open({
   workflows: [orderWorkflow],
-  uniqueExternalKey: true, // include if production servers use uniqueExternalKey: true
+  uniqueExternalKey: "active", // match production server setting (true | "active")
   database: {
     postgresUrl: process.env.MIGRATION_DATABASE_URL!,
     schema: "pipes",
@@ -110,26 +110,33 @@ See [PostgreSQL adapter](/docs/adapters/postgresql/) for TLS parameters and conn
 
 **Pipes has no built-in automatic pruning.** Plan monitoring and retention before running high-volume workloads:
 
-- **`pipes_runs`** retains one row per run indefinitely, including the latest JSON `state` snapshot.
-- **`pipes_step_attempts`** appends a row for every step execution and retry attempt.
+- **`pipes_runs`** retains one row per run indefinitely, including the latest JSON `state` snapshot, primer `input`, and final `output`.
+- **`pipes_step_attempts`** appends a row for every step execution and retry attempt, including per-attempt `input`, clean user `output`, and internal crash-adoption `outcome`.
 - **`pipes_transitions`** appends a row for every state transition, including RFC-6902 Immer `patches` (which grow quickly if steps replace large arrays or nested objects).
 - **`pipes_signal_buffer`** retains delivered and expired signal rows (including payloads and patches) so idempotent replays return consistent [`SignalReceipt`](/docs/reference/pipe-client/) results.
 - **`pipes_entity_locks`** stays small (at most one row per currently active entity key).
 
 **Operational recommendations:**
 
-- Keep workflow `state` lean: store IDs, hashes, and object-storage URIs instead of large blobs, documents, or full HTTP transcripts.
+- Keep workflow `state` and step `input`/`output` payloads lean: store IDs, hashes, and object-storage URIs instead of large blobs, documents, or full HTTP transcripts.
 - Monitor table and PostgreSQL TOAST growth on `pipes_runs`, `pipes_step_attempts`, `pipes_transitions`, and OpenWorkflow's companion tables.
 - Schedule periodic archival or pruning of old **terminal** runs (`status` in `'completed'`, `'failed'`, `'canceled'`) and their associated attempts, transitions, and signal rows during maintenance windows, strictly outside your idempotency replay window.
 - Tune PostgreSQL autovacuum for `pipes_signal_buffer` and `pipes_entity_locks` under high signal or lock churn.
 
 ## `uniqueExternalKey` index safety
 
-Setting `uniqueExternalKey: true` on `PipeServer`, `PipeApi.open()`, or `PipeClient.open()` creates a partial unique index (`pipes_runs_unique_external_key_idx`) on `pipes_runs` enforcing at most one non-retried run per `(namespace_id, workflow_id, external_key)`:
+`uniqueExternalKey` accepts `false` (default), `true`, or `"active"` on `PipeServer`, `PipeApi.open()`, and `PipeClient.open()`:
 
-- **Retried runs stay exempt:** Runs created via [`client.retry()`](/docs/reference/pipe-client/) set `retriedFromRunId` and inherit the source `externalKey` without violating the index.
-- **Additive-only behavior:** Opening later with `uniqueExternalKey: false` **never drops** an existing index. Set `uniqueExternalKey: true` consistently across every `PipeServer` and `PipeApi` deployment sharing the database.
-- **Enabling on existing data:** If duplicate non-retried `(workflowId, externalKey)` rows already exist when `uniqueExternalKey: true` is first enabled, index creation fails with [`PipeError`](/docs/reference/errors/) (`code: "duplicate_external_key"`, HTTP status `409`). Deduplicate or archive conflicting runs first.
+| Mode | Partial unique index | Constraint | Conflict error |
+| --- | --- | --- | --- |
+| `false` | *(none)* | Multiple runs may share `(workflowId, externalKey)`. | — |
+| `true` | `pipes_runs_unique_external_key_idx` | `(namespace_id, workflow_id, external_key) WHERE external_key IS NOT NULL AND retried_from_run_id IS NULL` | `409 duplicate_external_key` |
+| `"active"` | `pipes_runs_unique_active_external_key_idx` | `(namespace_id, workflow_id, external_key) WHERE external_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')` | `409 external_key_conflict` |
+
+- **Lifetime uniqueness (`uniqueExternalKey: true`):** Allows at most one non-retried run per `(namespace_id, workflow_id, external_key)`. Runs created via [`client.retry()`](/docs/reference/pipe-client/) set `retriedFromRunId` and inherit the source `externalKey` without violating the index.
+- **Active-only uniqueness (`uniqueExternalKey: "active"`):** Rejects overlapping active runs at `trigger()` with [`PipeError`](/docs/reference/errors/) (`code: "external_key_conflict"`, HTTP status `409`), while allowing new runs for the same `(workflowId, externalKey)` once prior runs reach a terminal status (`completed`, `failed`, or `canceled`).
+- **Additive-only behavior:** Opening later with `uniqueExternalKey: false` **never drops** an existing index. Set the same `uniqueExternalKey` mode consistently across every `PipeServer`, `PipeApi`, and `PipeClient.open()` process sharing the database.
+- **Enabling on existing data:** If conflicting rows already exist when first enabling `uniqueExternalKey: true` (duplicate non-retried keys) or `uniqueExternalKey: "active"` (overlapping active runs), index creation fails fast with [`PipeError`](/docs/reference/errors/) (`409 duplicate_external_key` or `409 external_key_conflict`). Deduplicate, finish, or archive conflicting runs first.
 
 <CardGrid>
   <LinkCard

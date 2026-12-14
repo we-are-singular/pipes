@@ -45,7 +45,7 @@
             </svg>
             <span class="sig-tag sig-tag--gold">Store</span>
           </div>
-          <p>Step returns <code>waitFor(name)</code> and checks buffer first.</p>
+          <p><code>pipe()</code> returns <code>waitFor(name)</code> and checks buffer first.</p>
         </li>
 
         <li class="sig-step sig-step--highlight-emerald">
@@ -57,7 +57,7 @@
             </svg>
             <span class="sig-tag sig-tag--emerald">Worker</span>
           </div>
-          <p>Consumes immediately, validates schema, re-runs step.</p>
+          <p>Consumes immediately, validates schema, resumes <code>pipe()</code> with saved <code>output</code>.</p>
         </li>
       </ol>
     </section>
@@ -114,7 +114,7 @@
             </svg>
             <span class="sig-tag sig-tag--emerald">Worker</span>
           </div>
-          <p>Validates schema and re-runs step (or runs <code>onTimeout</code>).</p>
+          <p>Validates schema and resumes <code>pipe()</code> without re-running <code>run()</code> (or runs <code>onTimeout</code>).</p>
         </li>
       </ol>
     </section>

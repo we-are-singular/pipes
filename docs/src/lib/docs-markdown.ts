@@ -420,29 +420,29 @@ function sentenceCase(value: string): string {
 const architectureMapMarkdown = `
 **How Pipes splits work**
 
-- **Contract — [\`defineWorkflow\`](/docs/workflows/):** State schema, ordered steps, and signals.
-- **API / Client — [\`PipeApi\` / \`PipeClient\`](/docs/reference/pipe-api/):** Trigger, signal, cancel, and read runs.
+- **Contract — [\`defineWorkflow\`](/docs/workflows/):** State schema, \`run\` + \`pipe\` steps, and signals.
+- **API / Client — [\`PipeApi\` / \`PipeClient\`](/docs/reference/pipe-api/):** Trigger with \`input\`, signal, cancel, and read runs.
 - **Worker — [\`PipeServer\`](/docs/reference/pipe-server/):** Execute steps with typed \`ctx\` dependencies.
-- **Storage — [SQLite / PostgreSQL](/docs/adapters/#storage-backends):** Durable state, history, signals, and locks.
+- **Storage — [SQLite / PostgreSQL](/docs/adapters/#storage-backends):** Durable state, clean I/O, history, signals, and locks.
 `
 
 const stepLifecycleFlowMarkdown = `
 **Step execution flow**
 
-- **Run (\`step.run()\`):** Receives frozen state, resolved \`ctx\`, and directive helpers.
-- **Directive:** Returns \`next()\`, \`done()\`, \`goto()\`, \`retry()\`, \`waitFor()\`, or \`sleep()\`.
-- **Decided (\`Value -> decide()\`):** Validates optional \`output\`, then maps to a directive.
-- **Direct (\`Patch / void\`):** Wraps returned patch or \`void\` as implicit \`next()\`.
-- **Validate & commit:** Applies Immer patch, validates \`workflow.state\`, commits frozen state.
-- **On error / timeout:** \`NonRetriableError\` or schema errors fail immediately; transient errors or \`timeoutMs\` retry via \`retryPolicy\`, then fail.
+- **Run (\`step.run()\`):** Validates \`input\`, executes with frozen read-only \`state\`, resolved \`ctx\`, and \`history\`, then validates \`output\`. Skipped on \`waitFor()\` wakeup.
+- **Default (omitted \`pipe\`):** Implicit \`next()\` forwards \`output\` to the next step (or completes on the final step).
+- **Pipe (\`step.pipe()\`):** Owns all state patches and routing via Move (\`next\`, \`goto\`, \`retry\` — all with optional durable \`delayMs\`), Pause (\`waitFor\`), or Terminate (\`done\`, \`fail\`).
+- **Wakeup (\`waitFor()\` resume):** Re-enters \`pipe()\` directly with saved \`input\`, saved \`output\`, and \`signalData\` (or \`timedOutSignal\`)—never re-running \`run()\`.
+- **Validate & commit:** Applies Immer patch, validates \`workflow.state\`, persists clean \`input\`/\`output\` and frozen state.
+- **On error / timeout:** \`NonRetriableError\`, \`fail()\` (commits patch & note), or schema errors fail immediately; transient errors or \`timeoutMs\` retry via \`retryPolicy\`, then fail.
 - **\`finally\`:** Disposes \`ctx[Symbol.asyncDispose]()\` after every attempt.
 `
 
 const signalProtocolDiagramMarkdown = `
 **Early signal vs. normal wait**
 
-- **Early signal (arrives before \`waitFor()\`):** \`client.signal()\` buffers \`"pending"\` (deduped by key) and returns \`{ status: "pending", delivered: false }\`; when \`waitFor(name)\` runs, it consumes immediately, validates schema, and re-runs the step.
-- **Normal wait (step parks before signal):** \`waitFor()\` parks at 0 worker slots and releases the lock; \`client.signal()\` persists the payload, wakes the run, and returns \`{ status: "delivered", delivered: true }\`; the worker validates schema and re-runs the step (or runs \`onTimeout\`).
+- **Early signal (arrives before \`waitFor()\`):** \`client.signal()\` buffers \`"pending"\` (deduped by key) and returns \`{ status: "pending", delivered: false }\`; when \`pipe()\` returns \`waitFor(name)\`, it consumes immediately, validates schema, and resumes \`pipe()\` with saved \`input\` and \`output\`.
+- **Normal wait (step parks before signal):** \`waitFor()\` parks at 0 worker slots and releases the lock; \`client.signal()\` persists the payload, wakes the run, and returns \`{ status: "delivered", delivered: true }\`; the worker validates schema and resumes \`pipe()\` directly without re-running \`run()\` (or runs \`onTimeout\`).
 `
 
 const topologyDiagramMarkdown = `
@@ -456,8 +456,8 @@ const topologyDiagramMarkdown = `
 const retryEscalationDiagramMarkdown = `
 **Infrastructure retries vs. semantic loops**
 
-- **Infrastructure (\`step.retryPolicy\` on throws / timeout):** \`NonRetriableError\` or schema errors fail immediately; transient errors or \`timeoutMs\` back off up to \`maximumAttempts\` (default \`1\`); exhaustion fails directly and never triggers \`onExhausted\`.
-- **Semantic (\`retry()\` & \`goto()\`):** \`retry({ delayMs? })\` re-runs up to \`maxAttempts\` (default \`3\`); \`goto(target)\` jumps up to \`maxVisits\` (default \`5\`); budget exhaustion escalates via \`onExhausted\` (\`"fail"\`, \`{ waitFor }\`, or \`{ goto }\`).
+- **Infrastructure (\`step.retryPolicy\` on throws / timeout in \`run()\` or \`pipe()\`):** \`NonRetriableError\`, \`fail()\` (commits patch & note), or schema errors fail immediately; transient errors or \`timeoutMs\` back off up to \`maximumAttempts\` (default \`1\`); exhaustion fails directly and never triggers \`onExhausted\`.
+- **Semantic (\`retry()\` & \`goto()\` from \`pipe()\`):** \`retry({ input?, delayMs? })\` re-runs \`run\` + \`pipe\` up to \`maxAttempts\` (default \`3\`); \`goto(target, { input?, delayMs? })\` jumps up to \`maxVisits\` (default \`5\`); budget exhaustion escalates via \`onExhausted\` (\`"fail"\`, \`{ waitFor }\`, or \`{ goto }\`).
 - **Global cap:** \`maxTransitions\` (default \`25\`, max \`300\`) always hard-fails without \`onExhausted\`.
 `
 

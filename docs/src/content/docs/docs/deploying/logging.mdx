@@ -12,7 +12,7 @@ Pipes ships with structured logging powered by `@we-are-singular/logger`. Pass p
 Omitting `logger` or passing plain `LoggerOptions` merges over `{ app: "pipes", errorMode: "safe" }`:
 
 - **`errorMode: "safe"` by default:** Strips raw error messages and stack traces from log records—including errors bridged from the OpenWorkflow worker engine (which emit only error `type` and `code`)—so SQL fragments, database URLs, and bearer tokens stay out of log aggregators.
-- **Workflow `state` is never auto-logged:** Pipes omits `state` from all default log bindings so PII and sensitive payloads never spill into log sinks automatically. Log explicit, non-sensitive identifiers instead.
+- **Workflow `state`, `input`, and `output` are never auto-logged:** Pipes omits `state`, step `input`, and step `output` from all default log bindings so PII and sensitive payloads never spill into log sinks automatically. Log explicit, non-sensitive identifiers instead.
 
 <Aside type="caution" title='errorMode: "safe" applies to logs only'>
   Safe error redaction protects log output, not persisted run records. `RunError.message` and `StepAttemptRecord.errorMessage` returned by [`PipeClient`](/docs/reference/pipe-client/) and HTTP `/v1` routes still contain `error.message`. Never put secrets, tokens, or connection strings inside thrown `Error` messages.
@@ -20,7 +20,7 @@ Omitting `logger` or passing plain `LoggerOptions` merges over `{ app: "pipes", 
 
 ## Immutable per-step child loggers
 
-Every per-step `defineContext(({ logger }) => ...)` factory and `step.run({ logger })` receives an immutable child logger derived from the server logger and scoped to that exact attempt:
+Every per-step `defineContext(({ logger }) => ...)` factory, `step.run({ logger })`, and `step.pipe({ logger })` receives an immutable child logger derived from the server logger and scoped to that exact attempt:
 
 | Log field | Value |
 | --- | --- |
@@ -38,15 +38,16 @@ const step = defineStep<ClaimState>()
 
 export const submitClaim = step({
   id: "submit",
-  run: async ({ state, ctx, logger, next }) => {
+  run: async ({ state, ctx, logger }) => {
     const stepLog = logger.withBindings({ claimId: state.claimId })
     stepLog.info("Submitting claim to carrier")
 
     const receipt = await ctx.carrier.submit(state.claimId)
     stepLog.info("Carrier accepted claim", { receiptId: receipt.id })
 
-    return next({ receiptId: receipt.id })
+    return { receiptId: receipt.id }
   },
+  pipe: ({ output, next }) => next({ receiptId: output.receiptId }),
 })
 ```
 

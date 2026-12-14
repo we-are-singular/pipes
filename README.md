@@ -8,12 +8,12 @@ Embeddable TypeScript durable workflow orchestrator with immutable Immer state, 
 
 ## Key decisions
 
-- **Pure Functional Core (`src/core/`):** Workflow authoring, Immer + Standard Schema state transitions, directive branding, step execution, and deterministic loop reduction have zero database, HTTP, or AI SDK dependencies.
-- **Immutable JSON state:** Every step reads `DeepReadonly<TState>` (deeply frozen by Immer) and updates state through partial objects or Immer draft recipes, verified for JSON/JSONB serializability and validated against any Standard Schema v1 library (Zod, Valibot, ArkType).
-- **Explicit control flow:** Steps return branded control directives (`next`, `done`, `goto`, `retry`, `waitFor`, `sleep`) or throw ordinary errors (`NonRetriableError` skips retries immediately).
-- **Generic telemetry:** `StepMetrics` records duration, additive numeric `counters`, `spans`, and `meta`; `RunMetrics` rolls up `durationMs`, `stepCount`, and `counters` without hardcoding AI fields.
-- **Durable execution (`src/runtime/`):** `PipeServer` runs workflows on OpenWorkflow over PostgreSQL or SQLite. Several servers can share one database, each run is handed to exactly one of them, and a cancel reaches the node executing it over `LISTEN`/`NOTIFY`. `defineContext()` wires static dependencies, per-step factories, or two-tier memoized server/step closures with `[Symbol.asyncDispose]` cleanup.
-- **A control plane apart (`src/http/`, `src/client/`):** `PipeApi` is a stateless Web Standard handler with fail-closed auth. Serve it from a `PipeServer`, from `node:http`, Fastify, Express, or Hono, and reach it from any server-side caller with `PipeClient.http<WorkerServer>()`, which shares the exact interface and error model of `server.client` and `PipeClient.open()`.
+- **Pure Functional Core (`src/core/`):** Workflow authoring, strict `run` + optional `pipe` execution, typed `input`/`output` pipelines, Immer + Standard Schema state transitions, 6 branded directives, `history.last`/`all`, and deterministic loop reduction have zero database, HTTP, or AI SDK dependencies.
+- **Immutable JSON state & typed step I/O:** Every step reads frozen `DeepReadonly<TState>` and validated `input` in `run`, returning validated `output`. Optional `pipe` (defaulting to `next()`) owns all state mutations via partial objects or void-only Immer draft recipes and all routing, verified for JSON/JSONB serializability and validated against any Standard Schema v1 library (Zod, Valibot, ArkType).
+- **Explicit control flow:** `pipe` returns six branded control directives grouped into Move (`next`, `goto`, `retry` — all supporting durable `delayMs`), Pause (`waitFor`, resuming directly into `pipe` without re-running `run`), and Terminate (`done`, `fail`). Ordinary thrown errors follow `step.retryPolicy`, while `NonRetriableError` skips retries immediately.
+- **Generic telemetry & UI-ready ledgers:** `StepMetrics` records duration, additive numeric `counters`, `spans`, and `meta`; `RunMetrics` rolls up `durationMs`, `stepCount`, and `counters` without hardcoding AI fields. Runs and step attempts persist clean `input`, `output`, `state`, and RFC-6902 patch ledgers ready for admin UIs.
+- **Durable execution (`src/runtime/`):** `PipeServer` runs workflows on OpenWorkflow over PostgreSQL or SQLite with `uniqueExternalKey: boolean | "active"` deduplication. Several servers can share one database, each run is handed to exactly one of them, and a cancel reaches the node executing it over `LISTEN`/`NOTIFY`. `defineContext()` wires static dependencies, per-step factories, or two-tier memoized server/step closures with `[Symbol.asyncDispose]` cleanup.
+- **A control plane apart (`src/http/`, `src/client/`):** `PipeApi` is a stateless Web Standard handler with fail-closed auth exposing complete `input`, `output`, `state`, `metrics`, and typed workflow/step `meta`. Serve it from a `PipeServer`, from `node:http`, Fastify, Express, or Hono, and reach it from any server-side caller with `PipeClient.http<WorkerServer>()`, which shares the exact interface and error model of `server.client` and `PipeClient.open()`.
 
 ## Prerequisites
 
@@ -24,7 +24,7 @@ Embeddable TypeScript durable workflow orchestrator with immutable Immer state, 
 ## Author a workflow
 
 ```ts
-import { type InferContext, NonRetriableError, defineContext, defineWorkflow } from "@we-are-singular/pipes"
+import { type InferContext, defineContext, defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 
 export const ctx = defineContext(({ signal }) => ({
@@ -40,9 +40,12 @@ declare module "@we-are-singular/pipes" {
   }
 }
 
+const TicketInput = z.object({
+  id: z.string().min(1),
+  subject: z.string().min(1),
+})
+
 const TicketState = z.object({
-  id: z.string(),
-  draft: z.string().optional(),
   notes: z.array(z.string()).default([]),
   approved: z.boolean().default(false),
 })
@@ -53,18 +56,24 @@ export const supportTriage = defineWorkflow({
   maxTransitions: 20,
   steps: ({ step }) => [
     step("draft", {
+      input: TicketInput,
+      output: z.object({ draft: z.string() }),
       maxAttempts: 3,
       onExhausted: { waitFor: "specialist_help" },
-      run: ({ state, next, recordMetrics }) => {
-        if (!state.id) throw new NonRetriableError("Missing ticket id", { code: "invalid_input" })
+      run: ({ input, recordMetrics }) => {
         recordMetrics({ counters: { draftsGenerated: 1 } })
-        return next({ draft: `Help article for ${state.id}` })
+        return { draft: `Help article for ${input.id}: ${input.subject}` }
       },
+      // Optional `pipe` defaults to `next()`, forwarding `output` to `review.input`.
     }),
     step("review", {
-      run: ({ state, ctx }) => ctx.review(state.draft ?? ""),
-      decide: ({ output, next, goto }) => {
+      input: z.object({ draft: z.string() }),
+      output: z.object({ ok: z.boolean(), reason: z.string() }),
+      run: ({ input, ctx }) => ctx.review(input.draft),
+      pipe: ({ output, history, next, goto, fail }) => {
         if (!output.ok) {
+          const prior = history.last("draft")
+          if (!prior?.ok) return fail("Missing draft output", { code: "missing_draft" })
           return goto("draft", {
             note: output.reason,
             patch: state => {
@@ -94,13 +103,16 @@ export type WorkerServer = typeof server
 
 await server.start()
 
-const { run } = await server.client.trigger("support-triage", { state: { id: "t-1" } })
-await server.client.waitForRun(run.id)
+const { run } = await server.client.trigger("support-triage", {
+  input: { id: "t-1", subject: "Resetting MFA" },
+})
+const finished = await server.client.waitForRun(run.id)
+// `finished.input`, `finished.output`, and `finished.state` are persisted and UI-ready.
 
 await server.stop()
 ```
 
-`server.client` lists runs and transitions, delivers signals, cancels, and retries with full workflow ID and state inference. A run parked on `specialist_help` wakes when you call `server.client.signal(run.id, "specialist_help", { advice })`.
+`server.client` lists runs, step attempts (with clean `input` and `output`), and transitions, delivers signals, cancels, and retries with full workflow ID, input, output, and state inference. A run parked on `specialist_help` wakes directly into `pipe` (without re-running `run`) when you call `server.client.signal(run.id, "specialist_help", { advice })`.
 
 ## Serve it
 
@@ -182,15 +194,15 @@ The PostgreSQL suites run when `TEST_DATABASE_URL` is set, and are skipped other
 ├── src/
 │   ├── index.ts                 # Public package entrypoint
 │   ├── core/                    # Pure Functional Core
-│   │   ├── context.ts           # defineContext(), PipeRegister & InferContext<T>
-│   │   ├── directives.ts        # Branded control directives & StepHelpers
+│   │   ├── context.ts           # defineContext(), PipeRegister (ctx/meta/stepMeta) & InferContext<T>
+│   │   ├── directives.ts        # 6 branded control directives (next/goto/retry/waitFor/done/fail) & StepHelpers
 │   │   ├── errors.ts            # PipeError & branded NonRetriableError
-│   │   ├── reducer.ts           # Deterministic state-machine reducer & key builders
+│   │   ├── reducer.ts           # Deterministic state-machine reducer, history reconstruction & key builders
 │   │   ├── state.ts             # Immer patch engine, JSON guard & Standard Schema validation
-│   │   ├── step.ts              # Step contracts & defineStep()
+│   │   ├── step.ts              # Strict run + optional pipe contracts & defineStep()
 │   │   ├── step-runner.ts       # Single-attempt execution, metrics aggregation & abort classification
-│   │   ├── types.ts             # Core run, step, transition, graph & telemetry types
-│   │   └── workflow.ts          # defineWorkflow() with compile-time goto() target checking
+│   │   ├── types.ts             # Core run, step, history, transition, graph & telemetry types
+│   │   └── workflow.ts          # defineWorkflow() with slice, linear I/O & goto() target/input checks
 │   ├── runtime/                 # PipeServer, driver, stores, control bus, hooks, PipeClient.open
 │   ├── http/                    # PipeApi, auth, routes, Node, Fastify, Express & Hono adapters
 │   ├── client/                  # Remote HTTP transport backing PipeClient.http
