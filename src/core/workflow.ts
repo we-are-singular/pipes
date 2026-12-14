@@ -3,6 +3,7 @@ import type { RegisteredAppCtx } from "./context.js"
 import type { BrandedPipeDirective, StepDirective } from "./directives.js"
 import { PipeError } from "./errors.js"
 import {
+  ID_RE,
   createStepDefinition,
   normalizeExhaustedPolicy,
   validateSignalSchemas,
@@ -25,8 +26,6 @@ import type {
   WorkflowGraphNode,
 } from "./types.js"
 
-const WORKFLOW_ID_RE = /^[a-z0-9][a-z0-9._-]{0,119}$/i
-
 export const DEFAULT_MAX_TRANSITIONS = 25
 export const DEFAULT_MAX_ATTEMPTS = 3
 export const DEFAULT_MAX_VISITS = 5
@@ -34,10 +33,7 @@ export const DEFAULT_MAX_VISITS = 5
 /** Type-only contravariant phantom brand ensuring `PipeServer`'s `ctx` satisfies every workflow's `TAppCtx`. */
 declare const PIPE_WORKFLOW_CTX_BRAND: unique symbol
 
-/**
- * Normalizes the context-free sentinel `Record<string, never>` to `object` in the phantom brand so mixed
- * `[typedWf, plainWf]` tuples infer `TAppCtx` as `TypedCtx & object` (`TypedCtx`) instead of `Record<string, never>`.
- */
+/** Normalizes the `Record<string, never>` context-free sentinel to `object` so mixed workflow tuples keep typed `TAppCtx`. */
 type WorkflowCtxBrandInput<TAppCtx> = [TAppCtx] extends [Record<string, never>] ? object : TAppCtx
 
 /** Structural carrier used by `PipeServer` to infer `TAppCtx` from registered workflows. */
@@ -152,6 +148,7 @@ export interface WorkflowInlineHelpers<TState extends object, TAppCtx = Register
   readonly step: WorkflowInlineStep<TState, TAppCtx>
 }
 
+/** Step definition compatible with `TStateOut` (either matching the workflow state or stateless). */
 // oxlint-disable-next-line typescript/no-explicit-any
 type AnyStepForState<TStateOut extends object> =
   // oxlint-disable-next-line typescript/no-explicit-any
@@ -163,6 +160,7 @@ type StepIdsOfTuple<TSteps extends readonly { readonly id: string }[]> = {
   readonly [K in keyof TSteps]: TSteps[K] extends { readonly id: infer TId extends string } ? TId : never
 }
 
+/** Keeps string literal types and strips wide `string` so dynamic targets pass compile-time validation. */
 type LiteralOnly<T extends string> = string extends T ? never : T
 
 type StepGotoOfDef<TStep> = TStep extends { readonly [PIPE_STEP_GOTO_BRAND]?: readonly [string] }
@@ -171,6 +169,7 @@ type StepGotoOfDef<TStep> = TStep extends { readonly [PIPE_STEP_GOTO_BRAND]?: re
 
 type CollectStepsGoto<TSteps extends readonly unknown[]> = StepGotoOfDef<TSteps[number]>
 
+/** Extracts a step's required application context, ignoring the `Record<string, never>` context-free sentinel. */
 type StepAppCtxOf<TStep> =
   // oxlint-disable-next-line typescript/no-explicit-any
   TStep extends StepDefinition<any, infer TCtx, any, any, any, any>
@@ -187,23 +186,33 @@ type InferStepsAppCtx<TSteps extends readonly unknown[]> = [StepAppCtxOf<TSteps[
 
 type InvalidGotoTargets<TDeclaredIds extends string, TGoto extends string> = Exclude<LiteralOnly<TGoto>, TDeclaredIds>
 
+/** Emits a single labeled compile-time error when any literal `goto()` target is not a declared step ID. */
 type ValidateWorkflowGoto<TDeclaredIds extends string, TGoto extends string> = [
   InvalidGotoTargets<NoInfer<TDeclaredIds>, NoInfer<TGoto>>,
 ] extends [never]
   ? unknown
-  : {
-      readonly steps: readonly [
-        "Unknown goto() target step(s):",
-        InvalidGotoTargets<NoInfer<TDeclaredIds>, NoInfer<TGoto>>,
-      ]
-    }
+  : Readonly<
+      Record<`Unknown goto() target step(s): ${InvalidGotoTargets<NoInfer<TDeclaredIds>, NoInfer<TGoto>>}`, never>
+    >
+
+/** Rejects empty step lists (`readonly []` / `never[]`) while allowing separately declared non-empty step arrays. */
+type ValidateNonEmptySteps<TSteps extends readonly unknown[]> = [NoInfer<TSteps>[number]] extends [never]
+  ? Readonly<Record<"Workflow must declare at least one step", never>>
+  : unknown
+
+/** Rejects array/tuple root workflow states at compile time (`state` must be a plain JSON object). */
+type ValidateWorkflowState<TStateOut extends object> = 0 extends 1 & NoInfer<TStateOut>
+  ? unknown
+  : [Extract<NoInfer<TStateOut>, readonly unknown[]>] extends [never]
+    ? unknown
+    : Readonly<Record<"Workflow state must be a plain JSON object, not an array", never>>
 
 export interface WorkflowOptions<
   TStateOut extends object,
   TStateIn,
   TId extends string,
   TSignals extends SignalSchemas | undefined,
-  TSteps extends readonly [AnyStepForState<TStateOut>, ...AnyStepForState<TStateOut>[]],
+  TSteps extends readonly AnyStepForState<TStateOut>[],
   TDefaultExhaustedGoto extends string = never,
 > {
   readonly id: TId
@@ -296,14 +305,15 @@ export function defineWorkflow<
   TStateIn = TStateOut,
   const TId extends string = string,
   TSignals extends SignalSchemas | undefined = undefined,
-  const TSteps extends readonly [AnyStepForState<NoInfer<TStateOut>>, ...AnyStepForState<NoInfer<TStateOut>>[]] =
-    readonly [AnyStepForState<NoInfer<TStateOut>>, ...AnyStepForState<NoInfer<TStateOut>>[]],
+  const TSteps extends readonly AnyStepForState<NoInfer<TStateOut>>[] = readonly AnyStepForState<NoInfer<TStateOut>>[],
   const TDefaultExhaustedGoto extends string = never,
 >(
   options: WorkflowOptions<TStateOut, TStateIn, TId, TSignals, TSteps, TDefaultExhaustedGoto> &
+    ValidateWorkflowState<TStateOut> &
+    ValidateNonEmptySteps<TSteps> &
     ValidateWorkflowGoto<StepIdsOfTuple<TSteps>[number], CollectStepsGoto<TSteps> | LiteralOnly<TDefaultExhaustedGoto>>
 ): WorkflowDefinition<TStateOut, InferStepsAppCtx<TSteps>, StepIdsOfTuple<TSteps>, TId, TStateIn, TSignals> {
-  if (!options.id || !WORKFLOW_ID_RE.test(options.id)) throw defError(`Invalid workflow id "${options.id}".`)
+  if (!options.id || !ID_RE.test(options.id)) throw defError(`Invalid workflow id "${options.id}".`)
   const version = (options.version ?? "1").trim()
   if (!version) throw defError(`Workflow "${options.id}" version must be non-empty.`)
 
@@ -338,7 +348,7 @@ export function defineWorkflow<
       throw defError(`Workflow "${options.id}" contains an invalid step definition.`)
     }
     const stepId = rawStep.id
-    if (!stepId || !WORKFLOW_ID_RE.test(stepId)) {
+    if (!stepId || !ID_RE.test(stepId)) {
       throw defError(`Workflow "${options.id}" contains invalid step id "${String(stepId)}".`)
     }
     if (stepSet.has(stepId)) {

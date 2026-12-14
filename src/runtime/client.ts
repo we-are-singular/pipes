@@ -9,7 +9,7 @@ import type { AnyWorkflowDefinition, WorkflowDefinition } from "../core/workflow
 import { openControlBus } from "./control-bus.js"
 import { parseDatabaseConfig, type DatabaseConfig } from "./database.js"
 import type { RunInput } from "./driver/index.js"
-import { connectionEngine, openPipeConnection, type RunEngine } from "./engine/index.js"
+import { assertTransitionBudget, connectionEngine, openPipeConnection, type RunEngine } from "./engine/index.js"
 import { fail } from "./errors.js"
 import { createPipeHooks, emitHook, runEventOf, type PipeHookRegistry, type PipeHooks } from "./hooks.js"
 import { resolveLogger, type PipeLogger } from "./logger.js"
@@ -883,6 +883,21 @@ export async function pollUntilFinished<TRun extends PipeRun<any, any> = PipeRun
   }
 }
 
+/** Reject duplicate workflow IDs and transition budgets the engine cannot record. */
+// oxlint-disable-next-line typescript/no-explicit-any
+export function assertWorkflowSet(workflows: readonly AnyWorkflowDefinition<any>[]): void {
+  const ids = new Set<string>()
+  for (const workflow of workflows) {
+    if (ids.has(workflow.id)) {
+      throw fail("invalid_config", `Workflow "${workflow.id}" is registered more than once.`, undefined, {
+        workflowId: workflow.id,
+      })
+    }
+    ids.add(workflow.id)
+    assertTransitionBudget(workflow)
+  }
+}
+
 /**
  * Build a `PipeClient` on top of a store and an engine. `PipeServer` shares its own connection this way;
  * a stateless `PipeApi` process builds one over a connection it opens itself.
@@ -891,6 +906,7 @@ export async function pollUntilFinished<TRun extends PipeRun<any, any> = PipeRun
 export function createPipeClient<const TWorkflows extends readonly AnyWorkflowDefinition<any>[]>(
   deps: PipeClientDependencies<TWorkflows>
 ): PipeClient<TWorkflows> {
+  assertWorkflowSet(deps.workflows)
   return new RunService(deps) as unknown as PipeClient<TWorkflows>
 }
 
@@ -920,6 +936,7 @@ export interface OwnedPipeClient<
 async function openDirectPipeClient<const TWorkflows extends readonly AnyWorkflowDefinition<any>[]>(
   options: PipeClientOptions<TWorkflows>
 ): Promise<OwnedPipeClient<TWorkflows>> {
+  assertWorkflowSet(options.workflows)
   const logger = resolveLogger(options.logger)
   const connection = await openPipeConnection(parseDatabaseConfig(options.database), {
     uniqueExternalKey: options.uniqueExternalKey ?? false,

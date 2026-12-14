@@ -20,7 +20,7 @@ type ProbeSuccess =
 
 type ProbeSettlement =
   | { readonly ok: true; readonly result: ProbeSuccess }
-  | { readonly ok: false; readonly error: unknown }
+  | { readonly ok: false; readonly error: unknown; readonly canceled?: boolean }
 
 type ContextMode =
   | { readonly kind: "unprobed" }
@@ -83,6 +83,9 @@ export class ContextLifecycle {
       if (current.kind === "probing") {
         const settled = await current.promise
         if (!settled.ok) {
+          if (settled.canceled) {
+            throw settled.error
+          }
           // Another step's probe failed; retry fresh with our own step info.
           continue
         }
@@ -108,9 +111,11 @@ export class ContextLifecycle {
 
   /**
    * Reset any cached two-tier closure on `PipeServer.stop()` and await server-scoped
-   * `[Symbol.asyncDispose]()` on a static context object or cached inner factory function.
+   * `[Symbol.asyncDispose]()` on a static context object (unless `disposeStatic` is `false`)
+   * or cached inner factory function.
    */
-  async close(): Promise<void> {
+  async close(options?: { readonly disposeStatic?: boolean }): Promise<void> {
+    const disposeStatic = options?.disposeStatic ?? true
     const source = this.#source
     const prev = this.#mode
     this.#generation += 1
@@ -118,7 +123,9 @@ export class ContextLifecycle {
 
     if (source === undefined) return
     if (typeof source !== "function") {
-      await disposeAsyncResource(source, this.#serverLogger, "Static ctx disposal failed")
+      if (disposeStatic) {
+        await disposeAsyncResource(source, this.#serverLogger, "Static ctx disposal failed")
+      }
       return
     }
 
@@ -153,7 +160,6 @@ export class ContextLifecycle {
       const firstResult = await fn(probeInfo as unknown as PipeCtxInfo)
       if (typeof firstResult === "function") {
         if (accessedPerStepProps.size > 0) {
-          if (this.#generation === generation) this.#mode = { kind: "unprobed" }
           await disposeAsyncResource(firstResult, this.#serverLogger, "Invalid two-tier ctx cleanup failed")
           throw new PipeError(
             `Two-tier defineContext() outer setup accessed per-step property (${[...accessedPerStepProps].join(", ")}). Read per-step properties inside the returned (info) => ctx closure instead.`,
@@ -163,20 +169,34 @@ export class ContextLifecycle {
         const inner = firstResult as (ctxInfo: PipeCtxInfo) => unknown
         if (this.#generation !== generation) {
           await disposeAsyncResource(inner, this.#serverLogger, "Memoized ctx closure disposal failed")
-        } else {
-          this.#mode = { kind: "two_tier", inner }
+          return {
+            ok: false,
+            error: new PipeError("Context initialization was canceled because the server is stopping.", {
+              code: "server_stopping",
+            }),
+            canceled: true,
+          }
         }
+        this.#mode = { kind: "two_tier", inner }
         return { ok: true, result: { kind: "two_tier", inner } }
       }
-      if (this.#generation === generation) {
-        this.#mode = { kind: "per_step" }
+      if (this.#generation !== generation) {
+        await disposeAsyncResource(firstResult, this.#serverLogger, "Per-step ctx cleanup failed")
+        return {
+          ok: false,
+          error: new PipeError("Context initialization was canceled because the server is stopping.", {
+            code: "server_stopping",
+          }),
+          canceled: true,
+        }
       }
+      this.#mode = { kind: "per_step" }
       return { ok: true, result: { kind: "per_step", firstValue: firstResult } }
     } catch (error) {
       if (this.#generation === generation) {
         this.#mode = { kind: "unprobed" }
       }
-      return { ok: false, error }
+      return { ok: false, error, ...(this.#generation !== generation ? { canceled: true } : {}) }
     }
   }
 }

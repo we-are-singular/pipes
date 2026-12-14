@@ -125,8 +125,109 @@ describe("core/context & ContextLifecycle", () => {
     expect(second).toEqual({ value: shared, disposePerStep: false })
     expect(disposeCount).toBe(0)
 
+    await lifecycle.close({ disposeStatic: false })
+    expect(disposeCount).toBe(0)
+
     await lifecycle.close()
     expect(disposeCount).toBe(1)
+  })
+
+  it("rejects class constructors and callable factory return values at compile time", () => {
+    class ServiceClass {
+      readonly value = 1
+    }
+    abstract class AbstractService {
+      abstract readonly value: number
+    }
+
+    const checkRejections = () => {
+      // @ts-expect-error construct-only class constructor is not a valid static context object
+      const c1 = defineContext(ServiceClass)
+      // @ts-expect-error abstract class constructor is not a valid static context object
+      const c2 = defineContext(AbstractService)
+      // @ts-expect-error per-step factory cannot return a class constructor
+      const c3 = defineContext(() => ServiceClass)
+      // @ts-expect-error async per-step factory cannot return a class constructor
+      const c4 = defineContext(async () => ServiceClass)
+      // @ts-expect-error two-tier inner factory cannot return a class constructor
+      const c5 = defineContext(async () => () => ServiceClass)
+      // @ts-expect-error per-step factory cannot return a callable object whose return type is non-object
+      const c6 = defineContext(() => Object.assign(() => {}, { tag: "callable" }))
+      // @ts-expect-error two-tier inner factory cannot return a callable function
+      const c7 = defineContext(async () => () => Object.assign(() => ({ ok: true }), { tag: "callable" }))
+      // @ts-expect-error three-level nested function is not a valid context object
+      const c8 = defineContext(async () => () => () => ({ ok: true }))
+      return [c1, c2, c3, c4, c5, c6, c7, c8]
+    }
+    expect(checkRejections).toBeTypeOf("function")
+  })
+
+  it("disposes in-flight probe resources and rejects acquire() with server_stopping when close() runs mid-probe", async () => {
+    // Two-tier probe interrupted by close(): inner closure is disposed and NEVER invoked.
+    const twoTierGate = Promise.withResolvers<void>()
+    let twoTierDisposed = 0
+    let innerInvocations = 0
+    const twoTierLifecycle = new ContextLifecycle(
+      defineContext(async () => {
+        await twoTierGate.promise
+        const inner = () => {
+          innerInvocations += 1
+          return { ok: true }
+        }
+        return Object.assign(inner, {
+          async [Symbol.asyncDispose]() {
+            twoTierDisposed += 1
+          },
+        })
+      }),
+      createNoopLogger()
+    )
+
+    const initiator = twoTierLifecycle.acquire(makeStepInfo({ runId: "r1", stepId: "s1" }))
+    const waiter = twoTierLifecycle.acquire(makeStepInfo({ runId: "r2", stepId: "s1" }))
+    const closing = twoTierLifecycle.close()
+    twoTierGate.resolve()
+
+    const [initiatorOutcome, waiterOutcome] = await Promise.allSettled([initiator, waiter])
+    await closing
+
+    expect(twoTierDisposed).toBe(1)
+    expect(innerInvocations).toBe(0)
+    expect(initiatorOutcome.status).toBe("rejected")
+    expect(initiatorOutcome.status === "rejected" && initiatorOutcome.reason).toMatchObject({
+      code: "server_stopping",
+    })
+    expect(waiterOutcome.status).toBe("rejected")
+    expect(waiterOutcome.status === "rejected" && waiterOutcome.reason).toMatchObject({
+      code: "server_stopping",
+    })
+
+    // Per-step probe interrupted by close(): created resource is disposed and never handed to the step.
+    const perStepGate = Promise.withResolvers<void>()
+    let perStepDisposed = 0
+    const perStepLifecycle = new ContextLifecycle(
+      defineContext(async () => {
+        await perStepGate.promise
+        return {
+          tag: "ephemeral",
+          async [Symbol.asyncDispose]() {
+            perStepDisposed += 1
+          },
+        }
+      }),
+      createNoopLogger()
+    )
+
+    const perStepAcquire = perStepLifecycle.acquire(makeStepInfo({ runId: "r3", stepId: "s1" }))
+    const perStepClose = perStepLifecycle.close()
+    perStepGate.resolve()
+
+    const perStepErr = await perStepAcquire.catch((error: unknown) => error)
+    await perStepClose
+
+    expect(perStepDisposed).toBe(1)
+    expect(perStepErr).toBeInstanceOf(PipeError)
+    expect(perStepErr).toMatchObject({ code: "server_stopping" })
   })
 
   it("invokes 1-level per-step factories once per step attempt even under concurrent first steps", async () => {

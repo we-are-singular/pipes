@@ -243,7 +243,8 @@ export interface BoundStateStep<TState extends object = Record<string, unknown>,
   ): StepDefinition<TState, TAppCtx, string, void, TId, NoInfer<StepGotoUnion<TRunResult, never, TExhaustedGoto>>>
 }
 
-const STEP_ID_RE = /^[a-z0-9][a-z0-9._-]{0,119}$/i
+/** Valid identifier pattern shared by workflow IDs and step IDs. */
+export const ID_RE = /^[a-z0-9][a-z0-9._-]{0,119}$/i
 
 function defError(message: string): PipeError {
   return new PipeError(message, { code: "definition_error" })
@@ -273,7 +274,7 @@ export function normalizeExhaustedPolicy<TStepId extends string>(
 
 /** Assert that a step configuration satisfies static invariants. */
 export function validateStepConfig(id: string, config: StepBaseConfig<string> & { readonly run?: unknown }): void {
-  if (!id || !STEP_ID_RE.test(id)) throw defError(`Invalid step id "${id}".`)
+  if (!id || !ID_RE.test(id)) throw defError(`Invalid step id "${id}".`)
   if (typeof config.run !== "function") throw defError(`Step "${id}" must define a run() function.`)
   if (config.maxAttempts !== undefined && (!Number.isInteger(config.maxAttempts) || config.maxAttempts < 1)) {
     throw defError(`Step "${id}" maxAttempts must be a positive integer.`)

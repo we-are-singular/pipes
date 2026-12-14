@@ -60,7 +60,7 @@ type HookHandler<TArgs extends readonly unknown[] = []> =
 /**
  * Typed lifecycle hooks. Registration is plain `hookable`: `server.hooks.hook("step:error", fn)`.
  *
- * Delivery is at-least-once: a hook fires on the node that does the work, before that work is committed,
+ * Delivery is at-least-once: a hook fires on the node that does the work, after that work is committed,
  * so a crash between the two can replay it. Handlers that side-effect must therefore be idempotent.
  * A throwing handler is logged and never fails the run.
  */

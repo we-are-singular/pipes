@@ -1024,6 +1024,55 @@ describe("runtime/PipeServer", () => {
     expect(server.isRunning).toBe(true)
   })
 
+  it("preserves caller-owned static ctx during failed-start rollback so a subsequent start() succeeds, then disposes once on stop()", async () => {
+    const blocker = createNetServer()
+    await new Promise<void>(resolve => blocker.listen(0, "127.0.0.1", resolve))
+    const { port } = blocker.address() as { port: number }
+    const auth = { type: "bearer", token: "secret" } as const
+
+    let disposed = 0
+    const sharedResource = {
+      value: 42,
+      async [Symbol.asyncDispose]() {
+        disposed += 1
+      },
+    }
+    const step = defineStep<z.infer<typeof CounterState>, typeof sharedResource>()
+    const wf = defineWorkflow({
+      id: "static-rollback",
+      state: CounterState,
+      steps: [
+        step({
+          id: "read",
+          run: ({ ctx, done }) => done({ n: ctx.value }),
+        }),
+      ],
+    })
+
+    const active = new PipeServer({
+      workflows: [wf],
+      ctx: defineContext(sharedResource),
+      http: { port, auth },
+      logger: { level: "silent" },
+    })
+    server = active
+
+    const failure = await active.start().catch((error: unknown) => error)
+    await new Promise<void>(resolve => blocker.close(() => resolve()))
+
+    expectPipeError(failure, "http_listen_failed")
+    expect(disposed).toBe(0)
+
+    await active.start()
+    const { run } = await active.client.trigger("static-rollback", { state: {} })
+    const completed = await active.client.waitForRun(run.id)
+    expect(completed).toMatchObject({ status: "completed", state: { n: 42 } })
+    expect(disposed).toBe(0)
+
+    await active.stop()
+    expect(disposed).toBe(1)
+  })
+
   it("refuses duplicate workflows and a transition budget the engine cannot record", () => {
     const built = defineWorkflow({
       id: "same",

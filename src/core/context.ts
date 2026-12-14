@@ -11,7 +11,10 @@ export const PIPE_CONTEXT_BRAND = Symbol.for("pipes/context")
 // oxlint-disable-next-line typescript/no-empty-interface
 export interface PipeRegister {}
 
-/** Project-wide application context resolved from `PipeRegister`, defaulting to an empty context `{}`. */
+/**
+ * Project-wide application context resolved from `PipeRegister`, defaulting to the `Record<string, never>`
+ * context-free sentinel (distinct from `{}` so `PipeServer` can tell context-free workflows from typed ones).
+ */
 export type RegisteredAppCtx = PipeRegister extends { readonly ctx: infer TCtx extends object }
   ? TCtx
   : Record<string, never>
@@ -29,20 +32,33 @@ export interface PipeCtxInfo {
 
 type MaybePromise<T> = T | Promise<T>
 
-/** Static context object shape (excludes callable functions so `PipeContextInput` branches stay disjoint). */
-type StaticContextObject<T extends object> = T extends (...args: never[]) => unknown ? never : T
+/**
+ * Non-function, non-thenable context object shape (excludes callables, construct-only class constructors,
+ * and promises so runtime `typeof === "function"` dispatch and async factory overloads stay unambiguous).
+ */
+type StaticContextObject<T extends object> = T extends
+  | ((...args: never[]) => unknown)
+  | (abstract new (...args: never[]) => unknown)
+  | PromiseLike<unknown>
+  ? never
+  : T
 
 /**
  * Builds the per-step application context. Return a resource with `[Symbol.asyncDispose]` to have it
- * released after the step, whether the step succeeded or threw.
+ * released after the step, whether the step succeeded or threw. If the factory itself throws, it owns
+ * cleaning up any resources it already acquired.
  */
 export type PipeCtxFactory<TAppCtx extends object = RegisteredAppCtx> = (
   info: PipeCtxInfo
-) => TAppCtx | Promise<TAppCtx>
+) => StaticContextObject<TAppCtx> | Promise<StaticContextObject<TAppCtx>>
 
 export type PipeContextInput<TAppCtx extends object> =
   | StaticContextObject<TAppCtx>
-  | ((info: PipeCtxInfo) => MaybePromise<TAppCtx | ((info: PipeCtxInfo) => MaybePromise<TAppCtx>)>)
+  | ((
+      info: PipeCtxInfo
+    ) => MaybePromise<
+      StaticContextObject<TAppCtx> | ((info: PipeCtxInfo) => MaybePromise<StaticContextObject<TAppCtx>>)
+    >)
 
 export interface PipeContextDefinition<TAppCtx extends object = Record<string, never>> {
   readonly [PIPE_CONTEXT_BRAND]: true
@@ -72,13 +88,18 @@ export function isPipeContextDefinition(value: unknown): value is PipeContextDef
  * 3. Two-tier memoized closure (`defineContext(async () => { ...; return ({ signal, logger }) => ({ ... }) })`): outer setup runs once per `PipeServer` start/stop cycle under a singleflight lock; inner closure runs per step attempt.
  */
 export function defineContext<TAppCtx extends object>(
-  factory: (info: PipeCtxInfo) => MaybePromise<(info: PipeCtxInfo) => MaybePromise<TAppCtx>>
+  factory: (
+    info: PipeCtxInfo
+  ) => MaybePromise<(info: PipeCtxInfo) => MaybePromise<TAppCtx & StaticContextObject<NoInfer<TAppCtx>>>>
 ): PipeContextDefinition<TAppCtx>
 export function defineContext<TAppCtx extends object>(
-  factory: (info: PipeCtxInfo) => Promise<TAppCtx>
+  factory: (info: PipeCtxInfo) => Promise<TAppCtx & StaticContextObject<NoInfer<TAppCtx>>>
 ): PipeContextDefinition<TAppCtx>
 export function defineContext<TAppCtx extends object>(
-  factory: (info: PipeCtxInfo) => TAppCtx
+  factory: (info: PipeCtxInfo) => TAppCtx & StaticContextObject<NoInfer<TAppCtx>>
+): PipeContextDefinition<TAppCtx>
+export function defineContext<TAppCtx extends object>(
+  input: TAppCtx & StaticContextObject<NoInfer<TAppCtx>>
 ): PipeContextDefinition<TAppCtx>
 export function defineContext<TAppCtx extends object>(input: PipeContextInput<TAppCtx>): PipeContextDefinition<TAppCtx>
 export function defineContext<TAppCtx extends object>(

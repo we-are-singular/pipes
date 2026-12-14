@@ -8,12 +8,11 @@ import type { AnyWorkflowDefinition, WorkflowCtxCarrier } from "../core/workflow
 import { PipeApi, type PipeApiAddress, type PipeApiListenOptions, type PipeApiOptions } from "../http/api.js"
 import { AbortRegistry } from "./abort-registry.js"
 import { RunAdmissionController } from "./admission.js"
-import { createPipeClient, type PipeClient } from "./client.js"
+import { assertWorkflowSet, createPipeClient, type PipeClient } from "./client.js"
 import { openControlBus, PostgresNotifyControlBus, type ControlBus } from "./control-bus.js"
 import { parseDatabaseConfig, type DatabaseConfig, type ResolvedDatabaseConfig } from "./database.js"
 import { ContextLifecycle, createRunDriver, type AnyWorkflow, type RunInput, type RunResult } from "./driver/index.js"
 import {
-  assertTransitionBudget,
   connectionEngine,
   guardBackend,
   openPipeConnection,
@@ -181,16 +180,7 @@ export class PipeServer<
       stepTimeoutMs: nonNegativeInteger(options.worker?.stepTimeoutMs, DEFAULT_STEP_TIMEOUT_MS, "stepTimeoutMs"),
       shutdownMs: positiveInteger(options.worker?.shutdownMs, DEFAULT_SHUTDOWN_MS, "shutdownMs"),
     }
-    const ids = new Set<string>()
-    for (const workflow of options.workflows) {
-      if (ids.has(workflow.id)) {
-        throw fail("invalid_config", `Workflow "${workflow.id}" is registered more than once.`, undefined, {
-          workflowId: workflow.id,
-        })
-      }
-      ids.add(workflow.id)
-      assertTransitionBudget(workflow)
-    }
+    assertWorkflowSet(options.workflows)
     this.#options = options
     this.hooks = createPipeHooks(options.hooks)
     this.logger = resolveLogger(options.logger)
@@ -368,7 +358,9 @@ export class PipeServer<
       this.#aborts.abortAll("shutdown")
       await this.#drainWorker(worker)
       if (worker) {
-        await this.#quietly("Context disposal failed during rollback", () => this.#ctxLifecycle.close())
+        await this.#quietly("Context disposal failed during rollback", () =>
+          this.#ctxLifecycle.close({ disposeStatic: false })
+        )
       }
       await this.#quietly("Control bus close failed during rollback", () => bus?.close())
       await this.#quietly("Connection close failed during rollback", () => connection?.close())

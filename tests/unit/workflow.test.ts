@@ -1,4 +1,6 @@
+import { resolve } from "node:path"
 import type { StandardSchemaV1 } from "@standard-schema/spec"
+import ts from "typescript"
 import { describe, expect, expectTypeOf, it } from "vitest"
 import { z } from "zod"
 import { MAX_WAIT_TIMEOUT_MS, createStepHelpers } from "../../src/core/directives.js"
@@ -232,10 +234,10 @@ describe("core/workflow & core/step (v2)", () => {
 
     const checkCompileErrors = () => {
       const badRunGoto = step({ id: "bad-run", run: ({ goto }) => goto("missing-run") })
+      // @ts-expect-error unknown literal goto target in step.run()
       defineWorkflow({
         id: "err-1",
         state: ContentState,
-        // @ts-expect-error unknown literal goto target in step.run()
         steps: [okDraft, badRunGoto],
       })
 
@@ -244,10 +246,10 @@ describe("core/workflow & core/step (v2)", () => {
         run: () => ({ ok: false }),
         decide: ({ output, next, goto }) => (output.ok ? next() : goto("missing-decide")),
       })
+      // @ts-expect-error unknown literal goto target in step.decide()
       defineWorkflow({
         id: "err-2",
         state: ContentState,
-        // @ts-expect-error unknown literal goto target in step.decide()
         steps: [okDraft, badDecideGoto],
       })
 
@@ -255,10 +257,10 @@ describe("core/workflow & core/step (v2)", () => {
         id: "bad-wait",
         run: ({ waitFor }) => waitFor("sig", { onTimeout: { goto: "missing-wait" } }),
       })
+      // @ts-expect-error unknown literal goto target in waitFor onTimeout.goto
       defineWorkflow({
         id: "err-3",
         state: ContentState,
-        // @ts-expect-error unknown literal goto target in waitFor onTimeout.goto
         steps: [okDraft, badWaitGoto],
       })
 
@@ -267,35 +269,35 @@ describe("core/workflow & core/step (v2)", () => {
         onExhausted: { goto: "missing-exhausted" },
         run: ({ next }) => next(),
       })
+      // @ts-expect-error unknown literal goto target in step.onExhausted.goto
       defineWorkflow({
         id: "err-4",
         state: ContentState,
-        // @ts-expect-error unknown literal goto target in step.onExhausted.goto
         steps: [okDraft, badExhaustedStep],
       })
 
+      // @ts-expect-error unknown literal goto target in defaults.onExhausted.goto
       defineWorkflow({
         id: "err-5",
         state: ContentState,
         defaults: { onExhausted: { goto: "missing-default" } },
-        // @ts-expect-error unknown literal goto target in defaults.onExhausted.goto
         steps: [okDraft],
       })
 
+      // @ts-expect-error unknown literal goto target in inline callback step.run()
       defineWorkflow({
         id: "err-6",
         state: ContentState,
-        // @ts-expect-error unknown literal goto target in inline callback step.run()
         steps: ({ step: s }) => [
           s("draft", { run: ({ next }) => next() }),
           s("review", { run: ({ goto }) => goto("typo-inline") }),
         ],
       })
 
+      // @ts-expect-error unknown literal goto target in inline callback waitFor onTimeout.goto
       defineWorkflow({
         id: "err-7",
         state: ContentState,
-        // @ts-expect-error unknown literal goto target in inline callback waitFor onTimeout.goto
         steps: ({ step: s }) => [
           s("draft", {
             run: ({ waitFor }) => waitFor("approval", { onTimeout: { goto: "typo-wait-inline" } }),
@@ -303,10 +305,10 @@ describe("core/workflow & core/step (v2)", () => {
         ],
       })
 
+      // @ts-expect-error unknown literal goto target in inline callback step.decide()
       defineWorkflow({
         id: "err-8",
         state: ContentState,
-        // @ts-expect-error unknown literal goto target in inline callback step.decide()
         steps: ({ step: s }) => [
           s("draft", { run: ({ next }) => next() }),
           s("review", {
@@ -316,10 +318,10 @@ describe("core/workflow & core/step (v2)", () => {
         ],
       })
 
+      // @ts-expect-error unknown literal goto target in inline callback step.onExhausted.goto
       defineWorkflow({
         id: "err-9",
         state: ContentState,
-        // @ts-expect-error unknown literal goto target in inline callback step.onExhausted.goto
         steps: ({ step: s }) => [
           s("draft", {
             onExhausted: { goto: "typo-exhausted-inline" },
@@ -328,12 +330,33 @@ describe("core/workflow & core/step (v2)", () => {
         ],
       })
 
+      // @ts-expect-error unknown literal goto target in inline callback defaults.onExhausted.goto
       defineWorkflow({
         id: "err-10",
         state: ContentState,
         defaults: { onExhausted: { goto: "typo-default-inline" } },
-        // @ts-expect-error unknown literal goto target in inline callback defaults.onExhausted.goto
         steps: ({ step: s }) => [s("draft", { run: ({ next }) => next() })],
+      })
+
+      // @ts-expect-error empty steps array is rejected at compile time
+      defineWorkflow({
+        id: "err-empty-array",
+        state: ContentState,
+        steps: [],
+      })
+
+      // @ts-expect-error empty inline steps callback is rejected at compile time
+      defineWorkflow({
+        id: "err-empty-inline",
+        state: ContentState,
+        steps: () => [],
+      })
+
+      // @ts-expect-error array root state is rejected at compile time
+      defineWorkflow({
+        id: "err-array-state",
+        state: z.array(z.string()),
+        steps: ({ step: s }) => [s("only", { run: () => {} })],
       })
 
       // @ts-expect-error unknown property in direct step partial state patch
@@ -343,6 +366,78 @@ describe("core/workflow & core/step (v2)", () => {
       })
     }
     expect(checkCompileErrors).toBeTypeOf("function")
+  })
+
+  it("accepts separately declared step arrays and emits clean single diagnostics for invalid goto, empty steps, and array root states", () => {
+    const step = defineStep<ContentStateOut>()
+    const a = step({ id: "a", run: ({ next }) => next({ draft: "a" }) })
+    const b = step({ id: "b", run: ({ goto, done, state }) => (state.draft ? done() : goto("a")) })
+    const steps = [a, b]
+    const fromArray = defineWorkflow({ id: "separate-steps", state: ContentState, steps })
+    expect(fromArray.steps).toEqual(["a", "b"])
+    expectTypeOf(fromArray.steps).toEqualTypeOf<readonly ("a" | "b")[]>()
+
+    const indexPath = resolve(import.meta.dirname, "../../src/index.ts")
+    const virtualTestPath = resolve(import.meta.dirname, "./__virtual_workflow_diagnostics__.ts")
+
+    const virtualSource = `
+      import { z } from "zod"
+      import { defineStep, defineWorkflow } from "../../src/index.js"
+
+      const State = z.object({ ok: z.boolean().default(false) })
+      const step = defineStep<z.infer<typeof State>>()
+      const validSibling = step({ id: "valid-sibling", run: ({ next }) => next({ ok: true }) })
+      const brokenStep = step({ id: "broken-step", run: ({ goto }) => goto("typo") })
+
+      export const badGoto = defineWorkflow({
+        id: "bad-goto",
+        state: State,
+        steps: [validSibling, brokenStep],
+      })
+
+      export const emptySteps = defineWorkflow({
+        id: "empty-steps",
+        state: State,
+        steps: [],
+      })
+
+      export const arrayState = defineWorkflow({
+        id: "array-state",
+        state: z.array(z.string()),
+        steps: ({ step: s }) => [s("only", { run: () => {} })],
+      })
+    `
+
+    const parsedConfig = ts.readConfigFile(resolve(import.meta.dirname, "../../tsconfig.json"), ts.sys.readFile)
+    const compilerOptions = ts.parseJsonConfigFileContent(
+      parsedConfig.config,
+      ts.sys,
+      resolve(import.meta.dirname, "../..")
+    ).options
+
+    const defaultHost = ts.createCompilerHost(compilerOptions)
+    const customHost: ts.CompilerHost = {
+      ...defaultHost,
+      fileExists: fileName => (resolve(fileName) === virtualTestPath ? true : defaultHost.fileExists(fileName)),
+      readFile: fileName => (resolve(fileName) === virtualTestPath ? virtualSource : defaultHost.readFile(fileName)),
+      getSourceFile: (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+        if (resolve(fileName) === virtualTestPath) {
+          return ts.createSourceFile(fileName, virtualSource, languageVersion)
+        }
+        return defaultHost.getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile)
+      },
+    }
+
+    const program = ts.createProgram([indexPath, virtualTestPath], compilerOptions, customHost)
+    const diagnostics = ts.getPreEmitDiagnostics(program, program.getSourceFile(virtualTestPath))
+    const formatted = diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, "\n"))
+
+    expect(formatted).toHaveLength(3)
+    expect(formatted[0]).toContain("Property '\"Unknown goto() target step(s): typo\"' is missing")
+    expect(formatted[0]).not.toContain("Types of property 'steps' are incompatible")
+    expect(formatted[0]).not.toContain("is not assignable to type '\"Unknown goto()")
+    expect(formatted[1]).toContain("Property '\"Workflow must declare at least one step\"' is missing")
+    expect(formatted[2]).toContain("Property '\"Workflow state must be a plain JSON object, not an array\"' is missing")
   })
 
   it("rejects invalid workflow and step definitions synchronously with PipeError(definition_error)", () => {

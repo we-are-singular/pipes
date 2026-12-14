@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
-import { defineWorkflow, PipeServer, type PipeClient } from "../../../src/index.js"
+import { defineWorkflow, PipeApi, PipeClient, PipeServer } from "../../../src/index.js"
 import { createPipeClient } from "../../../src/runtime/client.js"
 import type { RunEngine } from "../../../src/runtime/engine/index.js"
 import { MemoryPipeStore } from "../../../src/runtime/stores/memory.js"
@@ -440,5 +440,62 @@ describe("runtime/PipeClient", () => {
     const stuck = await server.client.trigger("tally", { state: {} })
     const failure = await server.client.waitForRun(stuck.run.id, { timeoutMs: 0 }).catch((error: unknown) => error)
     expect(failure).toMatchObject({ code: "run_wait_timeout", details: { runId: stuck.run.id, status: "pending" } })
+  })
+
+  it("rejects duplicate workflow IDs and excessive transition budgets in PipeClient.open, PipeApi.open, and createPipeClient", async () => {
+    const duplicate = defineWorkflow({
+      id: "dup-wf",
+      state: CounterState,
+      steps: ({ step }) => [step("only", { run: ({ next }) => next() })],
+    })
+    const unaffordable = defineWorkflow({
+      id: "too-many-transitions",
+      state: CounterState,
+      maxTransitions: 900,
+      steps: ({ step }) => [step("only", { run: ({ next }) => next() })],
+    })
+
+    const openDupClient = await PipeClient.open({
+      workflows: [duplicate, duplicate],
+      logger: { level: "silent" },
+    }).catch((error: unknown) => error)
+    expectPipeError(openDupClient, "invalid_config")
+
+    const openBudgetClient = await PipeClient.open({
+      workflows: [unaffordable],
+      logger: { level: "silent" },
+    }).catch((error: unknown) => error)
+    expectPipeError(openBudgetClient, "invalid_config")
+
+    const openDupApi = await PipeApi.open({
+      workflows: [duplicate, duplicate],
+      allowUnauthenticated: true,
+      logger: { level: "silent" },
+    }).catch((error: unknown) => error)
+    expectPipeError(openDupApi, "invalid_config")
+
+    const openBudgetApi = await PipeApi.open({
+      workflows: [unaffordable],
+      allowUnauthenticated: true,
+      logger: { level: "silent" },
+    }).catch((error: unknown) => error)
+    expectPipeError(openBudgetApi, "invalid_config")
+
+    const store = new MemoryPipeStore({ namespace: "default" })
+    const engine: RunEngine = {
+      async createRun() {
+        return { id: "run-1" }
+      },
+      async cancelRun() {},
+      async sendSignal() {
+        return []
+      },
+    }
+    expect(() => createPipeClient({ store, workflows: [duplicate, duplicate], engine })).toThrow(
+      expect.objectContaining({ code: "invalid_config" })
+    )
+    expect(() => createPipeClient({ store, workflows: [unaffordable], engine })).toThrow(
+      expect.objectContaining({ code: "invalid_config" })
+    )
   })
 })
