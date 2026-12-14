@@ -1,54 +1,71 @@
 import Fastify, { type FastifyInstance } from "fastify"
-import { afterEach, describe, expect, it } from "vitest"
-import { PipeClient, PipeServer } from "../../../src/index.js"
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { pipesFastifyPlugin } from "../../../src/http/fastify.js"
+import { PipeClient, type PipeServer } from "../../../src/index.js"
 import { AUTH, bearer, sendRaw, TOKEN, workerWorkflows } from "../http/helpers.js"
+import { startPipeServer } from "../runtime/helpers.js"
 import { defineClientParitySuite, type ClientHarness } from "./parity.js"
 
-const running: { readonly stop: () => Promise<unknown> }[] = []
-const apps: FastifyInstance[] = []
-
-afterEach(async () => {
-  await Promise.all(apps.splice(0).map(app => app.close()))
-  await Promise.all(running.splice(0).map(resource => resource.stop()))
-})
-
 /**
- * A worker and its API served by Fastify. With `ownRoute`, the app also gets a route of its own outside
- * the plugin's scope, to show what the plugin leaves untouched.
+ * Mount the Pipes API on a fresh Fastify instance backed by an already-running `PipeServer`.
+ * With `ownRoute`, the app also gets a route of its own outside the plugin's scope.
  */
-async function start(
-  workflows = workerWorkflows(),
+async function mountFastify(
+  server: PipeServer<any, any>,
   plugin: { prefix?: string; bodyLimit?: number } = { prefix: "/pipes" },
   ownRoute = false
 ) {
-  const server = new PipeServer<any>({ workflows, logger: { level: "silent" } })
-  await server.start()
-  running.push(server)
   const app: FastifyInstance = Fastify()
-  apps.push(app)
   if (ownRoute) app.post("/own", request => ({ echoed: request.body }))
   await app.register(pipesFastifyPlugin(server.api({ auth: AUTH }), plugin))
   await app.listen({ port: 0, host: "127.0.0.1" })
   const { port } = app.server.address() as { port: number }
-  return { server, app, url: `http://127.0.0.1:${port}${plugin.prefix ?? ""}/v1` }
+  return { app, port, url: `http://127.0.0.1:${port}${plugin.prefix ?? ""}/v1` }
 }
+
+let parityServer: PipeServer<any, any> | null = null
+let parityApp: FastifyInstance | null = null
 
 const harness: ClientHarness = {
   name: "over Fastify v5",
   async open(workflows) {
-    const { url } = await start(workflows)
-    return PipeClient.http({ baseUrl: url, token: TOKEN })
+    parityServer = await startPipeServer({ workflows })
+    const mounted = await mountFastify(parityServer)
+    parityApp = mounted.app
+    return PipeClient.http({ baseUrl: mounted.url, token: TOKEN })
   },
   async close() {
-    await Promise.all(apps.splice(0).map(app => app.close()))
-    await Promise.all(running.splice(0).map(resource => resource.stop()))
+    await parityApp?.close()
+    parityApp = null
+    await parityServer?.stop()
+    parityServer = null
   },
 }
 
 defineClientParitySuite(harness)
 
 describe("pipesFastifyPlugin", () => {
+  let sharedServer: PipeServer<any, any>
+  const apps: FastifyInstance[] = []
+
+  beforeAll(async () => {
+    sharedServer = await startPipeServer({ workflows: workerWorkflows() })
+  })
+
+  afterEach(async () => {
+    await Promise.all(apps.splice(0).map(app => app.close()))
+  })
+
+  afterAll(async () => {
+    await sharedServer.stop()
+  })
+
+  async function start(plugin: { prefix?: string; bodyLimit?: number } = { prefix: "/pipes" }, ownRoute = false) {
+    const mounted = await mountFastify(sharedServer, plugin, ownRoute)
+    apps.push(mounted.app)
+    return mounted
+  }
+
   it("keeps the API's own request guards, in the API's own error shape", async () => {
     const { url } = await start()
 
@@ -70,7 +87,7 @@ describe("pipesFastifyPlugin", () => {
   })
 
   it("answers a body past Fastify's limit with the API's 413", async () => {
-    const { url } = await start(workerWorkflows(), { prefix: "/pipes", bodyLimit: 512 })
+    const { url } = await start({ prefix: "/pipes", bodyLimit: 512 })
 
     const response = await fetch(`${url}/workflows/tally/runs`, {
       method: "POST",
@@ -89,8 +106,7 @@ describe("pipesFastifyPlugin", () => {
   })
 
   it("leaves the rest of the Fastify app alone", async () => {
-    const { app, url } = await start(workerWorkflows(), { prefix: "/pipes" }, true)
-    const { port } = app.server.address() as { port: number }
+    const { port, url } = await start({ prefix: "/pipes" }, true)
 
     // The app's own route still gets Fastify's JSON parsing: the plugin dropped it only inside its scope.
     const echoed = await fetch(`http://127.0.0.1:${port}/own`, {
@@ -108,12 +124,12 @@ describe("pipesFastifyPlugin", () => {
   })
 
   it("serves the API at the root of the app when no prefix is given", async () => {
-    const { url } = await start(workerWorkflows(), {})
+    const { url } = await start({})
 
     expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/v1$/)
     const client = PipeClient.http({ baseUrl: url, token: TOKEN })
     const { run } = await client.trigger("tally", { state: { n: 2 } })
-    expect((await client.waitForRun(run.id)).state).toEqual({ n: 4 })
+    expect((await client.waitForRun(run.id, { pollIntervalMs: 10 })).state).toEqual({ n: 4 })
   })
 
   it("answers HEAD requests with the headers and no body", async () => {
@@ -127,8 +143,7 @@ describe("pipesFastifyPlugin", () => {
   })
 
   it("answers a request it cannot rebuild with an empty 500, instead of leaving it hanging", async () => {
-    const { app } = await start()
-    const { port } = app.server.address() as { port: number }
+    const { port } = await start()
 
     // No URL can be built from that host, and so no Web Standard request reaches the API.
     const status = await sendRaw(port, "GET /pipes/v1/health HTTP/1.1\r\nHost: %zz\r\nConnection: close\r\n\r\n")
@@ -137,10 +152,7 @@ describe("pipesFastifyPlugin", () => {
   })
 
   it("supports idiomatic app.register(plugin, { prefix }), nested parent prefixes, and malformed Content-Type errors", async () => {
-    const server = new PipeServer<any>({ workflows: workerWorkflows(), logger: { level: "silent" } })
-    await server.start()
-    running.push(server)
-    const api = server.api({ auth: AUTH })
+    const api = sharedServer.api({ auth: AUTH })
 
     const app = Fastify()
     apps.push(app)
@@ -156,11 +168,11 @@ describe("pipesFastifyPlugin", () => {
 
     const directClient = PipeClient.http({ baseUrl: `http://127.0.0.1:${port}/pipes/v1`, token: TOKEN })
     const directRun = await directClient.trigger("tally", { state: { n: 3 } })
-    expect((await directClient.waitForRun(directRun.run.id)).state).toEqual({ n: 6 })
+    expect((await directClient.waitForRun(directRun.run.id, { pollIntervalMs: 10 })).state).toEqual({ n: 6 })
 
     const nestedClient = PipeClient.http({ baseUrl: `http://127.0.0.1:${port}/api/pipes/v1`, token: TOKEN })
     const nestedRun = await nestedClient.trigger("tally", { state: { n: 4 } })
-    expect((await nestedClient.waitForRun(nestedRun.run.id)).state).toEqual({ n: 8 })
+    expect((await nestedClient.waitForRun(nestedRun.run.id, { pollIntervalMs: 10 })).state).toEqual({ n: 8 })
 
     // Malformed Content-Type rejected by Fastify's content-type parser is mapped to the Pipes envelope.
     const malformedHeader = await fetch(`http://127.0.0.1:${port}/pipes/v1/workflows/tally/runs`, {

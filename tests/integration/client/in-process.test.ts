@@ -1,25 +1,20 @@
 import { afterEach, describe, expect, it } from "vitest"
-import { PipeClient, PipeServer, type OwnedPipeClient } from "../../../src/index.js"
-import { tempSqliteFile } from "../runtime/helpers.js"
+import { PipeClient, type OwnedPipeClient, type PipeServer } from "../../../src/index.js"
 import { apiSpecs, workerWorkflows } from "../http/helpers.js"
+import { startPipeServer, tempSqliteFile } from "../runtime/helpers.js"
 import { defineClientParitySuite, type ClientHarness } from "./parity.js"
 
-const running: { readonly stop: () => Promise<unknown> }[] = []
-
-afterEach(async () => {
-  await Promise.all(running.splice(0).map(resource => resource.stop()))
-})
+let parityServer: PipeServer<any, any> | null = null
 
 const harness: ClientHarness = {
   name: "in-process",
   async open(workflows) {
-    const server = new PipeServer<any>({ workflows, logger: { level: "silent" } })
-    await server.start()
-    running.push(server)
-    return server.client
+    parityServer = await startPipeServer({ workflows })
+    return parityServer.client
   },
   async close() {
-    await Promise.all(running.splice(0).map(resource => resource.stop()))
+    await parityServer?.stop()
+    parityServer = null
   },
 }
 
@@ -27,22 +22,21 @@ defineClientParitySuite(harness)
 
 describe("in-process: PipeClient.open", () => {
   let client: OwnedPipeClient | null = null
+  let worker: PipeServer<any, any> | null = null
 
   afterEach(async () => {
     await client?.close()
     client = null
-    await Promise.all(running.splice(0).map(resource => resource.stop()))
+    await worker?.stop()
+    worker = null
   })
 
   it("reaches a database on its own and lets a separate worker execute what it triggers", async () => {
     const database = tempSqliteFile()
-    const worker = new PipeServer<any>({
+    worker = await startPipeServer({
       workflows: workerWorkflows(),
       database: { sqlite: database },
-      logger: { level: "silent" },
     })
-    await worker.start()
-    running.push(worker)
 
     // Only the pure specs: this process creates and reads runs, and never executes a step.
     client = await PipeClient.open({
@@ -54,7 +48,7 @@ describe("in-process: PipeClient.open", () => {
     const { run } = await client.trigger("tally", { state: { n: 3 } })
 
     expect(run.status).toBe("pending")
-    expect((await worker.client.waitForRun(run.id)).state).toEqual({ n: 6 })
+    expect((await worker.client.waitForRun(run.id, { pollIntervalMs: 10 })).state).toEqual({ n: 6 })
     expect((await client.getRun(run.id)).status).toBe("completed")
   })
 

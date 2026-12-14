@@ -8,6 +8,8 @@ import {
   computeRetryBackoffMs,
   createEmptyRunMetrics,
   createInitialMachineState,
+  createStepHistory,
+  lookupLastStepInput,
   reduceSignalReceived,
   reduceSleepCompleted,
   reduceStepOutcome,
@@ -16,7 +18,7 @@ import {
 } from "../../src/core/reducer.js"
 import { validateInitialState } from "../../src/core/state.js"
 import type { ExhaustedPolicy } from "../../src/core/types.js"
-import { defineWorkflow } from "../../src/index.js"
+import { defineStep, defineWorkflow } from "../../src/index.js"
 
 const State = z.object({
   id: z.string(),
@@ -36,30 +38,35 @@ function makeWorkflow(overrides?: {
     state: State,
     maxTransitions: overrides?.maxTransitions ?? 20,
     steps: ({ step }) => [
-      step("research", { run: ({ next }) => next() }),
+      step("research", { pipe: ({ next }) => next() }),
       step("write", {
         maxAttempts: overrides?.writeMaxAttempts ?? 2,
         maxVisits: overrides?.writeMaxVisits ?? 3,
         onExhausted: overrides?.onExhausted ?? "fail",
-        run: ({ next }) => next(),
+        pipe: ({ next }) => next(),
       }),
-      step("review", { run: ({ next }) => next() }),
+      step("review", { pipe: ({ next }) => next() }),
     ],
   })
 }
 
 describe("core/reducer", () => {
-  it("walks linearly to completion and rolls up generic numeric counters", async () => {
+  it("walks linearly forwarding step outputs as next inputs, records finalOutput, and rolls up counters", async () => {
     const wf = makeWorkflow()
     const init = await validateInitialState(State, { id: "a1" })
-    let machine = createInitialMachineState(wf, init)
+    let machine = createInitialMachineState(wf, init, { input: { topic: "lisbon" } })
+    expect(machine.activeInput).toEqual({ topic: "lisbon" })
+    expect(machine.resumePhase).toBe("run")
 
     const r1 = reduceStepOutcome(
       wf,
       machine,
       {
         kind: "directive",
-        directive: { kind: "next" },
+        phase: "run",
+        directive: { kind: "next", delayMs: null, note: null },
+        input: { topic: "lisbon" },
+        output: { notes: ["fact-1"] },
         state: { id: "a1", count: 1 },
         patches: [],
         metrics: { durationMs: 100, counters: { inputTokens: 10, rows: 3 } },
@@ -67,6 +74,7 @@ describe("core/reducer", () => {
       TS
     )
     expect(r1.machine.currentStep).toBe("write")
+    expect(r1.machine.activeInput).toEqual({ notes: ["fact-1"] })
     expect(r1.machine.stepVisits).toEqual({ research: 1, write: 1 })
     expect(r1.action.kind).toBe("execute_step")
     machine = r1.machine
@@ -76,14 +84,20 @@ describe("core/reducer", () => {
       machine,
       {
         kind: "directive",
-        directive: { kind: "next" },
+        phase: "run",
+        directive: { kind: "next", delayMs: 0, note: "immediate zero delay" },
+        input: { notes: ["fact-1"] },
+        output: { draft: "body" },
         state: { id: "a1", count: 2 },
         patches: [],
         metrics: { durationMs: 250, counters: { inputTokens: 5, outputTokens: 15 } },
       },
       TS
     )
+    expect(r2.machine.status).toBe("running")
     expect(r2.machine.currentStep).toBe("review")
+    expect(r2.machine.activeInput).toEqual({ draft: "body" })
+    expect(r2.action.kind).toBe("execute_step")
     machine = r2.machine
 
     const r3 = reduceStepOutcome(
@@ -91,7 +105,10 @@ describe("core/reducer", () => {
       machine,
       {
         kind: "directive",
-        directive: { kind: "next" },
+        phase: "run",
+        directive: { kind: "next", delayMs: null, note: null },
+        input: { draft: "body" },
+        output: { publishedUrl: "https://example.com/lisbon" },
         state: { id: "a1", count: 3 },
         patches: [],
         metrics: { durationMs: 50 },
@@ -99,6 +116,7 @@ describe("core/reducer", () => {
       TS
     )
     expect(r3.machine.status).toBe("completed")
+    expect(r3.machine.finalOutput).toEqual({ publishedUrl: "https://example.com/lisbon" })
     expect(r3.action).toEqual({ kind: "halt" })
     expect(r3.machine.metrics).toEqual({
       durationMs: 400,
@@ -107,10 +125,10 @@ describe("core/reducer", () => {
     })
   })
 
-  it("handles waitFor -> signal_received with distinct waitEpoch stepKey and clears signalData on next hop", async () => {
+  it("handles waitFor -> signal_received resuming into pipe with preserved input/output across chained waits", async () => {
     const wf = makeWorkflow()
     const init = await validateInitialState(State, { id: "a1" })
-    const machine = createInitialMachineState(wf, init, { startAt: "review" })
+    const machine = createInitialMachineState(wf, init, { startAt: "review", input: { draftId: "d1" } })
     const firstKey = buildStepKey({
       stepId: "review",
       visit: machine.visit,
@@ -120,11 +138,12 @@ describe("core/reducer", () => {
       execEpoch: machine.execEpoch,
     })
 
-    const waited = reduceStepOutcome(
+    const waited1 = reduceStepOutcome(
       wf,
       machine,
       {
         kind: "directive",
+        phase: "run",
         directive: {
           kind: "wait",
           signal: "editor_decision",
@@ -132,50 +151,414 @@ describe("core/reducer", () => {
           timeoutMs: 60_000,
           onTimeout: "fail",
         },
+        input: { draftId: "d1" },
+        output: { summary: "computed-once" },
         state: { id: "a1", count: 0 },
         patches: [],
         metrics: null,
       },
       TS
     )
-    expect(waited.machine.status).toBe("waiting")
-    expect(waited.machine.waitEpoch).toBe(1)
-    expect(waited.action.kind).toBe("wait_signal")
+    expect(waited1.machine.status).toBe("waiting")
+    expect(waited1.machine.waitEpoch).toBe(1)
+    expect(waited1.machine.resumePhase).toBe("pipe")
+    expect(waited1.machine.activeInput).toEqual({ draftId: "d1" })
+    expect(waited1.machine.parkedOutput).toEqual({ summary: "computed-once" })
+    expect(waited1.action.kind).toBe("wait_signal")
 
-    const resumed = reduceSignalReceived(
+    const resumed1 = reduceSignalReceived(
       wf,
-      waited.machine,
+      waited1.machine,
       {
         name: "editor_decision",
-        data: { approved: true },
-        nextState: waited.machine.state,
+        data: { needsLegal: true },
+        nextState: waited1.machine.state,
         patches: null,
       },
       TS
     )
-    expect(resumed.machine.status).toBe("running")
-    expect(resumed.machine.signalData).toEqual({ approved: true })
-    expect(resumed.machine.signalName).toBe("editor_decision")
-    expect(resumed.action.kind).toBe("execute_step")
-    if (resumed.action.kind === "execute_step") {
-      expect(resumed.action.stepKey).not.toBe(firstKey)
-      expect(resumed.action.stepKey).toContain(":w1:")
+    expect(resumed1.machine.status).toBe("running")
+    expect(resumed1.machine.resumePhase).toBe("pipe")
+    expect(resumed1.machine.activeInput).toEqual({ draftId: "d1" })
+    expect(resumed1.machine.parkedOutput).toEqual({ summary: "computed-once" })
+    expect(resumed1.machine.signalData).toEqual({ needsLegal: true })
+    expect(resumed1.machine.signalName).toBe("editor_decision")
+    expect(resumed1.action.kind).toBe("execute_step")
+    if (resumed1.action.kind === "execute_step") {
+      expect(resumed1.action.stepKey).not.toBe(firstKey)
+      expect(resumed1.action.stepKey).toContain(":w1:")
     }
 
-    const nextRes = reduceStepOutcome(
+    // Chained waitFor() from pipe keeps activeInput and parkedOutput intact
+    const waited2 = reduceStepOutcome(
       wf,
-      resumed.machine,
+      resumed1.machine,
       {
         kind: "directive",
-        directive: { kind: "goto", to: "write", note: "revise" },
+        phase: "pipe",
+        directive: { kind: "wait", signal: "legal_signoff", timeoutMs: 60_000, onTimeout: "fail" },
+        input: { draftId: "d1" },
+        output: { summary: "computed-once" },
         state: { id: "a1", count: 1 },
         patches: [],
         metrics: null,
       },
       TS
     )
+    expect(waited2.machine.waitEpoch).toBe(2)
+    expect(waited2.machine.resumePhase).toBe("pipe")
+    expect(waited2.machine.parkedOutput).toEqual({ summary: "computed-once" })
+
+    const resumed2 = reduceSignalReceived(
+      wf,
+      waited2.machine,
+      { name: "legal_signoff", data: { approved: true }, nextState: waited2.machine.state, patches: null },
+      TS
+    )
+    expect(resumed2.machine.resumePhase).toBe("pipe")
+    expect(resumed2.machine.parkedOutput).toEqual({ summary: "computed-once" })
+
+    // Next hop clears signalData, signalName, parkedOutput and switches back to phase "run"
+    const nextRes = reduceStepOutcome(
+      wf,
+      resumed2.machine,
+      {
+        kind: "directive",
+        phase: "pipe",
+        directive: { kind: "goto", to: "write", hasInput: true, input: { revision: 2 }, delayMs: null, note: "revise" },
+        input: { draftId: "d1" },
+        output: { summary: "computed-once" },
+        state: { id: "a1", count: 2 },
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(nextRes.machine.resumePhase).toBe("run")
+    expect(nextRes.machine.parkedOutput).toBeUndefined()
+    expect(nextRes.machine.activeInput).toEqual({ revision: 2 })
     expect(nextRes.machine.signalData).toBeUndefined()
     expect(nextRes.machine.signalName).toBeNull()
+  })
+
+  it("handles unified delayMs on next (including last-step pendingCompletion), goto, and retry", async () => {
+    const wf = makeWorkflow()
+    const init = await validateInitialState(State, { id: "a1" })
+    const mWrite = createInitialMachineState(wf, init, { startAt: "write", input: { seed: 1 } })
+
+    // Delayed next -> parks in sleeping with target step already staged
+    const delayedNext = reduceStepOutcome(
+      wf,
+      mWrite,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "next", delayMs: 5_000, note: "cool down" },
+        input: { seed: 1 },
+        output: { draft: "v1" },
+        state: { id: "a1", count: 1 },
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(delayedNext.machine.status).toBe("sleeping")
+    expect(delayedNext.machine.currentStep).toBe("review")
+    expect(delayedNext.machine.activeInput).toEqual({ draft: "v1" })
+    expect(delayedNext.action).toMatchObject({ kind: "sleep", reason: "next", durationMs: 5_000 })
+    const afterNextSleep = reduceSleepCompleted(wf, delayedNext.machine, "next", TS)
+    expect(afterNextSleep.machine.status).toBe("running")
+    expect(afterNextSleep.machine.currentStep).toBe("review")
+    expect(afterNextSleep.action.kind).toBe("execute_step")
+
+    // Last-step next with delayMs > 0 -> pendingCompletion until sleep completes
+    const lastStepDelayed = reduceStepOutcome(
+      wf,
+      afterNextSleep.machine,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "next", delayMs: 3_000, note: "delayed finish" },
+        input: { draft: "v1" },
+        output: { published: true },
+        state: { id: "a1", count: 2 },
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(lastStepDelayed.machine.status).toBe("sleeping")
+    expect(lastStepDelayed.machine.pendingCompletion).toBe(true)
+    expect(lastStepDelayed.machine.finalOutput).toEqual({ published: true })
+    expect(lastStepDelayed.action).toMatchObject({ kind: "sleep", reason: "next", durationMs: 3_000 })
+    const completedAfterSleep = reduceSleepCompleted(wf, lastStepDelayed.machine, "next", TS)
+    expect(completedAfterSleep.machine.status).toBe("completed")
+    expect(completedAfterSleep.machine.pendingCompletion).toBe(false)
+    expect(completedAfterSleep.machine.finalOutput).toEqual({ published: true })
+    expect(completedAfterSleep.action).toEqual({ kind: "halt" })
+
+    // Delayed goto -> parks in sleeping and wakes on target step with explicit input
+    const delayedGoto = reduceStepOutcome(
+      wf,
+      mWrite,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "goto", to: "research", hasInput: true, input: { query: "q2" }, delayMs: 1_500, note: null },
+        input: { seed: 1 },
+        output: { partial: true },
+        state: { id: "a1", count: 1 },
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(delayedGoto.machine.status).toBe("sleeping")
+    expect(delayedGoto.machine.currentStep).toBe("research")
+    expect(delayedGoto.machine.activeInput).toEqual({ query: "q2" })
+    expect(delayedGoto.action).toMatchObject({ kind: "sleep", reason: "goto", durationMs: 1_500 })
+    expect(reduceSleepCompleted(wf, delayedGoto.machine, "goto", TS).action.kind).toBe("execute_step")
+
+    // Delayed retry -> preserves or overrides input, sets resumePhase "run"
+    const delayedRetryPreserved = reduceStepOutcome(
+      wf,
+      mWrite,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "retry", hasInput: false, note: "cool down", delayMs: 2_000 },
+        input: { seed: 1 },
+        output: { attempt1: true },
+        state: { id: "a1", count: 1 },
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(delayedRetryPreserved.machine.status).toBe("sleeping")
+    expect(delayedRetryPreserved.machine.attempt).toBe(2)
+    expect(delayedRetryPreserved.machine.resumePhase).toBe("run")
+    expect(delayedRetryPreserved.machine.activeInput).toEqual({ seed: 1 })
+    expect(delayedRetryPreserved.action).toMatchObject({ kind: "sleep", reason: "retry", durationMs: 2_000 })
+
+    const retryOverride = reduceStepOutcome(
+      wf,
+      mWrite,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "retry", hasInput: true, input: { seed: 99 }, note: "override", delayMs: null },
+        input: { seed: 1 },
+        output: { attempt1: true },
+        state: { id: "a1", count: 1 },
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(retryOverride.machine.status).toBe("running")
+    expect(retryOverride.machine.attempt).toBe(2)
+    expect(retryOverride.machine.activeInput).toEqual({ seed: 99 })
+    expect(retryOverride.machine.parkedOutput).toBeUndefined()
+  })
+
+  it("handles done() setting finalOutput and fail() committing state patch, note, and failed history entry", async () => {
+    const wf = makeWorkflow()
+    const init = await validateInitialState(State, { id: "a1" })
+    const m0 = createInitialMachineState(wf, init, { startAt: "write", input: { seed: 5 } })
+
+    const doneRes = reduceStepOutcome(
+      wf,
+      m0,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "done", note: "early stop" },
+        input: { seed: 5 },
+        output: { finalVal: 99 },
+        state: { id: "a1", count: 9 },
+        patches: [{ op: "replace", path: ["count"], value: 9 }],
+        metrics: null,
+      },
+      TS
+    )
+    expect(doneRes.machine.status).toBe("completed")
+    expect(doneRes.machine.finalOutput).toEqual({ finalVal: 99 })
+    expect(doneRes.transition?.outcome).toBe("done")
+    expect(doneRes.transition?.note).toBe("early stop")
+
+    const failRes = reduceStepOutcome(
+      wf,
+      m0,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "fail", code: "policy_denied", message: "Blocked", note: "guardrail" },
+        input: { seed: 5 },
+        output: { rawScore: 3 },
+        state: { id: "a1", count: 7 },
+        patches: [{ op: "replace", path: ["count"], value: 7 }],
+        metrics: null,
+      },
+      TS
+    )
+    expect(failRes.machine.status).toBe("failed")
+    expect(failRes.machine.state).toEqual({ id: "a1", count: 7 })
+    expect(failRes.machine.finalOutput).toBeNull()
+    expect(failRes.machine.totalTransitions).toBe(1)
+    expect(failRes.machine.error).toEqual({
+      code: "policy_denied",
+      message: "Blocked",
+      stepId: "write",
+      retryable: false,
+    })
+    expect(failRes.transition).toMatchObject({
+      outcome: "fail",
+      note: "guardrail",
+      patches: [{ op: "replace", path: ["count"], value: 7 }],
+    })
+    expect(failRes.action).toEqual({ kind: "halt" })
+    expect(failRes.machine.history).toHaveLength(1)
+    expect(failRes.machine.history[0]).toMatchObject({
+      ok: false,
+      status: "failed",
+      stepId: "write",
+      input: { seed: 5 },
+      output: undefined,
+      error: { code: "policy_denied", message: "Blocked" },
+    })
+  })
+
+  it("maintains minimal history ledger (last/all by ref, id, or omitted) and replays last step input on bare goto()", async () => {
+    const step = defineStep<z.infer<typeof State>>()
+    const sResearch = step({
+      id: "research",
+      input: z.object({ q: z.string() }),
+      output: z.object({ facts: z.number() }),
+      run: ({ input }) => ({ facts: input.q.length }),
+    })
+    const sWrite = step({
+      id: "write",
+      input: z.object({ facts: z.number() }),
+      output: z.object({ words: z.number() }),
+      run: ({ input }) => ({ words: input.facts * 10 }),
+    })
+    const sReview = step({
+      id: "review",
+      pipe: ({ goto }) => goto("research"),
+    })
+    const wf = defineWorkflow({ id: "hist-wf", state: State, steps: [sResearch, sWrite, sReview] })
+    const init = await validateInitialState(State, { id: "a1" })
+    const m0 = createInitialMachineState(wf, init, { input: { q: "metro" } })
+
+    const m1 = reduceStepOutcome(
+      wf,
+      m0,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "next", delayMs: null, note: null },
+        input: { q: "metro" },
+        output: { facts: 5 },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    ).machine
+
+    const m2 = reduceStepOutcome(
+      wf,
+      m1,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "retry", hasInput: true, input: { facts: 8 }, delayMs: null, note: null },
+        input: { facts: 5 },
+        output: { words: 50 },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    ).machine
+
+    const m3 = reduceStepOutcome(
+      wf,
+      m2,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "next", delayMs: null, note: null },
+        input: { facts: 8 },
+        output: { words: 80 },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    ).machine
+
+    const hist = createStepHistory(m3.history)
+    expect(hist.all()).toHaveLength(3)
+    expect(hist.all(sWrite)).toHaveLength(2)
+    expect(hist.all("write")).toHaveLength(2)
+    expect(hist.last()?.stepId).toBe("write")
+    const lastResearch = hist.last(sResearch)
+    expect(lastResearch?.ok).toBe(true)
+    if (lastResearch?.ok) {
+      expect(lastResearch.input).toEqual({ q: "metro" })
+      expect(lastResearch.output).toEqual({ facts: 5 })
+    }
+    const lastWriteById = hist.last("write")
+    expect(lastWriteById?.ok).toBe(true)
+    if (lastWriteById?.ok) {
+      expect(lastWriteById.attempt).toBe(2)
+      expect(lastWriteById.input).toEqual({ facts: 8 })
+      expect(lastWriteById.output).toEqual({ words: 80 })
+    }
+    expect(hist.last(sReview)).toBeUndefined()
+    expect(lookupLastStepInput(m3.history, "research")).toEqual({ q: "metro" })
+    expect(lookupLastStepInput(m3.history, "review")).toBeUndefined()
+
+    // Bare goto("research") replays research's last input from history
+    const m4 = reduceStepOutcome(
+      wf,
+      m3,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "goto", to: "research", hasInput: false, delayMs: null, note: null },
+        input: { words: 80 },
+        output: undefined,
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    ).machine
+    expect(m4.currentStep).toBe("research")
+    expect(m4.activeInput).toEqual({ q: "metro" })
+
+    // Bare goto to a step that never ran sets activeInput to undefined (triggering step_input_missing on entry)
+    const mStartResearch = createInitialMachineState(wf, init, { startAt: "research", input: { q: "metro" } })
+    const jumpedUnseen = reduceStepOutcome(
+      wf,
+      mStartResearch,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "goto", to: "write", hasInput: false, delayMs: null, note: null },
+        input: { q: "metro" },
+        output: { facts: 5 },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    ).machine
+    expect(jumpedUnseen.currentStep).toBe("write")
+    expect(jumpedUnseen.activeInput).toBeUndefined()
   })
 
   it("enforces maxAttempts exhaustion with waitFor escalation and guarantees termination on cycle caps", async () => {
@@ -188,7 +571,8 @@ describe("core/reducer", () => {
       machine,
       {
         kind: "directive",
-        directive: { kind: "retry", note: "fix intro", delayMs: null },
+        phase: "run",
+        directive: { kind: "retry", hasInput: false, note: "fix intro", delayMs: null },
         state: { id: "a1", count: 1 },
         patches: [],
         metrics: null,
@@ -203,7 +587,8 @@ describe("core/reducer", () => {
       r1.machine,
       {
         kind: "directive",
-        directive: { kind: "retry", note: "still broken", delayMs: null },
+        phase: "run",
+        directive: { kind: "retry", hasInput: false, note: "still broken", delayMs: null },
         state: { id: "a1", count: 2 },
         patches: [],
         metrics: null,
@@ -222,7 +607,8 @@ describe("core/reducer", () => {
       mTight,
       {
         kind: "directive",
-        directive: { kind: "goto", to: "write", note: "loop" },
+        phase: "run",
+        directive: { kind: "goto", to: "write", hasInput: false, delayMs: null, note: "loop" },
         state: { id: "a1", count: 0 },
         patches: [],
         metrics: null,
@@ -235,7 +621,8 @@ describe("core/reducer", () => {
       cycled.machine,
       {
         kind: "directive",
-        directive: { kind: "goto", to: "review", note: "loop2" },
+        phase: "run",
+        directive: { kind: "goto", to: "review", hasInput: false, delayMs: null, note: "loop2" },
         state: { id: "a1", count: 1 },
         patches: [],
         metrics: null,
@@ -246,50 +633,10 @@ describe("core/reducer", () => {
     expect(overCap.machine.error?.code).toBe("cycle_limit_exceeded")
   })
 
-  it("handles sleep, delayed retry, infra_retry, done, shutdown_yield, and wait timeout policies", async () => {
+  it("handles infra_retry, shutdown_yield, and wait timeout policies", async () => {
     const wf = makeWorkflow()
     const init = await validateInitialState(State, { id: "a1" })
     const machine = createInitialMachineState(wf, init, { startAt: "write" })
-
-    const doneRes = reduceStepOutcome(
-      wf,
-      machine,
-      { kind: "directive", directive: { kind: "done" }, state: { id: "a1", count: 9 }, patches: [], metrics: null },
-      TS
-    )
-    expect(doneRes.machine.status).toBe("completed")
-
-    const slept = reduceStepOutcome(
-      wf,
-      machine,
-      {
-        kind: "directive",
-        directive: { kind: "sleep", durationMs: 5_000 },
-        state: { id: "a1", count: 1 },
-        patches: [],
-        metrics: null,
-      },
-      TS
-    )
-    expect(slept.machine.status).toBe("sleeping")
-    expect(slept.action.kind).toBe("sleep")
-    const afterSleep = reduceSleepCompleted(wf, slept.machine, "sleep", TS)
-    expect(afterSleep.machine.currentStep).toBe("review")
-
-    const delayedRetry = reduceStepOutcome(
-      wf,
-      machine,
-      {
-        kind: "directive",
-        directive: { kind: "retry", note: "cool down", delayMs: 2_000 },
-        state: { id: "a1", count: 1 },
-        patches: [],
-        metrics: null,
-      },
-      TS
-    )
-    expect(delayedRetry.machine.status).toBe("sleeping")
-    expect(delayedRetry.action.kind).toBe("sleep")
 
     const infraRetry = reduceStepOutcome(
       wf,
@@ -316,6 +663,7 @@ describe("core/reducer", () => {
       machine,
       {
         kind: "directive",
+        phase: "run",
         directive: { kind: "wait", signal: "editor", timeoutMs: 5_000, onTimeout: { goto: "review" } },
         state: { id: "a1", count: 0 },
         patches: [],
@@ -325,6 +673,7 @@ describe("core/reducer", () => {
     )
     const timedOutGoto = reduceWaitTimeout(wf, waitedGoto.machine, TS)
     expect(timedOutGoto.machine.currentStep).toBe("review")
+    expect(timedOutGoto.machine.resumePhase).toBe("run")
     expect(timedOutGoto.transition?.outcome).toBe("wait_timeout")
 
     const waitedFail = reduceStepOutcome(
@@ -332,6 +681,7 @@ describe("core/reducer", () => {
       machine,
       {
         kind: "directive",
+        phase: "run",
         directive: { kind: "wait", signal: "editor", timeoutMs: 5_000, onTimeout: "fail" },
         state: { id: "a1", count: 0 },
         patches: [],
@@ -369,8 +719,19 @@ describe("core/reducer", () => {
     )
     expect(buildWaitKey({ stepId: "phase:1", visit: 2, waitEpoch: 1 })).toBe("wait:phase%3A1:v2:w1")
     expect(
-      buildSleepKey({ reason: "sleep", stepId: "phase:1", visit: 1, attempt: 1, infraAttempt: 1, execEpoch: 0 })
-    ).toBe("sleep:sleep:phase%3A1:v1:a1:i1:e0")
+      buildSleepKey({ reason: "next", stepId: "phase:1", visit: 1, attempt: 1, infraAttempt: 1, execEpoch: 0 })
+    ).toBe("sleep:next:phase%3A1:v1:a1:i1:e0")
+    expect(
+      buildSleepKey({
+        reason: "goto",
+        stepId: "phase:1",
+        visit: 1,
+        attempt: 1,
+        waitEpoch: 2,
+        infraAttempt: 1,
+        execEpoch: 0,
+      })
+    ).toBe("sleep:goto:phase%3A1:v1:a1:w2:i1:e0")
 
     // Defensive clamping against negative or non-finite retry policy values.
     expect(computeRetryBackoffMs({ maximumAttempts: 3, maximumIntervalMs: -100 }, 1)).toBe(0)
@@ -391,7 +752,7 @@ describe("core/reducer", () => {
     const wf = defineWorkflow({
       id: "freeze-test",
       state: NestedState,
-      steps: ({ step }) => [step("a", { run: ({ next }) => next() }), step("b", { run: ({ next }) => next() })],
+      steps: ({ step }) => [step("a", { pipe: ({ next }) => next() }), step("b", { pipe: ({ next }) => next() })],
     })
     const init = await validateInitialState(NestedState, { id: "r1", nested: { items: [1] } })
     const m0 = createInitialMachineState(wf, init)
@@ -403,6 +764,7 @@ describe("core/reducer", () => {
       m0,
       {
         kind: "directive",
+        phase: "run",
         directive: { kind: "wait", signal: "go", timeoutMs: 5_000, onTimeout: "fail" },
         state: replayedStepState,
         patches: [],
@@ -438,11 +800,11 @@ describe("core/reducer", () => {
       id: "visits",
       state: State,
       steps: ({ step }) => [
-        step("a", { onExhausted: "fail", run: ({ next }) => next() }),
+        step("a", { onExhausted: "fail", pipe: ({ next }) => next() }),
         step("b", {
           maxVisits: 1,
           onExhausted: { waitFor: "  help  ", meta: { team: "ops" } },
-          run: ({ next }) => next(),
+          pipe: ({ next }) => next(),
         }),
       ],
     })
@@ -451,13 +813,27 @@ describe("core/reducer", () => {
     const m1 = reduceStepOutcome(
       wfWait,
       m0,
-      { kind: "directive", directive: { kind: "goto", to: "b", note: null }, state: init, patches: [], metrics: null },
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "goto", to: "b", hasInput: false, delayMs: null, note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
       TS
     ).machine // b: visit 1
     const m2 = reduceStepOutcome(
       wfWait,
       m1,
-      { kind: "directive", directive: { kind: "goto", to: "a", note: null }, state: init, patches: [], metrics: null },
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "goto", to: "a", hasInput: false, delayMs: null, note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
       TS
     ).machine // a: visit 2
 
@@ -465,7 +841,14 @@ describe("core/reducer", () => {
     const escalated = reduceStepOutcome(
       wfWait,
       m2,
-      { kind: "directive", directive: { kind: "goto", to: "b", note: null }, state: init, patches: [], metrics: null },
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "goto", to: "b", hasInput: false, delayMs: null, note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
       TS
     )
     expect(escalated.machine.status).toBe("waiting")
@@ -478,26 +861,47 @@ describe("core/reducer", () => {
       id: "visits",
       state: State,
       steps: ({ step }) => [
-        step("a", { onExhausted: { waitFor: "wrong_signal" }, run: ({ next }) => next() }),
-        step("b", { maxVisits: 1, onExhausted: "fail", run: ({ next }) => next() }),
+        step("a", { onExhausted: { waitFor: "wrong_signal" }, pipe: ({ next }) => next() }),
+        step("b", { maxVisits: 1, onExhausted: "fail", pipe: ({ next }) => next() }),
       ],
     })
     const f1 = reduceStepOutcome(
       wfFail,
       createInitialMachineState(wfFail, init),
-      { kind: "directive", directive: { kind: "goto", to: "b", note: null }, state: init, patches: [], metrics: null },
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "goto", to: "b", hasInput: false, delayMs: null, note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
       TS
     ).machine
     const f2 = reduceStepOutcome(
       wfFail,
       f1,
-      { kind: "directive", directive: { kind: "goto", to: "a", note: null }, state: init, patches: [], metrics: null },
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "goto", to: "a", hasInput: false, delayMs: null, note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
       TS
     ).machine
     const failed = reduceStepOutcome(
       wfFail,
       f2,
-      { kind: "directive", directive: { kind: "goto", to: "b", note: null }, state: init, patches: [], metrics: null },
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "goto", to: "b", hasInput: false, delayMs: null, note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
       TS
     )
     expect(failed.machine.status).toBe("failed")
@@ -513,6 +917,7 @@ describe("core/reducer", () => {
       m,
       {
         kind: "directive",
+        phase: "run",
         directive: { kind: "wait", signal: "go", timeoutMs: 5_000, onTimeout: { goto: "toString" as "review" } },
         state: init,
         patches: [],
@@ -539,15 +944,22 @@ describe("core/reducer", () => {
       id: "proto-names",
       state: State,
       steps: ({ step }) => [
-        step("start", { run: ({ next }) => next() }),
-        step("toString", { maxVisits: 1, run: ({ next }) => next() }),
+        step("start", { pipe: ({ next }) => next() }),
+        step("toString", { maxVisits: 1, pipe: ({ next }) => next() }),
       ],
     })
     const p0 = createInitialMachineState(protoWf, init)
     const p1 = reduceStepOutcome(
       protoWf,
       p0,
-      { kind: "directive", directive: { kind: "next" }, state: init, patches: [], metrics: null },
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "next", delayMs: null, note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
       TS
     ).machine
     expect(p1.currentStep).toBe("toString")
@@ -558,7 +970,8 @@ describe("core/reducer", () => {
       p1,
       {
         kind: "directive",
-        directive: { kind: "goto", to: "toString", note: "again" },
+        phase: "run",
+        directive: { kind: "goto", to: "toString", hasInput: false, delayMs: null, note: "again" },
         state: init,
         patches: [],
         metrics: null,
@@ -579,6 +992,7 @@ describe("core/reducer", () => {
       m0,
       {
         kind: "directive",
+        phase: "run",
         directive: { kind: "wait", signal: "retry_write", timeoutMs: 5_000, onTimeout: "fail" },
         state: init,
         patches: [],
@@ -598,6 +1012,7 @@ describe("core/reducer", () => {
     expect(reentered.machine.visit).toBe(2)
     expect(reentered.machine.stepVisits.write).toBe(2)
     expect(reentered.machine.waitEpoch).toBe(0)
+    expect(reentered.machine.resumePhase).toBe("run")
     expect(reentered.machine.signalData).toEqual({ rev: 2 })
 
     const wait2 = reduceStepOutcome(
@@ -605,6 +1020,7 @@ describe("core/reducer", () => {
       reentered.machine,
       {
         kind: "directive",
+        phase: "run",
         directive: { kind: "wait", signal: "retry_write", timeoutMs: 5_000, onTimeout: "fail" },
         state: init,
         patches: [],
@@ -633,6 +1049,7 @@ describe("core/reducer", () => {
       m,
       {
         kind: "directive",
+        phase: "run",
         directive: { kind: "wait", signal: "go", timeoutMs: MAX_WAIT_TIMEOUT_MS + 1, onTimeout: "fail" },
         state: init,
         patches: [],
@@ -648,6 +1065,7 @@ describe("core/reducer", () => {
       m,
       {
         kind: "directive",
+        phase: "run",
         directive: {
           kind: "wait",
           signal: "go",
@@ -673,7 +1091,8 @@ describe("core/reducer", () => {
       createInitialMachineState(badExhaustedWf, init, { startAt: "write" }),
       {
         kind: "directive",
-        directive: { kind: "retry", note: null, delayMs: null },
+        phase: "run",
+        directive: { kind: "retry", hasInput: false, note: null, delayMs: null },
         state: init,
         patches: [],
         metrics: null,
@@ -690,13 +1109,15 @@ describe("core/reducer", () => {
     const initial = createInitialMachineState(wf, init, { startAt: "write" })
     expect(initial.timedOutSignal).toBeNull()
 
-    // 1) onTimeout: "retry" sets timedOutSignal on same-step re-entry and clears signalName/signalData.
+    // 1) onTimeout: "retry" sets timedOutSignal, resumes into pipe, preserves parkedOutput, and clears signalName/signalData.
     const waitedRetry = reduceStepOutcome(
       wf,
       initial,
       {
         kind: "directive",
+        phase: "run",
         directive: { kind: "wait", signal: "editor_decision", timeoutMs: 5_000, onTimeout: "retry" },
+        output: { draft: "keep-me" },
         state: init,
         patches: [],
         metrics: null,
@@ -708,6 +1129,8 @@ describe("core/reducer", () => {
     const timedOutRetry = reduceWaitTimeout(wf, waitedRetry.machine, TS)
     expect(timedOutRetry.machine.status).toBe("running")
     expect(timedOutRetry.machine.currentStep).toBe("write")
+    expect(timedOutRetry.machine.resumePhase).toBe("pipe")
+    expect(timedOutRetry.machine.parkedOutput).toEqual({ draft: "keep-me" })
     expect(timedOutRetry.machine.timedOutSignal).toBe("editor_decision")
     expect(timedOutRetry.machine.signalName).toBeNull()
     expect(timedOutRetry.machine.signalData).toBeUndefined()
@@ -734,11 +1157,18 @@ describe("core/reducer", () => {
     expect(yielded.machine.timedOutSignal).toBe("editor_decision")
     expect(reduceSleepCompleted(wf, yielded.machine, "shutdown", TS).machine.timedOutSignal).toBe("editor_decision")
 
-    // Cleared on normal hops: next, goto, semantic retry, wait, sleep, done.
+    // Cleared on normal hops: next, goto, semantic retry, delayed next, done, fail.
     const afterNext = reduceStepOutcome(
       wf,
       timedOutRetry.machine,
-      { kind: "directive", directive: { kind: "next" }, state: init, patches: [], metrics: null },
+      {
+        kind: "directive",
+        phase: "pipe",
+        directive: { kind: "next", delayMs: null, note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
       TS
     )
     expect(afterNext.machine.currentStep).toBe("review")
@@ -749,7 +1179,8 @@ describe("core/reducer", () => {
       timedOutRetry.machine,
       {
         kind: "directive",
-        directive: { kind: "goto", to: "research", note: null },
+        phase: "pipe",
+        directive: { kind: "goto", to: "research", hasInput: false, delayMs: null, note: null },
         state: init,
         patches: [],
         metrics: null,
@@ -763,7 +1194,8 @@ describe("core/reducer", () => {
       timedOutRetry.machine,
       {
         kind: "directive",
-        directive: { kind: "retry", note: null, delayMs: null },
+        phase: "pipe",
+        directive: { kind: "retry", hasInput: false, note: null, delayMs: null },
         state: init,
         patches: [],
         metrics: null,
@@ -772,18 +1204,32 @@ describe("core/reducer", () => {
     )
     expect(afterSemanticRetry.machine.timedOutSignal).toBeNull()
 
-    const afterSleep = reduceStepOutcome(
+    const afterDelayedNext = reduceStepOutcome(
       wf,
       timedOutRetry.machine,
-      { kind: "directive", directive: { kind: "sleep", durationMs: 100 }, state: init, patches: [], metrics: null },
+      {
+        kind: "directive",
+        phase: "pipe",
+        directive: { kind: "next", delayMs: 100, note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
       TS
     )
-    expect(afterSleep.machine.timedOutSignal).toBeNull()
+    expect(afterDelayedNext.machine.timedOutSignal).toBeNull()
 
     const afterDone = reduceStepOutcome(
       wf,
       timedOutRetry.machine,
-      { kind: "directive", directive: { kind: "done" }, state: init, patches: [], metrics: null },
+      {
+        kind: "directive",
+        phase: "pipe",
+        directive: { kind: "done", note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
       TS
     )
     expect(afterDone.machine.timedOutSignal).toBeNull()
@@ -794,6 +1240,7 @@ describe("core/reducer", () => {
       timedOutRetry.machine,
       {
         kind: "directive",
+        phase: "pipe",
         directive: { kind: "wait", signal: "editor_decision", timeoutMs: 5_000, onTimeout: "fail" },
         state: init,
         patches: [],
@@ -827,6 +1274,7 @@ describe("core/reducer", () => {
       initial,
       {
         kind: "directive",
+        phase: "run",
         directive: { kind: "wait", signal: "approval", timeoutMs: 5_000, onTimeout: { goto: "review" } },
         state: init,
         patches: [],
@@ -844,7 +1292,8 @@ describe("core/reducer", () => {
       timedOutGoto.machine,
       {
         kind: "directive",
-        directive: { kind: "goto", to: "research", note: null },
+        phase: "run",
+        directive: { kind: "goto", to: "research", hasInput: false, delayMs: null, note: null },
         state: init,
         patches: [],
         metrics: null,
@@ -859,6 +1308,7 @@ describe("core/reducer", () => {
       initial,
       {
         kind: "directive",
+        phase: "run",
         directive: { kind: "wait", signal: "approval", timeoutMs: 5_000, onTimeout: "fail" },
         state: init,
         patches: [],
@@ -869,5 +1319,70 @@ describe("core/reducer", () => {
     const timedOutFail = reduceWaitTimeout(wf, waitedFail.machine, TS)
     expect(timedOutFail.machine.status).toBe("failed")
     expect(timedOutFail.machine.timedOutSignal).toBeNull()
+  })
+
+  it("sets resumePhase safely on maxVisits onExhausted.waitFor for run-only vs pipe steps", async () => {
+    const wfRunOnly = defineWorkflow({
+      id: "exhaust-run-only",
+      state: State,
+      steps: ({ step }) => [
+        step("a", { run: () => ({ a: 1 }) }),
+        step("b", { maxVisits: 1, onExhausted: { waitFor: "help" }, pipe: ({ goto }) => goto("a") }),
+      ],
+    })
+    const init = await validateInitialState(State, { id: "a1" })
+    const m0 = createInitialMachineState(wfRunOnly, init)
+    const m1 = reduceStepOutcome(
+      wfRunOnly,
+      m0,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "next", delayMs: null, note: null },
+        output: { a: 1 },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    ).machine
+    const m2 = reduceStepOutcome(
+      wfRunOnly,
+      m1,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "goto", to: "a", hasInput: false, delayMs: null, note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    ).machine
+    // a (run-only) -> next -> b exceeds b.maxVisits(1), parks on a with resumePhase "run" and parkedOutput { a: 1 }
+    const parked = reduceStepOutcome(
+      wfRunOnly,
+      m2,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "next", delayMs: null, note: null },
+        output: { a: 2 },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    ).machine
+    expect(parked.status).toBe("waiting")
+    expect(parked.resumePhase).toBe("run")
+    expect(parked.parkedOutput).toEqual({ a: 2 })
+    const resumed = reduceSignalReceived(
+      wfRunOnly,
+      parked,
+      { name: "help", data: null, nextState: init, patches: null },
+      TS
+    ).machine
+    expect(resumed.resumePhase).toBe("run")
   })
 })

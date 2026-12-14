@@ -91,7 +91,7 @@ describePostgres("PostgreSQL multi-node", () => {
       defineWorkflow({
         id: "boot",
         state: JobState,
-        steps: ({ step }) => [step("only", { run: ({ next }) => next() })],
+        steps: ({ step }) => [step("only", { run: () => {} })],
       }),
     ]
     const shared = database("boot")
@@ -118,11 +118,10 @@ describePostgres("PostgreSQL multi-node", () => {
         steps: [
           step({
             id: "work",
-            run: async ({ ctx, externalKey, next }) => {
+            run: async ({ ctx, externalKey }) => {
               executions.push(`${ctx.node}:${externalKey}`)
               // Long enough for both nodes to be claiming at the same time.
               await new Promise(resolve => setTimeout(resolve, 60))
-              return next()
             },
           }),
         ],
@@ -154,7 +153,7 @@ describePostgres("PostgreSQL multi-node", () => {
         steps: [
           step({
             id: "work",
-            run: async ({ signal, next }) => {
+            run: async ({ signal }) => {
               started.resolve()
               try {
                 await rejectOnAbort(signal)
@@ -162,7 +161,6 @@ describePostgres("PostgreSQL multi-node", () => {
                 // The abort rejects the step, so this is the only place its moment can be recorded.
                 abortedAt = Date.now()
               }
-              return next()
             },
           }),
         ],
@@ -196,14 +194,13 @@ describePostgres("PostgreSQL multi-node", () => {
       steps: [
         step({
           id: "work",
-          run: async ({ signal, next }) => {
+          run: async ({ signal }) => {
             started.resolve()
             try {
               await rejectOnAbort(signal)
             } finally {
               abortedAt = Date.now()
             }
-            return next()
           },
         }),
       ],
@@ -229,7 +226,9 @@ describePostgres("PostgreSQL multi-node", () => {
     }
   })
 
-  it("delivers a signal sent from one node to a run parked on another", async () => {
+  it("delivers a signal sent from one node to a run parked on another and resumes pipe-only without re-running run()", async () => {
+    let runCalls = 0
+    let pipeCalls = 0
     const step = defineStep<z.infer<typeof JobState>, { readonly node: string }>()
     const workflows = [
       defineWorkflow({
@@ -238,10 +237,17 @@ describePostgres("PostgreSQL multi-node", () => {
         steps: [
           step({
             id: "gate",
-            run: ({ waitFor, signalName, signalData, ctx, done }) =>
-              signalName === null
+            output: z.object({ preparedBy: z.string() }),
+            run: ({ ctx }) => {
+              runCalls += 1
+              return { preparedBy: ctx.node }
+            },
+            pipe: ({ waitFor, signalName, signalData, ctx, done }) => {
+              pipeCalls += 1
+              return signalName === undefined
                 ? waitFor("go")
-                : done({ i: (signalData as { i: number }).i + (ctx.node === "b" ? 100 : 0) }),
+                : done({ i: (signalData as { i: number }).i + (ctx.node === "b" ? 100 : 0) })
+            },
           }),
         ],
       }),
@@ -250,6 +256,8 @@ describePostgres("PostgreSQL multi-node", () => {
     const b = await start(shared, { workflows, ctx: () => ({ node: "b" }), worker: { concurrency: 1 } })
     const { run } = await b.client.trigger("gated", { state: {} })
     await waitForStatus(b.client, run.id, candidate => candidate.status === "waiting")
+    expect(runCalls).toBe(1)
+    expect(pipeCalls).toBe(1)
     const a = await start(shared, { workflows, ctx: () => ({ node: "a" }), worker: { concurrency: 1 } })
 
     const receipt = await a.client.signal(run.id, "go", { i: 41 })
@@ -257,9 +265,13 @@ describePostgres("PostgreSQL multi-node", () => {
     expect(receipt.delivered).toBe(true)
     // The step saw the payload, whichever node picks the woken run up: a woken run goes back in the queue,
     // so it may well be `a`, the node the signal came from. Only `b` adds its mark of 100.
+    // `run()` never executes a second time on wakeup, and its saved output `{ preparedBy: "b" }` is preserved.
     const finished = await a.client.waitForRun(run.id)
     expect(finished.status).toBe("completed")
+    expect(finished.output).toEqual({ preparedBy: "b" })
     expect([41, 141]).toContain(finished.state.i)
+    expect(runCalls).toBe(1)
+    expect(pipeCalls).toBe(2)
   })
 
   it("never runs two steps of one entity at the same time, across nodes", async () => {
@@ -276,14 +288,13 @@ describePostgres("PostgreSQL multi-node", () => {
         steps: [
           step({
             id: "work",
-            run: async ({ state, ctx, next }) => {
+            run: async ({ state, ctx }) => {
               const running = (inFlight.get(state.site) ?? 0) + 1
               inFlight.set(state.site, running)
               peak = Math.max(peak, running)
               executions.push(ctx.node)
               await new Promise(resolve => setTimeout(resolve, 120))
               inFlight.set(state.site, running - 1)
-              return next()
             },
           }),
         ],
@@ -312,7 +323,7 @@ describePostgres("PostgreSQL multi-node", () => {
         state: JobState,
         steps: ({ step }) => [
           step("work", {
-            run: async ({ signal, next }) => {
+            run: async ({ signal }) => {
               started.resolve()
               try {
                 await rejectOnAbort(signal)
@@ -320,7 +331,6 @@ describePostgres("PostgreSQL multi-node", () => {
                 // The abort rejects the step, so this is the only place its moment can be recorded.
                 abortedAt = Date.now()
               }
-              return next()
             },
           }),
         ],
@@ -348,6 +358,7 @@ describePostgres("PostgreSQL multi-node", () => {
       by: z.string().default("anonymous"),
     })
     const ApprovalState = z.object({ summary: z.string().optional() })
+    const runCounts = new Map<string, number>()
     const workflows = [
       defineWorkflow({
         id: "cross-node-schema",
@@ -355,8 +366,13 @@ describePostgres("PostgreSQL multi-node", () => {
         signals: { approval: Approval },
         steps: ({ step }) => [
           step("gate", {
-            run: ({ waitFor, signalName, signalData, done }) => {
-              if (signalName === null) return waitFor("approval")
+            output: z.object({ ticket: z.string() }),
+            run: ({ runId }) => {
+              runCounts.set(runId, (runCounts.get(runId) ?? 0) + 1)
+              return { ticket: `t-${runId}` }
+            },
+            pipe: ({ waitFor, signalName, signalData, done }) => {
+              if (signalName === undefined) return waitFor("approval")
               const approval = signalData as { decision: string; by: string }
               return done({ summary: `${approval.decision} by ${approval.by}` })
             },
@@ -380,13 +396,19 @@ describePostgres("PostgreSQL multi-node", () => {
     await node2.client.signal(invalidRun.id, "approval", { decision: "not-a-decision" })
 
     const completed = await node2.client.waitForRun(validRun.id)
-    expect(completed).toMatchObject({ status: "completed", state: { summary: "approve by anonymous" } })
+    expect(completed).toMatchObject({
+      status: "completed",
+      state: { summary: "approve by anonymous" },
+      output: { ticket: `t-${validRun.id}` },
+    })
+    expect(runCounts.get(validRun.id)).toBe(1)
 
     const failed = await node2.client.waitForRun(invalidRun.id)
     expect(failed).toMatchObject({
       status: "failed",
       error: { code: "signal_validation_failed", stepId: "gate", retryable: false },
     })
+    expect(runCounts.get(invalidRun.id)).toBe(1)
   })
 
   it("emits workflow:cancel on the worker node when a remote client cancels an active run", async () => {
@@ -397,10 +419,9 @@ describePostgres("PostgreSQL multi-node", () => {
       state: JobState,
       steps: ({ step }) => [
         step("work", {
-          run: async ({ signal, next }) => {
+          run: async ({ signal }) => {
             started.resolve()
             await rejectOnAbort(signal)
-            return next()
           },
         }),
       ],
@@ -428,5 +449,41 @@ describePostgres("PostgreSQL multi-node", () => {
     } finally {
       await api.close()
     }
+  })
+
+  it("enforces uniqueExternalKey: 'active' across nodes and allows re-trigger after terminal completion", async () => {
+    const workflows = [
+      defineWorkflow({
+        id: "active-unique",
+        state: JobState,
+        steps: ({ step }) => [
+          step("gate", {
+            pipe: ({ waitFor, signalName, done }) => (signalName === undefined ? waitFor("release") : done({ i: 1 })),
+          }),
+        ],
+      }),
+    ]
+    const shared = database("activekey")
+    const a = await start(shared, { workflows, uniqueExternalKey: "active", worker: { concurrency: 1 } })
+    const b = await start(shared, { workflows, uniqueExternalKey: "active", worker: { concurrency: 1 } })
+
+    const first = await b.client.trigger("active-unique", { externalKey: "order-active-1" })
+    expect(first.created).toBe(true)
+    await waitForStatus(a.client, first.run.id, candidate => candidate.status === "waiting")
+
+    const conflict = await a.client
+      .trigger("active-unique", { externalKey: "order-active-1" })
+      .catch((error: unknown) => error)
+    expect(conflict).toMatchObject({ name: "PipeError", code: "external_key_conflict", status: 409 })
+
+    await a.client.signal(first.run.id, "release", {})
+    expect((await a.client.waitForRun(first.run.id)).status).toBe("completed")
+
+    // After terminal completion, re-triggering with the same externalKey succeeds on either node.
+    const second = await a.client.trigger("active-unique", { externalKey: "order-active-1" })
+    expect(second.created).toBe(true)
+    expect(second.run.id).not.toBe(first.run.id)
+    await b.client.signal(second.run.id, "release", {})
+    expect((await b.client.waitForRun(second.run.id)).status).toBe("completed")
   })
 })

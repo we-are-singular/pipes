@@ -1,6 +1,12 @@
 import { createMemoryLogger, LoggerClass } from "@we-are-singular/logger"
 import { describe, expect, it, vi } from "vitest"
-import { createPipeHooks, emitHook, PIPE_HOOK_NAMES, type PipeHookRegistry } from "../../../src/runtime/hooks.js"
+import {
+  createPipeHooks,
+  emitHook,
+  PIPE_HOOK_NAMES,
+  runEventOf,
+  type PipeHookRegistry,
+} from "../../../src/runtime/hooks.js"
 import { createStepLogger, flushLogger, resolveLogger, toEngineLogger } from "../../../src/runtime/logger.js"
 
 function capturingLogger() {
@@ -13,7 +19,7 @@ describe("runtime/hooks", () => {
     const hooks = createPipeHooks()
     const order: string[] = []
     hooks.hook("step:before", event => {
-      order.push(`before:${event.stepId}`)
+      order.push(`before:${event.workflowId}:${event.externalKey}:${event.stepId}`)
     })
     hooks.hook("step:after", event => {
       order.push(`after:${event.stepId}`)
@@ -21,6 +27,8 @@ describe("runtime/hooks", () => {
 
     await emitHook(hooks, capturingLogger().logger, "step:before", {
       runId: "run-1",
+      workflowId: "wf-1",
+      externalKey: "ext-1",
       stepId: "write",
       stepKey: "step:write:v1:a1:w0:i1:e0",
       visit: 1,
@@ -28,7 +36,7 @@ describe("runtime/hooks", () => {
       infraAttempt: 1,
     })
 
-    expect(order).toEqual(["before:write"])
+    expect(order).toEqual(["before:wf-1:ext-1:write"])
   })
 
   it("seeds handlers from a partial config and supports unregistering", async () => {
@@ -64,6 +72,8 @@ describe("runtime/hooks", () => {
       status: "running",
       currentStep: "a",
       state: {},
+      input: { seed: 1 },
+      output: null,
       waiting: null,
       error: null,
       metrics: { durationMs: 0, stepCount: 0, counters: {} },
@@ -88,6 +98,8 @@ describe("runtime/hooks", () => {
     await expect(
       emitHook(hooks, logger, "step:error", {
         runId: "run-1",
+        workflowId: "wf-1",
+        externalKey: null,
         stepId: "a",
         stepKey: "step:a:v1:a1:w0:i1:e0",
         visit: 1,
@@ -112,7 +124,13 @@ describe("runtime/hooks", () => {
       throw new Error("async failure")
     })
 
-    await emitHook(hooks, logger, "wait:timeout", { runId: "run-1", signal: "approval", stepId: "a" })
+    await emitHook(hooks, logger, "wait:timeout", {
+      runId: "run-1",
+      workflowId: "wf-1",
+      externalKey: "ext-9",
+      signal: "approval",
+      stepId: "a",
+    })
 
     expect(warn).toHaveBeenCalledWith("Lifecycle hook failed", { hook: "wait:timeout", error: "async failure" })
   })
@@ -129,8 +147,65 @@ describe("runtime/hooks", () => {
     }
 
     await expect(
-      emitHook(hooks, capturingLogger().logger, "wait:parked", { runId: "run-1", waiting })
+      emitHook(hooks, capturingLogger().logger, "wait:parked", {
+        runId: "run-1",
+        workflowId: "wf-1",
+        externalKey: "ext-1",
+        waiting,
+      })
     ).resolves.toBeUndefined()
+
+    const resolvedEvents: Array<{ workflowId: string; externalKey: string | null; signal: string; data: unknown }> = []
+    hooks.hook("wait:resolved", event => {
+      resolvedEvents.push({
+        workflowId: event.workflowId,
+        externalKey: event.externalKey,
+        signal: event.signal,
+        data: event.data,
+      })
+    })
+    await emitHook(hooks, capturingLogger().logger, "wait:resolved", {
+      runId: "run-1",
+      workflowId: "wf-1",
+      externalKey: "ext-1",
+      signal: "approval",
+      data: { ok: true },
+    })
+    expect(resolvedEvents).toEqual([
+      { workflowId: "wf-1", externalKey: "ext-1", signal: "approval", data: { ok: true } },
+    ])
+
+    const runEvent = runEventOf({
+      id: "run-42",
+      workflowId: "wf-1",
+      workflowVersion: "1",
+      externalKey: "ext-42",
+      retriedFromRunId: null,
+      entityKey: null,
+      idempotencyHash: null,
+      status: "completed",
+      currentStep: "finish",
+      state: { done: true },
+      input: { seed: 7 },
+      output: { total: 49 },
+      waiting: null,
+      error: null,
+      metrics: { durationMs: 12, stepCount: 2, counters: {} },
+      totalTransitions: 2,
+      stepVisits: { start: 1, finish: 1 },
+      transitionSeq: 3,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:01.000Z",
+      finishedAt: "2026-01-01T00:00:01.000Z",
+    })
+    expect(runEvent).toMatchObject({
+      runId: "run-42",
+      workflowId: "wf-1",
+      externalKey: "ext-42",
+      input: { seed: 7 },
+      output: { total: 49 },
+    })
   })
 
   it("exports unique PIPE_HOOK_NAMES that all register and fire cleanly on createPipeHooks", async () => {

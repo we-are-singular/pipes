@@ -5,7 +5,12 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it } from "vitest"
 import { PipeError } from "../../../src/core/errors.js"
-import { MIGRATIONS_TABLE, pipesMigrations, UNIQUE_EXTERNAL_KEY_INDEX } from "../../../src/runtime/stores/schema.js"
+import {
+  MIGRATIONS_TABLE,
+  pipesMigrations,
+  UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX,
+  UNIQUE_EXTERNAL_KEY_INDEX,
+} from "../../../src/runtime/stores/schema.js"
 import { SqlitePipeStore } from "../../../src/runtime/stores/sqlite.js"
 import type { PipeStore } from "../../../src/runtime/store.js"
 import { defineStoreConformanceSuite, type StoreHarness } from "./conformance.js"
@@ -75,7 +80,7 @@ describe("SqlitePipeStore", () => {
           "const db = new DatabaseSync(process.argv[1])",
           'db.exec("BEGIN IMMEDIATE")',
           'console.log("locked")',
-          'setTimeout(() => { db.exec("COMMIT"); db.close() }, 600)',
+          'setTimeout(() => { db.exec("COMMIT"); db.close() }, 200)',
         ].join("; "),
         path,
       ],
@@ -106,7 +111,7 @@ describe("SqlitePipeStore", () => {
       )
 
       expect(run.id).toBe("run-1")
-      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(400)
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(120)
     } finally {
       blocker.kill()
       await holder.close()
@@ -128,11 +133,12 @@ describe("SqlitePipeStore", () => {
     expect(inspector.prepare("SELECT version FROM pipes_migrations ORDER BY version").all()).toEqual([
       { version: 1 },
       { version: 2 },
+      { version: 3 },
     ])
     inspector.close()
   })
 
-  it("upgrades an existing v1 database cleanly to v2 without losing existing runs", async () => {
+  it("upgrades an existing v1 database cleanly through v2 to v3 without losing existing runs or step attempts", async () => {
     const path = newDatabaseFile()
     const seed = new DatabaseSync(path)
     seed.exec(`CREATE TABLE IF NOT EXISTS "${MIGRATIONS_TABLE}" ("version" INTEGER NOT NULL PRIMARY KEY)`)
@@ -153,6 +159,16 @@ describe("SqlitePipeStore", () => {
       .run()
     seed
       .prepare(
+        `INSERT INTO "pipes_step_attempts" ("namespace_id", "run_id", "step_key", "id", "step_id", "visit", "attempt",
+           "infra_attempt", "wait_epoch", "status", "directive", "output", "metrics", "error_code", "error_message",
+           "started_at", "finished_at", "created_at")
+         VALUES ('default', 'legacy-run', 'step:a:v1:a1:w0:i1:e0', 'attempt-legacy', 'a', 1, 1, 1, 0, 'succeeded',
+           'next', '{"legacy":true}', NULL, NULL, NULL,
+           '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:00.000Z')`
+      )
+      .run()
+    seed
+      .prepare(
         `INSERT INTO "pipes_signal_buffer" ("namespace_id", "id", "run_id", "signal_name", "payload", "patch",
            "goto_step", "note", "idempotency_key", "status", "consumed_by", "expires_at", "created_at", "delivered_at")
          VALUES
@@ -167,7 +183,27 @@ describe("SqlitePipeStore", () => {
     await upgraded.migrate()
     try {
       const legacy = await upgraded.getRun("legacy-run")
-      expect(legacy).toMatchObject({ id: "legacy-run", idempotencyHash: null, state: { n: 1 } })
+      expect(legacy).toMatchObject({
+        id: "legacy-run",
+        idempotencyHash: null,
+        state: { n: 1 },
+        input: null,
+        output: null,
+      })
+
+      // Legacy v1/v2 step attempts read cleanly with null `input` and null internal `outcome`.
+      const legacyAttempt = await upgraded.getStepAttempt("legacy-run", "step:a:v1:a1:w0:i1:e0")
+      expect(legacyAttempt).toMatchObject({
+        stepId: "a",
+        input: null,
+        output: { legacy: true },
+        status: "succeeded",
+      })
+      expect(await upgraded.getStepOutcome("legacy-run", "step:a:v1:a1:w0:i1:e0")).toEqual({
+        status: "succeeded",
+        outcome: null,
+        finishedAt: "2026-01-01T00:00:01.000Z",
+      })
 
       // Duplicate pre-v2 consumed_by rows are deduplicated deterministically, keeping the oldest delivered row.
       const replayed = await upgraded.consumeSignal({
@@ -180,20 +216,23 @@ describe("SqlitePipeStore", () => {
 
       const fresh = await upgraded.createRun(
         {
-          runId: "v2-run",
+          runId: "v3-run",
           workflowId: "wf",
           workflowVersion: "1",
           externalKey: null,
           retriedFromRunId: null,
           entityKey: null,
-          idempotencyKey: "v2-key",
+          idempotencyKey: "v3-key",
           idempotencyHash: "abc123",
           startStep: "a",
           state: { n: 2 },
+          input: { primer: "hello" },
         },
         { createdAt: "2026-01-01T00:00:01.000Z", note: null }
       )
       expect(fresh.idempotencyHash).toBe("abc123")
+      expect(fresh.input).toEqual({ primer: "hello" })
+      expect(fresh.output).toBeNull()
     } finally {
       await upgraded.close()
     }
@@ -202,12 +241,105 @@ describe("SqlitePipeStore", () => {
     expect(inspector.prepare("SELECT version FROM pipes_migrations ORDER BY version").all()).toEqual([
       { version: 1 },
       { version: 2 },
+      { version: 3 },
     ])
+    const runColumns = (inspector.prepare("PRAGMA table_info('pipes_runs')").all() as { name: string }[]).map(
+      col => col.name
+    )
+    expect(runColumns).toContain("input")
+    expect(runColumns).toContain("output")
+    const stepColumns = (inspector.prepare("PRAGMA table_info('pipes_step_attempts')").all() as { name: string }[]).map(
+      col => col.name
+    )
+    expect(stepColumns).toContain("input")
+    expect(stepColumns).toContain("outcome")
     expect(inspector.prepare("SELECT id, consumed_by FROM pipes_signal_buffer ORDER BY id").all()).toEqual([
       { id: "sig-1", consumed_by: "wait:a:v1:w1" },
       { id: "sig-2", consumed_by: null },
       { id: "sig-3", consumed_by: null },
     ])
+    inspector.close()
+  })
+
+  it("upgrades an existing v2 database to v3, preserving runs and step attempts while enabling v3 columns and active index", async () => {
+    const path = newDatabaseFile()
+    const seed = new DatabaseSync(path)
+    seed.exec(`CREATE TABLE IF NOT EXISTS "${MIGRATIONS_TABLE}" ("version" INTEGER NOT NULL PRIMARY KEY)`)
+    const migrations = pipesMigrations({ schemaPrefix: "", json: "TEXT", timestamp: "TEXT" })
+    for (const sql of migrations[0]!) seed.exec(sql)
+    for (const sql of migrations[1]!) seed.exec(sql)
+    seed.prepare(`INSERT INTO "${MIGRATIONS_TABLE}" ("version") VALUES (1), (2)`).run()
+    seed
+      .prepare(
+        `INSERT INTO "pipes_runs" ("namespace_id", "run_id", "workflow_id", "workflow_version", "external_key",
+           "retried_from_run_id", "entity_key", "idempotency_key", "idempotency_hash", "status", "current_step",
+           "state", "waiting", "error", "metrics", "step_visits", "total_transitions", "transition_seq",
+           "created_at", "updated_at", "started_at", "finished_at")
+         VALUES ('default', 'v2-run', 'wf', '1', 'ext-v2', NULL, NULL, NULL, NULL, 'completed', 'a', '{"n":5}',
+           NULL, NULL, '{"durationMs":0,"stepCount":1,"counters":{}}', '{"a":1}', 1, 1,
+           '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z')`
+      )
+      .run()
+    seed
+      .prepare(
+        `INSERT INTO "pipes_step_attempts" ("namespace_id", "run_id", "step_key", "id", "step_id", "visit", "attempt",
+           "infra_attempt", "wait_epoch", "status", "directive", "output", "metrics", "error_code", "error_message",
+           "started_at", "finished_at", "created_at")
+         VALUES ('default', 'v2-run', 'step:a:v1:a1:w0:i1:e0', 'attempt-v2', 'a', 1, 1, 1, 0, 'succeeded',
+           'next', '{"v2":true}', NULL, NULL, NULL,
+           '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:00.000Z')`
+      )
+      .run()
+    seed.close()
+
+    const upgraded = new SqlitePipeStore(path, { namespace: "default", uniqueExternalKey: "active" })
+    await upgraded.migrate()
+    try {
+      expect(await upgraded.getRun("v2-run")).toMatchObject({
+        id: "v2-run",
+        status: "completed",
+        state: { n: 5 },
+        input: null,
+        output: null,
+      })
+      expect(await upgraded.getStepAttempt("v2-run", "step:a:v1:a1:w0:i1:e0")).toMatchObject({
+        stepId: "a",
+        input: null,
+        output: { v2: true },
+      })
+
+      // Because v2-run is completed, active uniqueness allows a new active run with the same externalKey.
+      const next = await upgraded.createRun(
+        {
+          runId: "v3-after-v2",
+          workflowId: "wf",
+          workflowVersion: "1",
+          externalKey: "ext-v2",
+          retriedFromRunId: null,
+          entityKey: null,
+          idempotencyKey: null,
+          startStep: "a",
+          state: { n: 6 },
+          input: { ticket: 9 },
+        },
+        { createdAt: "2026-01-01T00:00:02.000Z", note: null }
+      )
+      expect(next.input).toEqual({ ticket: 9 })
+    } finally {
+      await upgraded.close()
+    }
+
+    const inspector = new DatabaseSync(path)
+    expect(inspector.prepare("SELECT version FROM pipes_migrations ORDER BY version").all()).toEqual([
+      { version: 1 },
+      { version: 2 },
+      { version: 3 },
+    ])
+    expect(
+      inspector
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+        .get(UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX)
+    ).toEqual({ name: UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX })
     inspector.close()
   })
 
@@ -259,6 +391,112 @@ describe("SqlitePipeStore", () => {
       )
     } finally {
       await strict.close()
+    }
+  })
+
+  it("creates, preserves, and scopes UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX per namespace, and fails migrate on duplicate active runs", async () => {
+    const path = newDatabaseFile()
+    const nsA = new SqlitePipeStore(path, { namespace: "tenant-a", uniqueExternalKey: "active" })
+    const nsB = new SqlitePipeStore(path, { namespace: "tenant-b", uniqueExternalKey: "active" })
+    await nsA.migrate()
+    await nsB.migrate()
+
+    // Same (workflowId, externalKey) in two different namespaces is permitted concurrently.
+    const runA = await nsA.createRun(
+      {
+        runId: "run-ns-a",
+        workflowId: "wf",
+        workflowVersion: "1",
+        externalKey: "shared-ext",
+        retriedFromRunId: null,
+        entityKey: null,
+        idempotencyKey: null,
+        startStep: "a",
+        state: {},
+      },
+      { createdAt: "2026-01-01T00:00:00.000Z", note: null }
+    )
+    const runB = await nsB.createRun(
+      {
+        runId: "run-ns-b",
+        workflowId: "wf",
+        workflowVersion: "1",
+        externalKey: "shared-ext",
+        retriedFromRunId: null,
+        entityKey: null,
+        idempotencyKey: null,
+        startStep: "a",
+        state: {},
+      },
+      { createdAt: "2026-01-01T00:00:00.000Z", note: null }
+    )
+    expect(runA.id).toBe("run-ns-a")
+    expect(runB.id).toBe("run-ns-b")
+    await nsA.close()
+    await nsB.close()
+
+    // Reopening with default uniqueExternalKey: false preserves the additive active index and still maps violations to external_key_conflict.
+    const defaultStore = new SqlitePipeStore(path, { namespace: "tenant-a" })
+    await defaultStore.migrate()
+    try {
+      await expect(
+        defaultStore.createRun(
+          {
+            runId: "run-ns-a-dup",
+            workflowId: "wf",
+            workflowVersion: "1",
+            externalKey: "shared-ext",
+            retriedFromRunId: null,
+            entityKey: null,
+            idempotencyKey: null,
+            startStep: "a",
+            state: {},
+          },
+          { createdAt: "2026-01-01T00:00:01.000Z", note: null }
+        )
+      ).rejects.toSatisfy(
+        (error: unknown) => error instanceof PipeError && error.code === "external_key_conflict" && error.status === 409
+      )
+    } finally {
+      await defaultStore.close()
+    }
+
+    const inspector = new DatabaseSync(path)
+    const activeIndex = inspector
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+      .get(UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX)
+    inspector.close()
+    expect(activeIndex).toEqual({ name: UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX })
+
+    // Enabling uniqueExternalKey: "active" on a DB with duplicate active runs fails with 409 external_key_conflict.
+    const conflictPath = newDatabaseFile()
+    const lax = new SqlitePipeStore(conflictPath, { namespace: "default", uniqueExternalKey: false })
+    await lax.migrate()
+    for (const runId of ["act-dup-1", "act-dup-2"]) {
+      await lax.createRun(
+        {
+          runId,
+          workflowId: "wf",
+          workflowVersion: "1",
+          externalKey: "active-shared",
+          retriedFromRunId: null,
+          entityKey: null,
+          idempotencyKey: null,
+          startStep: "a",
+          state: {},
+        },
+        { createdAt: "2026-01-01T00:00:00.000Z", note: null }
+      )
+    }
+    await lax.close()
+
+    const activeMode = new SqlitePipeStore(conflictPath, { namespace: "default", uniqueExternalKey: "active" })
+    try {
+      await expect(activeMode.migrate()).rejects.toSatisfy(
+        (error: unknown) => error instanceof PipeError && error.code === "external_key_conflict" && error.status === 409
+      )
+    } finally {
+      await activeMode.close()
     }
   })
 })

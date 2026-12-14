@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import type { MachineTransitionEvent } from "../../../src/core/reducer.js"
+import type { DurableStepOutcome } from "../../../src/core/types.js"
 import type {
   CommitTransitionParams,
   NewRun,
@@ -8,12 +9,13 @@ import type {
   RunProjection,
   StepFinalize,
   StepStart,
+  UniqueExternalKeyMode,
 } from "../../../src/runtime/store.js"
 
 export interface StoreHarness {
   readonly name: string
   /** Open a store. Every call must yield an isolated namespace so tests never observe each other's rows. */
-  open(options?: { readonly uniqueExternalKey?: boolean }): Promise<PipeStore>
+  open(options?: { readonly uniqueExternalKey?: UniqueExternalKeyMode }): Promise<PipeStore>
   close(): Promise<void>
 }
 
@@ -75,15 +77,21 @@ function stepStart(stepKey: string, expectedSeq: number): StepStart {
   }
 }
 
-const finalized = (stepKey: string, status: StepFinalize["status"]): StepFinalize => ({
+const finalized = (
+  stepKey: string,
+  status: StepFinalize["status"],
+  overrides: Partial<StepFinalize> = {}
+): StepFinalize => ({
   stepKey,
   status,
   directive: "next",
-  output: { kind: "directive" },
+  output: { result: "ok" },
+  outcome: null,
   metrics: null,
   errorCode: null,
   errorMessage: null,
   finishedAt: "2026-01-01T00:00:01.000Z",
+  ...overrides,
 })
 
 let counter = 0
@@ -236,6 +244,221 @@ export function defineStoreConformanceSuite(harness: StoreHarness): void {
           note: null,
         })
         expect(duplicate.id).not.toBe(original.id)
+      })
+
+      it("enforces uniqueExternalKey: 'active' across active statuses, allows re-trigger after terminal, and scopes per workflow", async () => {
+        await harness.close()
+        store = await harness.open({ uniqueExternalKey: "active" })
+
+        const activeRun = await store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), {
+          createdAt: createdAt(1),
+          note: null,
+        })
+
+        // Overlapping trigger while `pending` fails with 409 external_key_conflict.
+        const pendingConflict = await store
+          .createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), { createdAt: createdAt(2), note: null })
+          .catch((cause: unknown) => cause)
+        expect(pendingConflict).toMatchObject({ code: "external_key_conflict", status: 409 })
+
+        // Same externalKey on a different workflow is allowed concurrently.
+        const otherWorkflow = await store.createRun(newRun({ workflowId: "other-wf", externalKey: "job-1" }), {
+          createdAt: createdAt(2),
+          note: null,
+        })
+        expect(otherWorkflow.workflowId).toBe("other-wf")
+
+        // Null externalKey never conflicts.
+        const nullKeyA = await store.createRun(newRun({ workflowId: "wf", externalKey: null }), {
+          createdAt: createdAt(2),
+          note: null,
+        })
+        const nullKeyB = await store.createRun(newRun({ workflowId: "wf", externalKey: null }), {
+          createdAt: createdAt(2),
+          note: null,
+        })
+        expect(nullKeyA.id).not.toBe(nullKeyB.id)
+
+        // Still blocked while `running`.
+        await store.beginStep(activeRun.id, stepStart("step:a:v1:a1:w0:i1:e0", 0))
+        await expect(
+          store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), { createdAt: createdAt(3), note: null })
+        ).rejects.toMatchObject({ code: "external_key_conflict", status: 409 })
+
+        // Still blocked while `waiting`.
+        await store.commitTransition(commit(activeRun.id, 1, projection({ status: "waiting" })))
+        await expect(
+          store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), { createdAt: createdAt(4), note: null })
+        ).rejects.toMatchObject({ code: "external_key_conflict", status: 409 })
+
+        // Still blocked while `sleeping`.
+        await store.commitTransition(commit(activeRun.id, 2, projection({ status: "sleeping" })))
+        await expect(
+          store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), { createdAt: createdAt(5), note: null })
+        ).rejects.toMatchObject({ code: "external_key_conflict", status: 409 })
+
+        // Completing the run frees the key for a fresh run.
+        await store.commitTransition(commit(activeRun.id, 3, projection({ status: "completed", currentStep: null })))
+        const afterCompleted = await store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), {
+          createdAt: createdAt(6),
+          note: null,
+        })
+        expect(afterCompleted.id).not.toBe(activeRun.id)
+
+        // Failing the run also frees the key.
+        await store.failRun(
+          afterCompleted.id,
+          { code: "step_failed", message: "boom", stepId: "a", retryable: false },
+          createdAt(7)
+        )
+        const afterFailed = await store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), {
+          createdAt: createdAt(8),
+          note: null,
+        })
+        expect(afterFailed.id).not.toBe(afterCompleted.id)
+
+        // Canceling the run also frees the key.
+        await store.cancelRun(afterFailed.id, createdAt(9))
+        const afterCanceled = await store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), {
+          createdAt: createdAt(10),
+          note: null,
+        })
+        expect(afterCanceled.id).not.toBe(afterFailed.id)
+      })
+
+      it("persists run input/output, step input/clean output, and internal crash-adoption outcome separately", async () => {
+        const run = await store.createRun(newRun({ input: { orderId: "ord-1", amount: 99 }, state: { n: 0 } }), {
+          createdAt: createdAt(1),
+          note: null,
+        })
+        expect(run.input).toEqual({ orderId: "ord-1", amount: 99 })
+        expect(run.output).toBeNull()
+
+        const key = "step:a:v1:a1:w0:i1:e0"
+        await store.beginStep(run.id, {
+          ...stepStart(key, 0),
+          input: { orderId: "ord-1", amount: 99 },
+        })
+        expect(await store.getStepAttempt(run.id, key)).toMatchObject({
+          stepId: "a",
+          input: { orderId: "ord-1", amount: 99 },
+          output: null,
+        })
+        expect(await store.getStepOutcome(run.id, key)).toEqual({
+          status: "running",
+          outcome: null,
+          finishedAt: null,
+        })
+        expect(await store.getStepOutcome(run.id, "missing-step-key")).toBeNull()
+
+        const internalOutcome: DurableStepOutcome = {
+          kind: "directive",
+          phase: "run",
+          directive: { kind: "next", delayMs: 0, note: null },
+          input: { orderId: "ord-1", amount: 99 },
+          output: { receiptId: "rcpt-42", paid: true },
+          state: { n: 1 },
+          patches: [{ op: "replace", path: ["n"], value: 1 }],
+          metrics: { durationMs: 12, counters: {} },
+        }
+
+        // Non-terminal transition must NOT persist `finalOutput` onto `pipes_runs.output`.
+        await store.commitTransition({
+          ...commit(
+            run.id,
+            1,
+            projection({ status: "running", currentStep: "b", state: { n: 1 } }),
+            finalized(key, "succeeded", {
+              output: { receiptId: "rcpt-42", paid: true },
+              outcome: internalOutcome,
+              metrics: { durationMs: 12, counters: {} },
+            })
+          ),
+          finalOutput: { shouldNotPersistYet: true },
+        })
+
+        const midRun = await store.getRun(run.id)
+        expect(midRun?.input).toEqual({ orderId: "ord-1", amount: 99 })
+        expect(midRun?.output).toBeNull()
+
+        // StepAttemptRecord.output is strictly clean user output — never leaking DurableStepOutcome fields.
+        const attempt = await store.getStepAttempt(run.id, key)
+        expect(attempt?.input).toEqual({ orderId: "ord-1", amount: 99 })
+        expect(attempt?.output).toEqual({ receiptId: "rcpt-42", paid: true })
+        expect("outcome" in attempt!).toBe(false)
+        const attemptOutputObj = attempt!.output as Record<string, unknown>
+        expect("kind" in attemptOutputObj).toBe(false)
+        expect("directive" in attemptOutputObj).toBe(false)
+        expect("patches" in attemptOutputObj).toBe(false)
+        expect("state" in attemptOutputObj).toBe(false)
+
+        // listSteps also returns strictly clean step records.
+        const listedSteps = (await store.listSteps(run.id)).data
+        expect(listedSteps).toHaveLength(1)
+        expect(listedSteps[0]?.output).toEqual({ receiptId: "rcpt-42", paid: true })
+        expect("outcome" in listedSteps[0]!).toBe(false)
+
+        // Internal crash-adoption lookup returns the full DurableStepOutcome.
+        expect(await store.getStepOutcome(run.id, key)).toEqual({
+          status: "succeeded",
+          outcome: internalOutcome,
+          finishedAt: "2026-01-01T00:00:01.000Z",
+        })
+
+        // Terminal completion persists `finalOutput` onto `pipes_runs.output`.
+        await store.commitTransition({
+          ...commit(run.id, 2, projection({ status: "completed", currentStep: "b", state: { n: 2 } })),
+          finalOutput: { receiptId: "rcpt-42", total: 99 },
+          finishedAt: createdAt(5),
+        })
+
+        const completed = await store.getRun(run.id)
+        expect(completed?.input).toEqual({ orderId: "ord-1", amount: 99 })
+        expect(completed?.output).toEqual({ receiptId: "rcpt-42", total: 99 })
+        const listedRuns = (await store.listRuns({ workflowId: "wf" })).data
+        expect(listedRuns[0]).toMatchObject({
+          id: run.id,
+          input: { orderId: "ord-1", amount: 99 },
+          output: { receiptId: "rcpt-42", total: 99 },
+        })
+      })
+
+      it("looks up the latest persisted input per (runId, stepId) via getLastStepInput, including explicit null", async () => {
+        const run = await store.createRun(newRun(), { createdAt: createdAt(1), note: null })
+
+        // Never-run step (and missing run) report `{ found: false, input: undefined }`.
+        expect(await store.getLastStepInput(run.id, "a")).toEqual({ found: false, input: undefined })
+        expect(await store.getLastStepInput("missing-run", "a")).toEqual({ found: false, input: undefined })
+
+        await store.beginStep(run.id, {
+          ...stepStart("step:a:v1:a1:w0:i1:e0", 0),
+          stepId: "a",
+          visit: 1,
+          input: { version: 1 },
+          startedAt: createdAt(2),
+        })
+        expect(await store.getLastStepInput(run.id, "a")).toEqual({ found: true, input: { version: 1 } })
+        expect(await store.getLastStepInput(run.id, "b")).toEqual({ found: false, input: undefined })
+
+        // A second attempt of the same step supersedes the earlier input.
+        await store.beginStep(run.id, {
+          ...stepStart("step:a:v2:a1:w0:i1:e0", 0),
+          stepId: "a",
+          visit: 2,
+          input: { version: 2 },
+          startedAt: createdAt(3),
+        })
+        expect(await store.getLastStepInput(run.id, "a")).toEqual({ found: true, input: { version: 2 } })
+
+        // An explicit `null` input on the latest attempt is returned as `{ found: true, input: null }`.
+        await store.beginStep(run.id, {
+          ...stepStart("step:a:v3:a1:w0:i1:e0", 0),
+          stepId: "a",
+          visit: 3,
+          input: null,
+          startedAt: createdAt(4),
+        })
+        expect(await store.getLastStepInput(run.id, "a")).toEqual({ found: true, input: null })
       })
 
       it("flips a run to running when a step starts and records a running ledger row", async () => {
@@ -883,15 +1106,15 @@ export function defineStoreConformanceSuite(harness: StoreHarness): void {
       it("takes over an expired lease with a new fencing token that shuts the stale owner out", async () => {
         const owner = await store.createRun(newRun({ entityKey: "site-1" }), { createdAt: createdAt(1), note: null })
         const heir = await store.createRun(newRun({ entityKey: "site-1" }), { createdAt: createdAt(1), note: null })
-        await store.acquireRunLock({ runId: owner.id, leaseMs: 400 })
+        await store.acquireRunLock({ runId: owner.id, leaseMs: 150 })
 
         // Renewing before the lease lapses keeps rivals locked out past the original lease.
-        await sleep(80)
-        expect(await store.renewRunLock({ runId: owner.id, fencingToken: 1, leaseMs: 500 })).toBe(true)
-        await sleep(120)
-        expect(await store.acquireRunLock({ runId: heir.id, leaseMs: 400 })).toEqual({ kind: "busy" })
+        await sleep(30)
+        expect(await store.renewRunLock({ runId: owner.id, fencingToken: 1, leaseMs: 180 })).toBe(true)
+        await sleep(50)
+        expect(await store.acquireRunLock({ runId: heir.id, leaseMs: 150 })).toEqual({ kind: "busy" })
 
-        await sleep(450)
+        await sleep(170)
         expect(await store.acquireRunLock({ runId: heir.id, leaseMs: 2_000 })).toEqual({
           kind: "granted",
           fencingToken: 2,

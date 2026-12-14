@@ -64,13 +64,17 @@ describe("MemoryPipeStore", () => {
         idempotencyKey: null,
         startStep: "a",
         state: { tags: ["x"] },
+        input: { items: ["a"] },
       },
       { createdAt: "2026-01-01T00:00:00.000Z", note: null }
     )
 
     ;(run.state.tags as string[]).push("mutated")
+    ;(run.input as { items: string[] }).items.push("mutated")
 
-    expect((await fresh.getRun("run-1"))?.state).toEqual({ tags: ["x"] })
+    const stored = await fresh.getRun("run-1")
+    expect(stored?.state).toEqual({ tags: ["x"] })
+    expect(stored?.input).toEqual({ items: ["a"] })
     await fresh.close()
   })
 

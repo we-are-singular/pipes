@@ -17,6 +17,8 @@ import {
   type PipeCtxInfo,
   type PipeServerCtxValue,
   type RegisteredAppCtx,
+  type RegisteredStepMeta,
+  type RegisteredWorkflowMeta,
 } from "../../src/index.js"
 import { isPipeContextDefinition } from "../../src/core/context.js"
 import { ContextLifecycle } from "../../src/runtime/driver/context-lifecycle.js"
@@ -130,8 +132,11 @@ describe("core/context & ContextLifecycle", () => {
     expectTypeOf<InferContext<typeof explicitPerStep>>().toEqualTypeOf<ExplicitDomainCtx>()
     expectTypeOf<InferContext<typeof explicitTwoTier>>().toEqualTypeOf<ExplicitDomainCtx>()
 
-    // Unaugmented PipeRegister defaults RegisteredAppCtx to Record<string, never>.
+    // Unaugmented PipeRegister defaults RegisteredAppCtx to Record<string, never>,
+    // and RegisteredWorkflowMeta / RegisteredStepMeta to Readonly<Record<string, unknown>>.
     expectTypeOf<RegisteredAppCtx>().toEqualTypeOf<Record<string, never>>()
+    expectTypeOf<RegisteredWorkflowMeta>().toEqualTypeOf<Readonly<Record<string, unknown>>>()
+    expectTypeOf<RegisteredStepMeta>().toEqualTypeOf<Readonly<Record<string, unknown>>>()
 
     expect(() => defineContext(null as unknown as Record<string, unknown>)).toThrow(PipeError)
     expect(() => defineContext("invalid" as unknown as Record<string, unknown>)).toThrow(
@@ -376,10 +381,8 @@ describe("core/context & ContextLifecycle", () => {
     const releaseStep = defineStep<z.infer<typeof ReleaseState>, ReleaseContext>()
     const prepareStep = releaseStep({
       id: "prepare",
-      run: async ({ ctx, next }) => {
-        const rows = await ctx.db.query(ctx.repo)
-        return next({ artifacts: [...rows] })
-      },
+      run: async ({ ctx }) => ctx.db.query(ctx.repo),
+      pipe: ({ output, next }) => next({ artifacts: [...output] }),
     })
     const releaseWorkflow = defineWorkflow({
       id: "release-pipeline",
@@ -546,6 +549,8 @@ describe("core/context & ContextLifecycle", () => {
       declare module "../../src/index.js" {
         interface PipeRegister {
           ctx: InferContext<typeof appCtx>
+          meta: { readonly team: string; readonly tier?: "p1" | "p2" }
+          stepMeta: { readonly phase: "ingest" | "publish"; readonly owner?: string }
         }
       }
 
@@ -554,20 +559,30 @@ describe("core/context & ContextLifecycle", () => {
 
       const s1 = step({
         id: "s1",
-        run: ({ ctx, next }) => {
+        meta: { phase: "ingest", owner: "platform" },
+        run: ({ ctx }) => {
           const t: string = ctx.tenant
           const a: boolean = ctx.aborted
-          return next({ out: \`\${t}:\${a}\` })
+          return \`\${t}:\${a}\`
         },
+        pipe: ({ output, next }) => next({ out: output }),
       })
 
-      export const wfA = defineWorkflow({ id: "wf-a", state: State, steps: [s1] })
+      export const wfA = defineWorkflow({
+        id: "wf-a",
+        state: State,
+        meta: { team: "editorial", tier: "p1" },
+        steps: [s1],
+      })
       export const wfB = defineWorkflow({
         id: "wf-b",
         state: State,
+        meta: { team: "growth" },
         steps: ({ step: inline }) => [
           inline("only", {
-            run: ({ ctx, done }) => done({ out: ctx.tenant }),
+            meta: { phase: "publish" },
+            run: ({ ctx }) => ctx.tenant,
+            pipe: ({ output, done }) => done({ out: output }),
           }),
         ],
       })
@@ -583,7 +598,32 @@ describe("core/context & ContextLifecycle", () => {
       }
       type WorkerServer = ReturnType<typeof createWorker>
       export const remoteClient = PipeClient.http<WorkerServer>({ baseUrl: "http://127.0.0.1:3000/v1" })
-      export const triggerPromise = remoteClient.trigger("wf-a", { state: {} })
+      export const triggerPromise = remoteClient.trigger("wf-a")
+
+      export async function verifyMetaFlow() {
+        const list = await remoteClient.listWorkflows()
+        const firstTeam: string | undefined = list[0]?.meta?.team
+        const firstTier: "p1" | "p2" | undefined = list[0]?.meta?.tier
+        const detail = await remoteClient.getWorkflow("wf-a")
+        const detailTeam: string | undefined = detail.meta?.team
+        const firstStepPhase: "ingest" | "publish" | undefined = detail.graph.steps[0]?.meta?.phase
+        return [firstTeam, firstTier, detailTeam, firstStepPhase]
+      }
+
+      export const badWfMeta = defineWorkflow({
+        id: "wf-bad-meta",
+        state: State,
+        // @ts-expect-error meta.team must be a string per augmented PipeRegister.meta
+        meta: { team: 42 },
+        steps: [s1],
+      })
+
+      export const badStepMeta = step({
+        id: "s-bad-meta",
+        // @ts-expect-error meta.phase must be "ingest" | "publish" per augmented PipeRegister.stepMeta
+        meta: { phase: "invalid-phase" },
+        run: () => {},
+      })
 
       // @ts-expect-error omitting ctx when PipeRegister defines non-empty ctx must fail compile-time check
       export const badServer = new PipeServer({ workflows: [wfA] })

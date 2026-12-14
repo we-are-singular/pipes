@@ -3,7 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, expect } from "vitest"
 import { z } from "zod"
-import { PipeError, type PipeRun } from "../../../src/index.js"
+import { PipeError, PipeServer, type PipeRun, type PipeServerOptions } from "../../../src/index.js"
 
 /** Workflow state used by most runtime tests: a counter plus a trace of every step execution. */
 export const CounterState = z.object({
@@ -61,12 +61,12 @@ export async function pollUntil<T>(
         `${waiting.subject} never satisfied the condition within ${timeoutMs}ms (${waiting.describe(value)}).`
       )
     }
-    await new Promise(resolve => setTimeout(resolve, waiting.intervalMs ?? 25))
+    await new Promise(resolve => setTimeout(resolve, waiting.intervalMs ?? 10))
   }
 }
 
 /** Poll until the run satisfies `predicate`, failing the test if it never does. */
-export function waitForStatus<TRun extends PipeRun<any, any> = PipeRun>(
+export function waitForStatus<TRun extends PipeRun<any, any, any, any> = PipeRun>(
   client: { getRun(runId: string): Promise<TRun> },
   runId: string,
   predicate: (run: TRun) => boolean,
@@ -76,8 +76,31 @@ export function waitForStatus<TRun extends PipeRun<any, any> = PipeRun>(
     subject: `Run ${runId}`,
     describe: run => `status "${run.status}", step "${String(run.currentStep)}"`,
     timeoutMs,
-    intervalMs: 20,
+    intervalMs: 10,
   })
+}
+
+/** Start a silent `PipeServer` (defaulting to in-memory SQLite) and resolve once it is running. */
+export async function startPipeServer(options: PipeServerOptions<any, any>): Promise<PipeServer<any, any>> {
+  const server = new PipeServer<any, any>({
+    logger: { level: "silent" },
+    ...options,
+  })
+  await server.start()
+  return server
+}
+
+/** Start a silent `PipeServer`, run `fn`, and guarantee `server.stop()` in `finally`. */
+export async function withPipeServer<T>(
+  options: PipeServerOptions<any, any>,
+  fn: (server: PipeServer<any, any>) => Promise<T>
+): Promise<T> {
+  const server = await startPipeServer(options)
+  try {
+    return await fn(server)
+  } finally {
+    await server.stop()
+  }
 }
 
 /** Resolve a promise the test can settle by hand. */

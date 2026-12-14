@@ -11,6 +11,8 @@ import {
   type InferRetryOptions,
   type InferSignalOptions,
   type InferSignalPayload,
+  type InferWorkflowInput,
+  type InferWorkflowOutput,
   type InferWorkflowState,
   type InferWorkflowStateInput,
   type OwnedPipeClient,
@@ -30,6 +32,16 @@ const OrderState = z.object({
 type OrderIn = z.input<typeof OrderState>
 type OrderOut = z.infer<typeof OrderState>
 
+const ChargeInput = z.object({
+  cardToken: z.string(),
+  currency: z.string().default("EUR"),
+})
+type ChargeIn = z.input<typeof ChargeInput>
+
+const ShipInput = z.object({
+  trackingHint: z.string(),
+})
+
 const ThreeDsSignal = z.object({
   challengeToken: z.string(),
   verified: z.boolean().default(true),
@@ -44,13 +56,27 @@ const TicketState = z.object({
 type TicketIn = z.input<typeof TicketState>
 type TicketOut = z.infer<typeof TicketState>
 
+const DefaultOnlyState = z.object({
+  count: z.number().default(0),
+})
+type DefaultOnlyOut = z.infer<typeof DefaultOnlyState>
+
 const orderWorkflow = defineWorkflow({
   id: "order-flow",
   state: OrderState,
   signals: { payment_3ds: ThreeDsSignal },
   steps: ({ step }) => [
-    step("charge", { run: ({ waitFor }) => waitFor("payment_3ds") }),
-    step("ship", { run: ({ done }) => done({ paid: true }) }),
+    step("charge", {
+      input: ChargeInput,
+      run: ({ input }) => ({ trackingHint: `${input.currency}:${input.cardToken}` }),
+      pipe: ({ signalName, waitFor, next }) => (signalName ? next() : waitFor("payment_3ds")),
+    }),
+    step("ship", {
+      input: ShipInput,
+      output: z.object({ shipped: z.boolean(), code: z.string() }),
+      run: ({ input }) => ({ shipped: true, code: input.trackingHint }),
+      pipe: ({ done }) => done({ paid: true }),
+    }),
   ],
 })
 
@@ -58,13 +84,27 @@ const ticketWorkflow = defineWorkflow({
   id: "support-triage",
   state: TicketState,
   steps: ({ step }) => [
-    step("intake", { run: ({ next }) => next() }),
-    step("draft", { run: ({ next }) => next() }),
-    step("resolve", { run: ({ done }) => done({ resolved: true }) }),
+    step("intake", { pipe: ({ next }) => next() }),
+    step("draft", { pipe: ({ next }) => next() }),
+    step("resolve", {
+      run: () => ({ resolution: "fixed" as const }),
+      pipe: ({ done }) => done({ resolved: true }),
+    }),
   ],
 })
 
-const workflows = [orderWorkflow, ticketWorkflow] as const
+const zeroArgWorkflow = defineWorkflow({
+  id: "heartbeat",
+  state: DefaultOnlyState,
+  steps: ({ step }) => [
+    step("ping", {
+      run: () => ({ pong: true }),
+      pipe: ({ next }) => next({ count: 1 }),
+    }),
+  ],
+})
+
+const workflows = [orderWorkflow, ticketWorkflow, zeroArgWorkflow] as const
 
 const workerCtx = defineContext(() => ({ region: "eu-west-1" }))
 const workerServer = new PipeServer({ workflows, ctx: workerCtx })
@@ -92,34 +132,61 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
     type TypedTestServer = TestPipeServer<{ region: string }, typeof workflows>
     expectTypeOf<TypedTestServer["client"]>().toEqualTypeOf<PipeClient<typeof workflows>>()
 
-    // Verify per-method return types & parameter narrowing on `httpFromServer`:
-    const verifyTypedCalls = async (client: typeof httpFromServer) => {
-      // 1. trigger: accepts Zod input (defaults optional!) and narrows returned run state & step union
+    // Verify per-method return types & parameter narrowing on both `httpFromServer` and `workerServer.client`:
+    const verifyTypedCalls = async (client: typeof httpFromServer, inProcess: WorkerServer["client"]) => {
+      // 1. trigger: requires `input` when steps[0].input is required; accepts `state` with Zod defaults optional
       const orderTriggered = await client.trigger("order-flow", {
         state: { orderId: "ord_1", amountCents: 2500 },
-        startAt: "charge",
+        input: { cardToken: "tok_abc" },
       })
-      expectTypeOf(orderTriggered.run).toEqualTypeOf<PipeRun<OrderOut, "charge" | "ship">>()
+      expectTypeOf(orderTriggered.run).toEqualTypeOf<
+        PipeRun<OrderOut, "charge" | "ship", ChargeIn, { shipped: boolean; code: string }>
+      >()
       expectTypeOf(orderTriggered.run.state).toEqualTypeOf<DeepReadonly<OrderOut>>()
+      expectTypeOf(orderTriggered.run.input).toEqualTypeOf<ChargeIn | null>()
+      expectTypeOf(orderTriggered.run.output).toEqualTypeOf<{ shipped: boolean; code: string } | null>()
       expectTypeOf(orderTriggered.run.currentStep).toEqualTypeOf<"charge" | "ship" | null>()
+
+      // startAt narrows `input` to the target step's input schema
+      await inProcess.trigger("order-flow", {
+        state: { orderId: "ord_2", amountCents: 500 },
+        startAt: "ship",
+        input: { trackingHint: "DHL-99" },
+      })
+
+      // 1-arg trigger allowed when both state ({} satisfies schema) and entry input (void) are optional
+      const hb1 = await client.trigger("heartbeat")
+      const hb2 = await inProcess.trigger("heartbeat", {})
+      expectTypeOf(hb1.run).toEqualTypeOf<PipeRun<DefaultOnlyOut, "ping", null, { pong: boolean }>>()
+      expectTypeOf(hb2.run).toEqualTypeOf<PipeRun<DefaultOnlyOut, "ping", null, { pong: boolean }>>()
 
       // 2. listRuns({ workflowId }) narrows Page run type and step filter
       const orderPage = await client.listRuns({ workflowId: "order-flow", step: "ship" })
-      expectTypeOf(orderPage).toEqualTypeOf<Page<PipeRun<OrderOut, "charge" | "ship">>>()
+      expectTypeOf(orderPage).toEqualTypeOf<
+        Page<PipeRun<OrderOut, "charge" | "ship", ChargeIn, { shipped: boolean; code: string }>>
+      >()
 
       const allPage = await client.listRuns({ status: "running" })
       expectTypeOf(allPage).toEqualTypeOf<
-        Page<PipeRun<OrderOut, "charge" | "ship"> | PipeRun<TicketOut, "intake" | "draft" | "resolve">>
+        Page<
+          | PipeRun<OrderOut, "charge" | "ship", ChargeIn, { shipped: boolean; code: string }>
+          | PipeRun<TicketOut, "intake" | "draft" | "resolve", null, { resolution: "fixed" }>
+          | PipeRun<DefaultOnlyOut, "ping", null, { pong: boolean }>
+        >
       >()
 
       // 3. getRun & waitForRun
       const narrowedOrder = await client.getRun<"order-flow">("run_1")
-      expectTypeOf(narrowedOrder).toEqualTypeOf<PipeRun<OrderOut, "charge" | "ship">>()
+      expectTypeOf(narrowedOrder).toEqualTypeOf<
+        PipeRun<OrderOut, "charge" | "ship", ChargeIn, { shipped: boolean; code: string }>
+      >()
 
       const waitedTicket = await client.waitForRun<"support-triage">("run_2", {
         until: run => run.currentStep === "resolve" && run.state.resolved,
       })
-      expectTypeOf(waitedTicket).toEqualTypeOf<PipeRun<TicketOut, "intake" | "draft" | "resolve">>()
+      expectTypeOf(waitedTicket).toEqualTypeOf<
+        PipeRun<TicketOut, "intake" | "draft" | "resolve", null, { resolution: "fixed" }>
+      >()
 
       // 4. getWorkflow & getWorkflowSummary
       await client.getWorkflow("order-flow")
@@ -129,15 +196,35 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
       await client.signal("run_1", "payment_3ds", { challengeToken: "tok_123" }, { goto: "ship" })
       await client.signal("run_2", "ad_hoc_signal", { custom: 42 })
 
-      // Negative compile-time assertions:
+      // Negative compile-time assertions (mirrored across HTTP and in-process clients):
       // @ts-expect-error unknown workflow id on trigger
       await client.trigger("nonexistent", { state: {} })
 
-      // @ts-expect-error missing required state field amountCents on order-flow
-      await client.trigger("order-flow", { state: { orderId: "ord_1" } })
+      // @ts-expect-error missing required `input` on order-flow
+      await client.trigger("order-flow", { state: { orderId: "ord_1", amountCents: 2500 } })
 
-      // @ts-expect-error invalid startAt step for order-flow
-      await client.trigger("order-flow", { state: { orderId: "ord_1", amountCents: 100 }, startAt: "intake" })
+      // @ts-expect-error missing required `input` on in-process server.client too
+      await inProcess.trigger("order-flow", { state: { orderId: "ord_1", amountCents: 2500 } })
+
+      await client.trigger("order-flow", {
+        state: { orderId: "ord_1", amountCents: 2500 },
+        startAt: "ship",
+        // @ts-expect-error wrong `input` field for startAt: "ship"
+        input: { cardToken: "wrong-schema" },
+      })
+
+      // @ts-expect-error missing required state field amountCents on order-flow
+      await client.trigger("order-flow", { state: { orderId: "ord_1" }, input: { cardToken: "tok_1" } })
+
+      // @ts-expect-error cannot omit options when workflow requires state
+      await client.trigger("support-triage")
+
+      await client.trigger("order-flow", {
+        state: { orderId: "ord_1", amountCents: 100 },
+        input: { cardToken: "tok_1" },
+        // @ts-expect-error invalid startAt step for order-flow
+        startAt: "intake",
+      })
 
       // @ts-expect-error unknown workflow id on getWorkflow
       await client.getWorkflow("nonexistent")
@@ -157,7 +244,11 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
 
     // Verify unparameterized fallback behavior:
     const verifyUntypedFallback = async (plain: PipeClient) => {
-      const triggered = await plain.trigger("any-workflow", { state: { dynamic: true }, startAt: "any-step" })
+      const triggered = await plain.trigger("any-workflow", {
+        state: { dynamic: true },
+        input: { anything: 1 },
+        startAt: "any-step",
+      })
       expectTypeOf(triggered.run).toEqualTypeOf<PipeRun<Record<string, unknown>, string>>()
       const run = await plain.getRun("run_1")
       expectTypeOf(run).toEqualTypeOf<PipeRun<Record<string, unknown>, string>>()
@@ -170,12 +261,21 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
     expect(verifyUntypedFallback).toBeTypeOf("function")
   })
 
-  it("exports InferWorkflowStateInput, InferWorkflowState, and InferSignalPayload across all TSource shapes", () => {
+  it("exports InferWorkflowInput, InferWorkflowOutput, InferWorkflowStateInput, InferWorkflowState, and InferSignalPayload across all TSource shapes", () => {
     type OpenedApi = Awaited<ReturnType<typeof PipeApi.open<typeof workflows>>>
     type OpenedClient = Awaited<ReturnType<typeof PipeClient.open<typeof workflows>>>
     type TypedTestServer = TestPipeServer<{ region: string }, typeof workflows>
 
     // From PipeServer (typeof workerServer)
+    expectTypeOf<InferWorkflowInput<WorkerServer, "order-flow">>().toEqualTypeOf<ChargeIn>()
+    expectTypeOf<InferWorkflowInput<WorkerServer, "support-triage">>().toEqualTypeOf<void>()
+    expectTypeOf<InferWorkflowOutput<WorkerServer, "order-flow">>().toEqualTypeOf<{
+      shipped: boolean
+      code: string
+    }>()
+    expectTypeOf<InferWorkflowOutput<WorkerServer, "support-triage">>().toEqualTypeOf<{ resolution: "fixed" }>()
+    expectTypeOf<InferWorkflowOutput<WorkerServer, "heartbeat">>().toEqualTypeOf<{ pong: boolean }>()
+
     expectTypeOf<InferWorkflowStateInput<WorkerServer, "order-flow">>().toEqualTypeOf<OrderIn>()
     expectTypeOf<InferWorkflowStateInput<WorkerServer, "support-triage">>().toEqualTypeOf<TicketIn>()
     expectTypeOf<InferWorkflowState<WorkerServer, "order-flow">>().toEqualTypeOf<DeepReadonly<OrderOut>>()
@@ -184,36 +284,61 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
     expectTypeOf<InferSignalPayload<WorkerServer, "ad_hoc">>().toEqualTypeOf<unknown>()
 
     // Default TId unions across all workflows in TSource (and resolves directly for single-workflow sources)
-    expectTypeOf<InferWorkflowStateInput<WorkerServer>>().toEqualTypeOf<OrderIn | TicketIn>()
-    expectTypeOf<InferWorkflowState<WorkerServer>>().toEqualTypeOf<DeepReadonly<OrderOut> | DeepReadonly<TicketOut>>()
+    expectTypeOf<InferWorkflowInput<WorkerServer>>().toEqualTypeOf<ChargeIn | void>()
+    expectTypeOf<InferWorkflowOutput<WorkerServer>>().toEqualTypeOf<
+      { shipped: boolean; code: string } | { resolution: "fixed" } | { pong: boolean }
+    >()
+    expectTypeOf<InferWorkflowInput<typeof orderWorkflow>>().toEqualTypeOf<ChargeIn>()
+    expectTypeOf<InferWorkflowOutput<typeof orderWorkflow>>().toEqualTypeOf<{ shipped: boolean; code: string }>()
     expectTypeOf<InferWorkflowStateInput<typeof orderWorkflow>>().toEqualTypeOf<OrderIn>()
     expectTypeOf<InferWorkflowState<typeof orderWorkflow>>().toEqualTypeOf<DeepReadonly<OrderOut>>()
     expectTypeOf<InferSignalPayload<typeof orderWorkflow, "payment_3ds">>().toEqualTypeOf<ThreeDsIn>()
 
     // Equivalent unwrapping across PipeApi, OwnedPipeClient, PipeClient, TestPipeServer, and workflow tuple
+    expectTypeOf<InferWorkflowInput<OpenedApi, "order-flow">>().toEqualTypeOf<ChargeIn>()
+    expectTypeOf<InferWorkflowOutput<OpenedApi, "order-flow">>().toEqualTypeOf<{ shipped: boolean; code: string }>()
     expectTypeOf<InferWorkflowStateInput<OpenedApi, "order-flow">>().toEqualTypeOf<OrderIn>()
     expectTypeOf<InferWorkflowState<OpenedApi, "order-flow">>().toEqualTypeOf<DeepReadonly<OrderOut>>()
     expectTypeOf<InferSignalPayload<OpenedApi, "payment_3ds">>().toEqualTypeOf<ThreeDsIn>()
 
+    expectTypeOf<InferWorkflowInput<OpenedClient, "order-flow">>().toEqualTypeOf<ChargeIn>()
+    expectTypeOf<InferWorkflowOutput<OpenedClient, "order-flow">>().toEqualTypeOf<{ shipped: boolean; code: string }>()
     expectTypeOf<InferWorkflowStateInput<OpenedClient, "order-flow">>().toEqualTypeOf<OrderIn>()
     expectTypeOf<InferWorkflowState<OpenedClient, "order-flow">>().toEqualTypeOf<DeepReadonly<OrderOut>>()
     expectTypeOf<InferSignalPayload<OpenedClient, "payment_3ds">>().toEqualTypeOf<ThreeDsIn>()
 
+    expectTypeOf<InferWorkflowInput<PipeClient<typeof workflows>, "order-flow">>().toEqualTypeOf<ChargeIn>()
+    expectTypeOf<InferWorkflowOutput<PipeClient<typeof workflows>, "order-flow">>().toEqualTypeOf<{
+      shipped: boolean
+      code: string
+    }>()
     expectTypeOf<InferWorkflowStateInput<PipeClient<typeof workflows>, "order-flow">>().toEqualTypeOf<OrderIn>()
     expectTypeOf<InferWorkflowState<PipeClient<typeof workflows>, "order-flow">>().toEqualTypeOf<
       DeepReadonly<OrderOut>
     >()
     expectTypeOf<InferSignalPayload<PipeClient<typeof workflows>, "payment_3ds">>().toEqualTypeOf<ThreeDsIn>()
 
+    expectTypeOf<InferWorkflowInput<TypedTestServer, "order-flow">>().toEqualTypeOf<ChargeIn>()
+    expectTypeOf<InferWorkflowOutput<TypedTestServer, "order-flow">>().toEqualTypeOf<{
+      shipped: boolean
+      code: string
+    }>()
     expectTypeOf<InferWorkflowStateInput<TypedTestServer, "order-flow">>().toEqualTypeOf<OrderIn>()
     expectTypeOf<InferWorkflowState<TypedTestServer, "order-flow">>().toEqualTypeOf<DeepReadonly<OrderOut>>()
     expectTypeOf<InferSignalPayload<TypedTestServer, "payment_3ds">>().toEqualTypeOf<ThreeDsIn>()
 
+    expectTypeOf<InferWorkflowInput<typeof workflows, "order-flow">>().toEqualTypeOf<ChargeIn>()
+    expectTypeOf<InferWorkflowOutput<typeof workflows, "order-flow">>().toEqualTypeOf<{
+      shipped: boolean
+      code: string
+    }>()
     expectTypeOf<InferWorkflowStateInput<typeof workflows, "order-flow">>().toEqualTypeOf<OrderIn>()
     expectTypeOf<InferWorkflowState<typeof workflows, "order-flow">>().toEqualTypeOf<DeepReadonly<OrderOut>>()
     expectTypeOf<InferSignalPayload<typeof workflows, "payment_3ds">>().toEqualTypeOf<ThreeDsIn>()
 
     // Untyped fallback sources
+    expectTypeOf<InferWorkflowInput<PipeClient, "anything">>().toEqualTypeOf<unknown>()
+    expectTypeOf<InferWorkflowOutput<PipeClient, "anything">>().toEqualTypeOf<unknown>()
     expectTypeOf<InferWorkflowStateInput<PipeClient, "anything">>().toEqualTypeOf<Record<string, unknown>>()
     expectTypeOf<InferWorkflowState<PipeClient, "anything">>().toEqualTypeOf<DeepReadonly<Record<string, unknown>>>()
     expectTypeOf<InferSignalPayload<PipeClient, "anything">>().toEqualTypeOf<unknown>()
@@ -222,8 +347,11 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
     class OrderServiceClient {
       readonly #client = PipeClient.http<WorkerServer>({ baseUrl: "http://127.0.0.1:3000/v1" })
 
-      startOrder(state: InferWorkflowStateInput<WorkerServer, "order-flow">) {
-        return this.#client.trigger("order-flow", { state })
+      startOrder(
+        state: InferWorkflowStateInput<WorkerServer, "order-flow">,
+        input: InferWorkflowInput<WorkerServer, "order-flow">
+      ) {
+        return this.#client.trigger("order-flow", { state, input })
       }
 
       confirm3ds(runId: string, payload: InferSignalPayload<WorkerServer, "payment_3ds">) {
@@ -241,11 +369,17 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
 
     // Negative compile-time assertions for unknown workflow IDs:
     // @ts-expect-error unknown workflow id on InferWorkflowStateInput
-    type BadInput = InferWorkflowStateInput<WorkerServer, "nonexistent">
+    type BadStateInput = InferWorkflowStateInput<WorkerServer, "nonexistent">
     // @ts-expect-error unknown workflow id on InferWorkflowState
     type BadState = InferWorkflowState<WorkerServer, "nonexistent">
-    expectTypeOf<BadInput>().toBeNever()
+    // @ts-expect-error unknown workflow id on InferWorkflowInput
+    type BadWfInput = InferWorkflowInput<WorkerServer, "nonexistent">
+    // @ts-expect-error unknown workflow id on InferWorkflowOutput
+    type BadWfOutput = InferWorkflowOutput<WorkerServer, "nonexistent">
+    expectTypeOf<BadStateInput>().toBeNever()
     expectTypeOf<BadState>().toBeNever()
+    expectTypeOf<BadWfInput>().toBeNever()
+    expectTypeOf<BadWfOutput>().toBeNever()
   })
 
   it("propagates step-scoped signals and exports InferSignalOptions / InferRetryOptions", () => {
@@ -271,16 +405,16 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
     const invoiceStep = defineStep<InvoiceOut>()
     const verifyStep = invoiceStep({
       id: "verify",
-      run: ({ next }) => next(),
+      pipe: ({ next }) => next(),
     })
     const approveStep = invoiceStep({
       id: "approve",
       signals: { manager_approval: ApprovalPayload },
-      run: ({ waitFor }) => waitFor("manager_approval"),
+      pipe: ({ waitFor }) => waitFor("manager_approval"),
     })
     const payoutStep = invoiceStep({
       id: "payout",
-      run: ({ done }) => done({ approved: true }),
+      pipe: ({ done }) => done({ approved: true }),
     })
 
     const invoiceWorkflow = defineWorkflow({
@@ -295,13 +429,13 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
       state: InvoiceState,
       signals: { manager_approval: ApprovalPayload },
       steps: ({ step }) => [
-        step("review", { run: ({ waitFor }) => waitFor("manager_approval") }),
+        step("review", { pipe: ({ waitFor }) => waitFor("manager_approval") }),
         step("escalate", {
           signals: {
             manager_approval: EscalatedApprovalPayload,
             director_note: z.object({ note: z.string() }),
           },
-          run: ({ waitFor }) => waitFor("manager_approval"),
+          pipe: ({ waitFor }) => waitFor("manager_approval"),
         }),
       ],
     })
@@ -344,7 +478,7 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
 
     const verifyNegative = async () => {
       await approveInvoice("run-1", { approved: true, approver: "alice" }, { goto: "payout" })
-      await retryInvoice("run-1", { startAt: "verify", patch: { approved: false } })
+      await retryInvoice("run-1", { startAt: "verify", patch: { approved: false }, input: { any: true } })
 
       // @ts-expect-error missing required `approver` on step-scoped signal manager_approval
       await remote.signal("run-1", "manager_approval", { approved: true })

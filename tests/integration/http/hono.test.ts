@@ -1,52 +1,23 @@
 import { Hono } from "hono"
 import { createServer, type Server } from "node:http"
-import type { AddressInfo } from "node:net"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { mountPipeApi, pipesHonoApp } from "../../../src/http/hono.js"
 import { toNodeHandler } from "../../../src/http/node.js"
-import { PipeClient, PipeServer } from "../../../src/index.js"
+import { PipeClient, type PipeServer } from "../../../src/index.js"
 import { defineClientParitySuite, type ClientHarness } from "../client/parity.js"
-import { AUTH, bearer, TOKEN, workerWorkflows } from "./helpers.js"
+import { startPipeServer } from "../runtime/helpers.js"
+import { AUTH, bearer, closeHttpServer, listenHttpServer, TOKEN, workerWorkflows } from "./helpers.js"
 
-const running: { readonly stop: () => Promise<unknown> }[] = []
-const servers: Server[] = []
-
-async function closeAll(): Promise<void> {
-  await Promise.all(
-    servers.splice(0).map(
-      http =>
-        new Promise<void>((resolve, reject) => {
-          http.close(error => (error ? reject(error) : resolve()))
-          http.closeIdleConnections()
-        })
-    )
-  )
-  await Promise.all(running.splice(0).map(resource => resource.stop()))
-}
-
-afterEach(closeAll)
-
-async function startHono(
+async function mountHono(
+  pipeServer: PipeServer<any, any>,
   options: {
-    workflows?: ReturnType<typeof workerWorkflows>
     prefix?: string
     useRouteHelper?: boolean
     maxBodyBytes?: number
     ownRoute?: boolean
   } = {}
 ) {
-  const {
-    workflows = workerWorkflows(),
-    prefix = "/pipes",
-    useRouteHelper = false,
-    maxBodyBytes,
-    ownRoute = false,
-  } = options
-
-  const pipeServer = new PipeServer<any>({ workflows, logger: { level: "silent" } })
-  await pipeServer.start()
-  running.push(pipeServer)
-
+  const { prefix = "/pipes", useRouteHelper = false, maxBodyBytes, ownRoute = false } = options
   const api = pipeServer.api({ auth: AUTH, ...(maxBodyBytes === undefined ? {} : { maxBodyBytes }) })
   const app = new Hono()
   if (ownRoute) {
@@ -59,30 +30,60 @@ async function startHono(
   }
 
   const http = createServer(toNodeHandler(app))
-  await new Promise<void>((resolve, reject) => {
-    http.once("error", reject)
-    http.listen(0, "127.0.0.1", () => {
-      http.off("error", reject)
-      resolve()
-    })
-  })
-  servers.push(http)
-  const { port } = http.address() as AddressInfo
+  const port = await listenHttpServer(http)
   return { server: pipeServer, app, http, port, url: `http://127.0.0.1:${port}${prefix}/v1` }
 }
+
+let parityServer: PipeServer<any, any> | null = null
+let parityHttp: Server | null = null
 
 const harness: ClientHarness = {
   name: "over mounted Hono",
   async open(workflows) {
-    const { url } = await startHono({ workflows, prefix: "/pipes" })
-    return PipeClient.http({ baseUrl: url, token: TOKEN })
+    parityServer = await startPipeServer({ workflows })
+    const mounted = await mountHono(parityServer, { prefix: "/pipes" })
+    parityHttp = mounted.http
+    return PipeClient.http({ baseUrl: mounted.url, token: TOKEN })
   },
-  close: closeAll,
+  async close() {
+    if (parityHttp) await closeHttpServer(parityHttp)
+    parityHttp = null
+    await parityServer?.stop()
+    parityServer = null
+  },
 }
 
 defineClientParitySuite(harness)
 
 describe("http/hono: pipesHonoApp and mountPipeApi", () => {
+  let sharedServer: PipeServer<any, any>
+  const servers: Server[] = []
+
+  beforeAll(async () => {
+    sharedServer = await startPipeServer({ workflows: workerWorkflows() })
+  })
+
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map(closeHttpServer))
+  })
+
+  afterAll(async () => {
+    await sharedServer.stop()
+  })
+
+  async function startHono(
+    options: {
+      prefix?: string
+      useRouteHelper?: boolean
+      maxBodyBytes?: number
+      ownRoute?: boolean
+    } = {}
+  ) {
+    const mounted = await mountHono(sharedServer, options)
+    servers.push(mounted.http)
+    return mounted
+  }
+
   it("composes via app.route() and keeps API request guards intact", async () => {
     const { url } = await startHono({ useRouteHelper: true, maxBodyBytes: 512 })
 
@@ -137,11 +138,11 @@ describe("http/hono: pipesHonoApp and mountPipeApi", () => {
     ).toEqual({ echoed: { root: true } })
     const client = PipeClient.http({ baseUrl: root.url, token: TOKEN })
     const { run } = await client.trigger("tally", { state: { n: 4 } })
-    expect((await client.waitForRun(run.id)).state).toEqual({ n: 8 })
+    expect((await client.waitForRun(run.id, { pollIntervalMs: 10 })).state).toEqual({ n: 8 })
 
     // Nested basePath inside an existing Hono app strips the full mounted prefix automatically.
     const nested = new Hono()
-    nested.basePath("/api").route("/pipes", pipesHonoApp(root.server.api({ auth: AUTH })))
+    nested.basePath("/api").route("/pipes", pipesHonoApp(sharedServer.api({ auth: AUTH })))
     const health = await nested.request("/api/pipes/v1/health")
     expect(health.status).toBe(200)
     expect(await health.json()).toEqual({ status: "ok" })
@@ -150,7 +151,7 @@ describe("http/hono: pipesHonoApp and mountPipeApi", () => {
 
     // Parameterized mount prefixes strip concrete matched segments (including percent-encoded values).
     const parameterized = new Hono()
-    parameterized.route("/projects/:projectId/pipes", pipesHonoApp(root.server.api({ auth: AUTH })))
+    parameterized.route("/projects/:projectId/pipes", pipesHonoApp(sharedServer.api({ auth: AUTH })))
     expect((await parameterized.request("/projects/proj-42/pipes/v1/health")).status).toBe(200)
     expect((await parameterized.request("/projects/team%20alpha/pipes/v1/workflows")).status).toBe(401)
     const triggered = await parameterized.request("/projects/team%20alpha/pipes/v1/workflows/tally/runs", {

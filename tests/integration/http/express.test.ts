@@ -1,33 +1,16 @@
 import express from "express"
 import type { Server } from "node:http"
 import type { AddressInfo } from "node:net"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { pipesExpressErrorHandler, pipesExpressMiddleware } from "../../../src/http/express.js"
-import { PipeClient, PipeServer } from "../../../src/index.js"
+import { PipeClient, type PipeServer } from "../../../src/index.js"
 import { defineClientParitySuite, type ClientHarness } from "../client/parity.js"
-import { AUTH, bearer, sendRaw, TOKEN, workerWorkflows } from "./helpers.js"
+import { startPipeServer } from "../runtime/helpers.js"
+import { AUTH, bearer, closeHttpServer, sendRaw, TOKEN, workerWorkflows } from "./helpers.js"
 
-const running: { readonly stop: () => Promise<unknown> }[] = []
-const servers: Server[] = []
-
-async function closeAll(): Promise<void> {
-  await Promise.all(
-    servers.splice(0).map(
-      http =>
-        new Promise<void>((resolve, reject) => {
-          http.close(error => (error ? reject(error) : resolve()))
-          http.closeIdleConnections()
-        })
-    )
-  )
-  await Promise.all(running.splice(0).map(resource => resource.stop()))
-}
-
-afterEach(closeAll)
-
-async function startExpress(
+async function mountExpress(
+  pipeServer: PipeServer<any, any>,
   options: {
-    workflows?: ReturnType<typeof workerWorkflows>
     prefix?: string
     useExpressJson?: boolean
     mountWithOptionPrefix?: boolean
@@ -36,17 +19,12 @@ async function startExpress(
   } = {}
 ) {
   const {
-    workflows = workerWorkflows(),
     prefix = "/pipes",
     useExpressJson = false,
     mountWithOptionPrefix = false,
     maxBodyBytes,
     ownRoute = false,
   } = options
-
-  const pipeServer = new PipeServer<any>({ workflows, logger: { level: "silent" } })
-  await pipeServer.start()
-  running.push(pipeServer)
 
   const api = pipeServer.api({ auth: AUTH, ...(maxBodyBytes === undefined ? {} : { maxBodyBytes }) })
   const app = express()
@@ -68,33 +46,63 @@ async function startExpress(
     const listener = app.listen(0, "127.0.0.1", () => resolve(listener))
     listener.once("error", reject)
   })
-  servers.push(http)
   const { port } = http.address() as AddressInfo
   return { server: pipeServer, http, port, url: `http://127.0.0.1:${port}${prefix}/v1` }
 }
 
-const rawHarness: ClientHarness = {
-  name: "over Express (raw stream)",
-  async open(workflows) {
-    const { url } = await startExpress({ workflows, useExpressJson: false })
-    return PipeClient.http({ baseUrl: url, token: TOKEN })
-  },
-  close: closeAll,
+function createExpressHarness(name: string, useExpressJson: boolean): ClientHarness {
+  let server: PipeServer<any, any> | null = null
+  let http: Server | null = null
+  return {
+    name,
+    async open(workflows) {
+      server = await startPipeServer({ workflows })
+      const mounted = await mountExpress(server, { useExpressJson })
+      http = mounted.http
+      return PipeClient.http({ baseUrl: mounted.url, token: TOKEN })
+    },
+    async close() {
+      if (http) await closeHttpServer(http)
+      http = null
+      await server?.stop()
+      server = null
+    },
+  }
 }
 
-const jsonHarness: ClientHarness = {
-  name: "over Express (behind express.json())",
-  async open(workflows) {
-    const { url } = await startExpress({ workflows, useExpressJson: true })
-    return PipeClient.http({ baseUrl: url, token: TOKEN })
-  },
-  close: closeAll,
-}
-
-defineClientParitySuite(rawHarness)
-defineClientParitySuite(jsonHarness)
+defineClientParitySuite(createExpressHarness("over Express (raw stream)", false))
+defineClientParitySuite(createExpressHarness("over Express (behind express.json())", true))
 
 describe("pipesExpressMiddleware", () => {
+  let sharedServer: PipeServer<any, any>
+  const servers: Server[] = []
+
+  beforeAll(async () => {
+    sharedServer = await startPipeServer({ workflows: workerWorkflows() })
+  })
+
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map(closeHttpServer))
+  })
+
+  afterAll(async () => {
+    await sharedServer.stop()
+  })
+
+  async function startExpress(
+    options: {
+      prefix?: string
+      useExpressJson?: boolean
+      mountWithOptionPrefix?: boolean
+      maxBodyBytes?: number
+      ownRoute?: boolean
+    } = {}
+  ) {
+    const mounted = await mountExpress(sharedServer, options)
+    servers.push(mounted.http)
+    return mounted
+  }
+
   it("keeps the API's request guards for raw streams in the Pipes error envelope", async () => {
     const { url } = await startExpress({ maxBodyBytes: 512 })
 
@@ -166,10 +174,7 @@ describe("pipesExpressMiddleware", () => {
   })
 
   it("handles pre-parsed Buffer and string bodies from express.raw() and express.text()", async () => {
-    const pipeServer = new PipeServer<any>({ workflows: workerWorkflows(), logger: { level: "silent" } })
-    await pipeServer.start()
-    running.push(pipeServer)
-    const api = pipeServer.api({ auth: AUTH })
+    const api = sharedServer.api({ auth: AUTH })
 
     const app = express()
     app.use("/raw", express.raw({ type: "*/*" }), pipesExpressMiddleware(api))
@@ -211,7 +216,7 @@ describe("pipesExpressMiddleware", () => {
     const root = await startExpress({ prefix: "" })
     const client = PipeClient.http({ baseUrl: root.url, token: TOKEN })
     const { run } = await client.trigger("tally", { state: { n: 3 } })
-    expect((await client.waitForRun(run.id)).state).toEqual({ n: 6 })
+    expect((await client.waitForRun(run.id, { pollIntervalMs: 10 })).state).toEqual({ n: 6 })
   })
 
   it("answers HEAD requests cleanly and returns 500 for unparseable Host headers", async () => {
@@ -227,10 +232,7 @@ describe("pipesExpressMiddleware", () => {
   })
 
   it("maps upstream express.json() parse and size errors into the Pipes envelope via pipesExpressErrorHandler", async () => {
-    const pipeServer = new PipeServer<any>({ workflows: workerWorkflows(), logger: { level: "silent" } })
-    await pipeServer.start()
-    running.push(pipeServer)
-    const api = pipeServer.api({ auth: AUTH })
+    const api = sharedServer.api({ auth: AUTH })
 
     const app = express()
     app.use(express.json({ limit: "512b" }))

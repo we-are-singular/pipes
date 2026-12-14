@@ -3,7 +3,12 @@ import { applyPatches } from "immer"
 import { describe, expect, it } from "vitest"
 import { z } from "zod"
 import { NonRetriableError, isNonRetriableError } from "../../src/core/errors.js"
-import { applyStatePatch, assertJsonSerializable, validateInitialState } from "../../src/core/state.js"
+import {
+  applyStatePatch,
+  assertJsonSerializable,
+  assertJsonValueSerializable,
+  validateInitialState,
+} from "../../src/core/state.js"
 
 const ArticleState = z.object({
   id: z.string(),
@@ -238,5 +243,66 @@ describe("core/state", () => {
     expect(Object.getPrototypeOf(replayed)).toBe(Object.prototype)
     expect("polluted" in replayed).toBe(false)
     expect(Object.hasOwn(replayed, "__proto__")).toBe(true)
+  })
+
+  it("validates arbitrary JSON values via assertJsonValueSerializable including top-level undefined", () => {
+    expect(assertJsonValueSerializable(undefined)).toBeUndefined()
+    expect(assertJsonValueSerializable(null)).toBeNull()
+    expect(assertJsonValueSerializable("hello")).toBe("hello")
+    expect(assertJsonValueSerializable(42)).toBe(42)
+    expect(assertJsonValueSerializable(true)).toBe(true)
+    expect(assertJsonValueSerializable([1, "a", null, { k: true, drop: undefined }])).toEqual([
+      1,
+      "a",
+      null,
+      { k: true },
+    ])
+
+    for (const [bad, code] of [
+      [new Date(), "step_output_invalid"],
+      [new Map(), "step_output_invalid"],
+      [new Set(), "step_output_invalid"],
+      [42n, "step_input_invalid"],
+      [Number.NaN, "step_input_invalid"],
+      [Number.POSITIVE_INFINITY, "step_input_invalid"],
+      [[1, undefined], "step_output_invalid"],
+      [() => {}, "step_output_invalid"],
+    ] as const) {
+      try {
+        assertJsonValueSerializable(bad, "$.val", code)
+        expect.unreachable("expected assertJsonValueSerializable to throw")
+      } catch (err) {
+        expect(err).toBeInstanceOf(NonRetriableError)
+        expect((err as NonRetriableError).code).toBe(code)
+      }
+    }
+
+    const cyclic: Record<string, unknown> = { a: 1 }
+    cyclic.self = cyclic
+    expect(() => assertJsonValueSerializable(cyclic, "$.input", "step_input_invalid")).toThrow(
+      expect.objectContaining({ code: "step_input_invalid" })
+    )
+  })
+
+  it("ignores draft recipe return values in applyStatePatch so slice recipes cannot replace root state", async () => {
+    const initial = await validateInitialState(ArticleState, { id: "a1", headline: "Keep me" })
+    const replacementRecipe = ((draft: { headline?: string }) => {
+      draft.headline = "Updated"
+      return { id: "clobbered", tags: [], approved: true }
+    }) as unknown as (draft: { headline?: string }) => undefined
+
+    const applied = await applyStatePatch({
+      currentState: initial,
+      patch: replacementRecipe,
+      schema: ArticleState,
+    })
+
+    expect(applied.state).toEqual({
+      id: "a1",
+      headline: "Updated",
+      tags: [],
+      approved: false,
+    })
+    expect(applyPatches(initial, applied.patches)).toEqual(applied.state)
   })
 })

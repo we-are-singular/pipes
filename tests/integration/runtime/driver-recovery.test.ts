@@ -180,15 +180,16 @@ describe("runtime/driver recovery", () => {
       state: State,
       steps: ({ step }) => [
         step("count", {
-          run: ({ next }) => {
+          run: () => {
             body.push("count")
-            return next({ n: 1 })
+            return { counted: 1 }
           },
+          pipe: ({ output, next }) => next({ n: output.counted }),
         }),
         step("tail", {
-          run: ({ next }) => {
+          run: () => {
             body.push("tail")
-            return next()
+            return { done: true }
           },
         }),
       ],
@@ -196,19 +197,37 @@ describe("runtime/driver recovery", () => {
     return { workflow, body }
   }
 
-  it("never re-runs a step whose transition committed but whose memo was lost in a crash", async () => {
+  it("never re-runs a step whose transition committed but whose memo was lost in a crash, adopting internal outcome while keeping StepAttemptRecord.output clean", async () => {
     const { workflow, body } = counting()
     const h = await createHarness(workflow)
     // The process dies right after the first step's commit, before the engine persisted its outcome.
     h.engine.loseNext = loseOnce(stepKey("count"))
 
     const first = await h.execute()
+    // After the crash (before recovery), the public attempt has clean output and the internal outcome is persisted separately.
+    const crashedAttempt = await h.store.getStepAttempt(h.runId, stepKey("count"))
+    expect(crashedAttempt?.output).toEqual({ counted: 1 })
+    expect("outcome" in crashedAttempt!).toBe(false)
+    expect("kind" in (crashedAttempt!.output as Record<string, unknown>)).toBe(false)
+    const savedOutcome = await h.store.getStepOutcome(h.runId, stepKey("count"))
+    expect(savedOutcome?.status).toBe("succeeded")
+    expect(savedOutcome?.outcome).toMatchObject({
+      kind: "directive",
+      directive: { kind: "next" },
+      output: { counted: 1 },
+    })
+
     const second = await h.execute()
 
     expect(first).toEqual({ kind: "crashed" })
     expect(second).toEqual({ kind: "returned", result: { status: "completed", transitionSeq: 2 } })
     expect(body).toEqual(["count", "tail"])
-    expect(await h.store.getRun(h.runId)).toMatchObject({ status: "completed", state: { n: 1 }, totalTransitions: 2 })
+    expect(await h.store.getRun(h.runId)).toMatchObject({
+      status: "completed",
+      state: { n: 1 },
+      output: { done: true },
+      totalTransitions: 2,
+    })
     expect(await h.ledger()).toEqual([
       ["count", "succeeded"],
       ["tail", "succeeded"],
@@ -236,7 +255,7 @@ describe("runtime/driver recovery", () => {
       defineWorkflow({
         id: "recovery",
         state: State,
-        steps: ({ step }) => [step("count", { run: ({ next }) => next() })],
+        steps: ({ step }) => [step("count", { pipe: ({ next }) => next() })],
       })
     )
     h.engine.loseNext = loseOnce(stepKey("count"))
@@ -300,9 +319,9 @@ describe("runtime/driver recovery", () => {
         state: State,
         steps: ({ step }) => [
           step("gate", {
-            run: ({ waitFor, signalName, next }) => (signalName === null ? waitFor("go") : next({ n: 1 })),
+            pipe: ({ waitFor, signalName, next }) => (signalName === undefined ? waitFor("go") : next({ n: 1 })),
           }),
-          step("tail", { run: ({ next }) => next({ n: 9 }) }),
+          step("tail", { pipe: ({ next }) => next({ n: 9 }) }),
         ],
       })
     )
@@ -338,12 +357,12 @@ describe("runtime/driver recovery", () => {
         state: State,
         steps: ({ step }) => [
           step("gate", {
-            run: ({ waitFor, signalName, signalData, next }) => {
+            pipe: ({ waitFor, signalName, signalData, next }) => {
               const payload = signalData as { ok?: boolean } | null
-              return signalName === null ? waitFor("go") : next({ n: payload?.ok ? 1 : 0 })
+              return signalName === undefined ? waitFor("go") : next({ n: payload?.ok ? 1 : 0 })
             },
           }),
-          step("tail", { run: ({ next }) => next() }),
+          step("tail", { pipe: ({ next }) => next() }),
         ],
       })
     )
@@ -373,7 +392,7 @@ describe("runtime/driver recovery", () => {
     const workflow: WorkflowDefinition<any, any, any> = defineWorkflow({
       id: "bad-input",
       state: State,
-      steps: ({ step }) => [step("only", { run: ({ next }) => next() })],
+      steps: ({ step }) => [step("only", { pipe: ({ next }) => next() })],
     })
     const store = new MemoryPipeStore({ namespace: "default" })
     await store.migrate()
@@ -514,11 +533,11 @@ describe("runtime/driver recovery", () => {
       state: State,
       steps: ({ step }) => [
         step("work", {
-          run: async ({ runId, signal, next }) => {
+          run: async ({ runId, signal }) => {
             aborts.abort(runId, "lease_lost")
             signal.throwIfAborted()
-            return next({ n: 99 })
           },
+          pipe: ({ next }) => next({ n: 99 }),
         }),
       ],
     })
@@ -548,14 +567,14 @@ describe("runtime/driver recovery", () => {
     expect(await h.store.getRun(h.runId)).toMatchObject({ status: "running", state: { n: 0 } })
   })
 
-  it("retries transient store errors on getStepAttempt, consumeSignal, and markSignalDelivered", async () => {
+  it("retries transient store errors on getStepOutcome, consumeSignal, and markSignalDelivered", async () => {
     const h = await createHarness(
       defineWorkflow({
         id: "wait-retry",
         state: State,
         steps: ({ step }) => [
           step("gate", {
-            run: ({ waitFor, signalName, next }) => (signalName === null ? waitFor("go") : next({ n: 5 })),
+            pipe: ({ waitFor, signalName, next }) => (signalName === undefined ? waitFor("go") : next({ n: 5 })),
           }),
         ],
       })
@@ -574,12 +593,12 @@ describe("runtime/driver recovery", () => {
       "2026-01-01T00:00:00.500Z"
     )
 
-    const origGetStep = h.store.getStepAttempt.bind(h.store)
-    let getStepCalls = 0
-    h.store.getStepAttempt = async (runId, key) => {
-      getStepCalls += 1
-      if (getStepCalls === 1) throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" })
-      return origGetStep(runId, key)
+    const origGetStepOutcome = h.store.getStepOutcome.bind(h.store)
+    let getStepOutcomeCalls = 0
+    h.store.getStepOutcome = async (runId, key) => {
+      getStepOutcomeCalls += 1
+      if (getStepOutcomeCalls === 1) throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" })
+      return origGetStepOutcome(runId, key)
     }
 
     const origConsume = h.store.consumeSignal.bind(h.store)
@@ -599,7 +618,7 @@ describe("runtime/driver recovery", () => {
     }
 
     expect(await h.execute()).toEqual({ kind: "returned", result: { status: "completed", transitionSeq: 3 } })
-    expect(getStepCalls).toBeGreaterThanOrEqual(2)
+    expect(getStepOutcomeCalls).toBeGreaterThanOrEqual(2)
     expect(consumeCalls).toBe(2)
     expect(markCalls).toBe(2)
     expect(await h.store.getRun(h.runId)).toMatchObject({ status: "completed", state: { n: 5 } })
@@ -613,10 +632,10 @@ describe("runtime/driver recovery", () => {
       state: State,
       steps: ({ step }) => [
         step("only", {
-          run: ({ next }) => {
+          run: () => {
             ran.push("only")
-            return next({ n: 1 })
           },
+          pipe: ({ next }) => next({ n: 1 }),
         }),
       ],
     })
