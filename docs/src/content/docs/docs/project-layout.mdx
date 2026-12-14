@@ -1,41 +1,116 @@
 ---
 title: Recommended project layout
-description: Separate pure TypeScript workflow contracts from worker step implementations and external SDK adapters so web apps, APIs, and workers stay cleanly decoupled.
+description: Register shared application context once with defineContext and PipeRegister, structure single-file or multi-file workflows cleanly, and connect remote web/API callers with zero runtime worker imports.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 
-Pipes separates what a workflow *is* ([`WorkflowSpec`](/docs/reference/workflows/)) from how its steps *run* ([`WorkflowDefinition`](/docs/reference/workflows/)). Structuring your project around that seam lets web servers, CLIs, and standalone [`PipeApi`](/docs/reference/pipe-api/) processes trigger, validate, signal, and inspect runs without importing worker-only SDKs, model libraries, or JSX runtimes.
+Pipes scales cleanly from a single-file service to a multi-node deployment without ceremony. Define your shared dependencies once with [`defineContext()`](/docs/reference/context/) and `PipeRegister`, author compact workflows in a single file or split larger workflows across per-step modules, and export `type WorkerServer = typeof server` so remote callers get full type safety via `import type` with zero runtime worker imports.
 
 ## Canonical directory structure
 
 ```text
 src/
-├── main.ts                 # Single-process entrypoint (or split into api.ts and worker.ts)
-├── server.ts               # PipeServer wiring, database config, and per-step ctx() factory
+├── main.ts                      # Single-process entrypoint (or split into api.ts, worker.ts, and web.ts)
+├── ctx.ts                       # defineContext(...) + declare module "@we-are-singular/pipes" { PipeRegister }
+├── server.ts                    # PipeServer wiring + `export type WorkerServer = typeof server`
 ├── workflows/
-│   ├── spec.ts             # Shared contract: state schema, TAppCtx type, createPipes<TAppCtx>().workflow()
-│   └── steps.ts            # Worker-only: step handlers and workflow.build([...]) (or steps.tsx for JSX)
-├── components/             # Optional: reusable agent, prompt, or JSX modules used by worker steps
-└── adapters/               # External SDK wrappers, API gateways, and test fakes injected via ctx()
+│   ├── onboarding.ts            # Single-file workflow: defineWorkflow({ id, state, steps: ({ step }) => [...] })
+│   └── expense-claim/           # Multi-file workflow (ideal for larger flows or .tsx JSX agent steps):
+│       ├── state.ts             # Standard Schema state + signal schemas + exported ClaimState type
+│       ├── steps/
+│       │   ├── verify.ts        # const step = defineStep<ClaimState>(); export const verify = step({ ... })
+│       │   ├── approve.ts       # Human-in-the-loop waitFor() step
+│       │   └── payout.ts        # External gateway step (or .tsx for AML JSX components)
+│       └── workflow.ts          # defineWorkflow({ id, state, steps: [verify, approve, payout] })
+└── adapters/                    # External SDK wrappers, API gateways, and test fakes wired in ctx.ts
 ```
 
-Import direction for split deployments:
+Import direction for remote callers vs workers:
 
 ```text
-src/api.ts     ──▶ src/workflows/spec.ts              (contract only; no worker SDKs)
-src/worker.ts  ──▶ src/server.ts ──▶ src/workflows/steps.ts + src/adapters/
-                                      └──▶ src/workflows/spec.ts
+src/web.ts     ──▶ import type { WorkerServer } from "./server.ts"  (erased at compile time; 0 worker imports)
+src/worker.ts  ──▶ src/server.ts ──▶ src/ctx.ts + src/workflows/** + src/adapters/**
 ```
 
-Single-process deployments (such as Fastify + SQLite) boot both HTTP routes and [`PipeServer`](/docs/reference/pipe-server/) from `src/main.ts`. Multi-node PostgreSQL deployments replace `src/main.ts` with `src/api.ts` and `src/worker.ts`.
+Single-process deployments (such as Fastify + SQLite) boot both HTTP routes and [`PipeServer`](/docs/reference/pipe-server/) from `src/main.ts`. Split deployments run workers in `src/worker.ts`, expose `/v1` via `PipeServer` or [`PipeApi.open()`](/docs/reference/pipe-api/), and connect remote web/BFF callers with [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp).
 
-## 1. Keep `src/workflows/spec.ts` free of worker dependencies
+## 1. Register ambient context once in `src/ctx.ts`
 
-Place the state schema, `TAppCtx` interface, declarative `signals` schemas, `concurrencyKey`, and [`createPipes`](/docs/reference/workflows/) builder in `src/workflows/spec.ts`. Import zero database clients, AI SDKs, payment SDKs, or JSX components here.
+Wrap external SDKs, database clients, and agent runtimes in `src/adapters/`, compose them with [`defineContext()`](/docs/reference/context/), and augment `PipeRegister` once. Every `defineStep`, `defineWorkflow`, and `PipeServer` in your project automatically infers `ctx`:
 
-```ts title="src/workflows/spec.ts"
-import { createPipes } from "@we-are-singular/pipes"
+```ts title="src/ctx.ts"
+import { type InferContext, defineContext } from "@we-are-singular/pipes"
+import { createPayoutGateway } from "./adapters/payout.ts"
+import { createPolicyClient } from "./adapters/policy.ts"
+
+export const ctx = defineContext(async ({ logger }) => {
+  // Outer function runs once per PipeServer start/stop lifecycle
+  const pool = await createPayoutGateway({ logger })
+
+  // Inner function runs once per executed step attempt
+  return async ({ runId, signal, logger: stepLogger }) => {
+    const transferSession = await pool.openSession({ runId, signal, logger: stepLogger })
+    return {
+      policyCheck: createPolicyClient({ signal }),
+      payout: (claimId: string, amountCents: number) =>
+        transferSession.transfer(claimId, amountCents),
+      async [Symbol.asyncDispose]() {
+        await transferSession.close()
+      },
+    }
+  }
+})
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<typeof ctx>
+  }
+}
+```
+
+Choose the `defineContext` shape that matches your dependencies:
+
+- **Static object (`defineContext({ db })`):** Shared across all step attempts; disposed once on `server.stop()` if `[Symbol.asyncDispose]()` is present.
+- **Per-step factory (`defineContext(({ signal, logger }) => ({ ... }))`):** Created and disposed per step attempt.
+- **Two-tier memoized closure (`defineContext(async ({ logger }) => ({ signal, logger }) => ({ ... }))`):** Initializes shared pools or SDK clients once per server lifecycle and derives per-step sessions cleanly.
+
+<Aside type="caution" title="Include src/ctx.ts in tsconfig.json for ambient PipeRegister">
+  TypeScript applies `declare module "@we-are-singular/pipes" { interface PipeRegister { ... } }` only when `src/ctx.ts` is part of the compilation unit (for example via `"include": ["src"]` in `tsconfig.json`). If a workflow or test file is typechecked as an isolated entrypoint outside that `include` graph, `ctx` silently widens to `Record<string, never>`. Either keep `src/ctx.ts` in your `tsconfig.json` `include` array or add a type-only side-effect import (`import type {} from "../ctx.ts"`) to standalone entrypoints.
+</Aside>
+
+## 2. Author workflows in one file or per-step modules
+
+### Single-file workflow (`src/workflows/<name>.ts`)
+
+For compact two-to-four-step workflows, keep state and steps together using `steps: ({ step }) => [...]`:
+
+```ts title="src/workflows/onboarding.ts"
+import { defineWorkflow } from "@we-are-singular/pipes"
+import { z } from "zod"
+
+export const onboardingWorkflow = defineWorkflow({
+  id: "onboarding",
+  state: z.object({
+    employeeId: z.string(),
+    checked: z.boolean().default(false),
+  }),
+  steps: ({ step }) => [
+    step("check", {
+      run: async ({ state, ctx, done }) => {
+        const res = await ctx.policyCheck({ employeeId: state.employeeId })
+        return done({ checked: res.ok })
+      },
+    }),
+  ],
+})
+```
+
+### Multi-file workflow (`src/workflows/<name>/`)
+
+When step bodies grow larger or mix `.ts` and `.tsx` (for example, AML JSX steps), put schemas in `state.ts`, bind `const step = defineStep<ClaimState>()` in each step module, and assemble them in `workflow.ts`:
+
+```ts title="src/workflows/expense-claim/state.ts"
 import { z } from "zod"
 
 export const ClaimState = z.object({
@@ -46,56 +121,24 @@ export const ClaimState = z.object({
   reviewerNote: z.string().optional(),
 })
 
-export type Claim = z.infer<typeof ClaimState>
+export type ClaimState = z.infer<typeof ClaimState>
 
 export const ManagerDecisionSchema = z.object({
   approved: z.boolean(),
   note: z.string().optional(),
 })
 
-export interface ClaimAppCtx {
-  readonly policyCheck: (claim: Readonly<Claim>) => Promise<{ ok: boolean; reason?: string }>
-  readonly payout: (claimId: string, amountCents: number) => Promise<void>
-}
-
-export const pipes = createPipes<ClaimAppCtx>()
-
-export const expenseClaim = pipes.workflow({
-  id: "expense-claim",
-  version: "1",
-  state: ClaimState,
-  steps: ["verify", "approve", "payout"] as const,
-  maxTransitions: 15,
-  concurrencyKey: state => `employee:${state.employeeId}`,
-  signals: {
-    manager_decision: ManagerDecisionSchema,
-  },
-})
+export type ManagerDecision = z.infer<typeof ManagerDecisionSchema>
 ```
 
-Contract options:
+```ts title="src/workflows/expense-claim/steps/approve.ts"
+import { defineStep } from "@we-are-singular/pipes"
+import type { ClaimState, ManagerDecision } from "../state.ts"
 
-- **`version`:** Recorded on every [`PipeRun`](/docs/reference/run-models/) for audit trails and rollout diagnostics. `PipeServer` registers one active definition per `id`; bump `version` alongside compatible state defaults (see [FAQ](/docs/faq/)).
-- **`concurrencyKey`:** Computed once from initial state at `trigger()`/`retry()` and scoped namespace-wide across workflows (prefix keys like `employee:${id}`). Only one run per key executes actively at a time; competing runs yield without failing, and parked [`waitFor`](/docs/reference/directives/)/[`sleep`](/docs/reference/directives/) runs release the lock.
-- **API-safe contract:** [`PipeApi.open`](/docs/reference/pipe-api/) and [`openPipeClient`](/docs/reference/pipe-client/) accept a `WorkflowSpec` directly to validate initial state, check step IDs, compute `concurrencyKey`, and serve workflow graphs without importing `steps.ts` or `adapters/`.
+const step = defineStep<ClaimState>()
 
-<Aside type="note" title="What spec.ts isolates">
-  Separating `spec.ts` from `steps.ts` isolates **your application's** worker-side dependencies—step handlers, AI/agent SDKs, JSX runtimes, and service adapters—from `src/api.ts`. Use [`definePipeWorkflowSpec`](/docs/reference/workflows/) if you prefer declaring a spec without instantiating `createPipes`.
-</Aside>
-
-## 2. Keep step handlers in `src/workflows/steps.ts`
-
-Import `expenseClaim` and shared signal schemas from `./spec.ts`, implement step handlers using `ctx`, and export `expenseClaim.build([...])`. For JSX agent trees, name this file `src/workflows/steps.tsx` while keeping `spec.ts` plain `.ts`.
-
-```ts title="src/workflows/steps.ts"
-import { ManagerDecisionSchema, expenseClaim } from "./spec.ts"
-
-const verify = expenseClaim.step("verify", {
-  run: ({ state, ctx }) => ctx.policyCheck(state),
-  decide: ({ output, next }) => next({ approved: output.ok, reviewerNote: output.reason }),
-})
-
-const approve = expenseClaim.step("approve", {
+export const approve = step({
+  id: "approve",
   run: ({ state, signalName, signalData, waitFor, next, done }) => {
     if (state.approved) return next()
     if (signalName !== "manager_decision") {
@@ -103,91 +146,169 @@ const approve = expenseClaim.step("approve", {
         meta: { reason: state.reviewerNote ?? "Manual review required" },
       })
     }
-    const decision = ManagerDecisionSchema.parse(signalData)
+    const decision = signalData as ManagerDecision
     return decision.approved
       ? next({ approved: true, reviewerNote: decision.note })
       : done({ approved: false, reviewerNote: decision.note ?? "Rejected" })
   },
 })
-
-const payout = expenseClaim.step("payout", {
-  retryPolicy: { maximumAttempts: 3, initialIntervalMs: 1_000 },
-  run: async ({ state, ctx, done }) => {
-    if (state.approved) await ctx.payout(state.claimId, state.amountCents)
-    return done()
-  },
-})
-
-export const expenseClaimWorkflow = expenseClaim.build([verify, approve, payout])
 ```
 
-### Parameterizing timeouts with a workflow factory
+```ts title="src/workflows/expense-claim/workflow.ts"
+import { defineWorkflow } from "@we-are-singular/pipes"
+import { ClaimState, ManagerDecisionSchema } from "./state.ts"
+import { approve } from "./steps/approve.ts"
+import { payout } from "./steps/payout.ts"
+import { verify } from "./steps/verify.ts"
 
-When timeouts or thresholds differ across production and tests, keep `spec.ts` static and export a factory from `steps.ts` that closes over configuration instead of storing test-only knobs in workflow `state`:
+export const expenseClaimWorkflow = defineWorkflow({
+  id: "expense-claim",
+  version: "1",
+  state: ClaimState,
+  maxTransitions: 15,
+  concurrencyKey: state => `employee:${state.employeeId}`,
+  signals: {
+    manager_decision: ManagerDecisionSchema,
+  },
+  steps: [verify, approve, payout],
+})
+```
 
-```ts title="src/workflows/steps.ts"
-import { orderSpec } from "./spec.ts"
+`defineWorkflow` still verifies every literal `goto()` target across `verify.ts`, `approve.ts`, and `payout.ts` at compile time.
 
-export function createOrderWorkflow(config: { readonly reviewTimeoutMs?: number } = {}) {
-  const reviewTimeoutMs = config.reviewTimeoutMs ?? 24 * 60 * 60 * 1000
-  const review = orderSpec.step("review", {
-    run: ({ signalName, waitFor, next }) => {
-      if (signalName !== "manager_decision") {
-        return waitFor("manager_decision", { timeoutMs: reviewTimeoutMs })
-      }
-      return next({ approved: true })
-    },
-  })
-  return orderSpec.build([verify, review, fulfill])
+#### Zero-schema step modules (`types.ts` + `workflow.ts`)
+
+If you prefer keeping Zod (or Valibot/ArkType) completely out of individual step files, place a plain TypeScript `interface` in `types.ts`, import it with `import type` in `steps/*.ts`, and keep the runtime Standard Schema validator in `workflow.ts`:
+
+```ts title="src/workflows/release/types.ts"
+export interface ReleaseState {
+  releaseId: string
+  // Match z.output<typeof Schema> mutability (mutable string[], not readonly string[]).
+  artifacts: string[]
+  deployedAt?: string
 }
 ```
 
-Production boots `createOrderWorkflow()`, while Vitest tests pass `createOrderWorkflow({ reviewTimeoutMs: 80 })` while `spec.ts` stays pure.
+```ts title="src/workflows/release/steps/prepare.ts"
+import { defineStep } from "@we-are-singular/pipes"
+import type { ReleaseState } from "../types.ts"
 
-## 3. Keep external SDKs behind `src/adapters/` and `src/server.ts`
+const step = defineStep<ReleaseState>()
 
-Wrap third-party SDKs (AI SDKs, agent runtimes, payment gateways, HTTP services, repositories) in `src/adapters/` and inject them in `src/server.ts` through the per-step [`ctx()` factory](/docs/steps/):
+export const prepare = step({
+  id: "prepare",
+  run: ({ state }) => draft => {
+    draft.artifacts.push(`${state.releaseId}.tar.gz`)
+  },
+})
+```
+
+```ts title="src/workflows/release/workflow.ts"
+import { defineWorkflow } from "@we-are-singular/pipes"
+import { z } from "zod"
+import { prepare } from "./steps/prepare.ts"
+import type { ReleaseState } from "./types.ts"
+
+const ReleaseStateSchema: z.ZodType<ReleaseState> = z.object({
+  releaseId: z.string(),
+  artifacts: z.array(z.string()).default([]),
+  deployedAt: z.string().optional(),
+})
+
+export const releaseWorkflow = defineWorkflow({
+  id: "release",
+  state: ReleaseStateSchema,
+  steps: [prepare],
+})
+```
+
+Keep two TypeScript rules in mind when separating `interface` types from runtime schemas:
+
+- **Match `z.output<typeof Schema>` mutability on `interface State`:** `StepDefinition<TState>` is invariant in `TState`, so property and array mutability on `interface ReleaseState` must match the schema output type (for example `artifacts: string[]` for `z.array(z.string())`, not `readonly string[]`).
+- **Annotate `run.state` as `DeepReadonly<State>`:** [`PipeRun<ReleaseState>["state"]`](/docs/reference/runs/#piperun) is typed as `DeepReadonly<ReleaseState>` (making `artifacts` `readonly string[]` at read sites). In callers and tests, annotate snapshots with `DeepReadonly<ReleaseState>`, `PipeRun<ReleaseState>["state"]`, or [`InferWorkflowState<WorkerServer, "release">`](/docs/reference/pipe-client/#type-inference-helpers) rather than mutable `ReleaseState`.
+
+### Parameterizing timeouts with a workflow factory
+
+When timeouts or thresholds differ across production and tests, export a factory function that closes over configuration instead of storing test-only knobs in workflow `state`:
+
+```ts title="src/workflows/order.ts"
+import { defineWorkflow } from "@we-are-singular/pipes"
+import { OrderState } from "./order-state.ts"
+
+export function createOrderWorkflow(config: { readonly reviewTimeoutMs?: number } = {}) {
+  const reviewTimeoutMs = config.reviewTimeoutMs ?? 24 * 60 * 60 * 1000
+
+  return defineWorkflow({
+    id: "order-fulfillment",
+    state: OrderState,
+    steps: ({ step }) => [
+      step("verify", {
+        run: ({ state, next }) => next({ verified: state.totalCents > 0 }),
+      }),
+      step("review", {
+        run: ({ signalName, waitFor, next }) =>
+          signalName === "manager_decision"
+            ? next({ approved: true })
+            : waitFor("manager_decision", { timeoutMs: reviewTimeoutMs }),
+      }),
+    ],
+  })
+}
+```
+
+Production boots `createOrderWorkflow()`, while Vitest tests pass `createOrderWorkflow({ reviewTimeoutMs: 80 })`.
+
+## 3. Wire `PipeServer` and export `WorkerServer` in `src/server.ts`
 
 ```ts title="src/server.ts"
-import type { DatabaseConfig } from "@we-are-singular/pipes"
-import { createPolicyClient } from "./adapters/policy.ts"
-import { createPayoutGateway } from "./adapters/payout.ts"
-import { pipes } from "./workflows/spec.ts"
-import { expenseClaimWorkflow } from "./workflows/steps.ts"
+import { type DatabaseConfig, PipeServer } from "@we-are-singular/pipes"
+import { ctx } from "./ctx.ts"
+import { expenseClaimWorkflow } from "./workflows/expense-claim/workflow.ts"
+import { onboardingWorkflow } from "./workflows/onboarding.ts"
 
-export function createClaimServer(database: DatabaseConfig, handleSignals = false) {
-  return new pipes.PipeServer({
-    workflows: [expenseClaimWorkflow],
+export function createWorkerServer(database: DatabaseConfig, handleSignals = false) {
+  return new PipeServer({
+    workflows: [onboardingWorkflow, expenseClaimWorkflow],
     database,
     // Enable in standalone workers to drain on SIGINT/SIGTERM and re-raise the signal.
     // Leave false (default) when embedded inside an app that owns process shutdown.
     handleSignals,
-    ctx: async ({ signal, logger }) => {
-      const gateway = await createPayoutGateway({ signal, logger })
-      return {
-        policyCheck: createPolicyClient({ signal }),
-        payout: (id, cents) => gateway.transfer(id, cents),
-        async [Symbol.asyncDispose]() {
-          await gateway.close()
-        },
-      }
-    },
+    ctx,
   })
 }
+
+export type WorkerServer = ReturnType<typeof createWorkerServer>
 ```
 
-Injecting dependencies via `ctx()` keeps steps testable with deterministic fakes (no module mocking), guarantees cleanup via `[Symbol.asyncDispose]`, and forwards `signal` (`AbortSignal`) to outbound I/O. See [`DatabaseConfig`](/docs/reference/pipe-server/) for storage options.
+## 4. Connect remote API and BFF callers with `import type`
 
-## 4. Split entrypoints when scaling out
+Remote web servers, BFFs, and microservices import `WorkerServer` with `import type`—which TypeScript erases completely at compile time—and pass it to [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp):
 
-In a multi-node PostgreSQL deployment, `src/api.ts` imports only `src/workflows/spec.ts`, while `src/worker.ts` imports `src/server.ts` with `handleSignals: true`:
+```ts title="src/web.ts"
+import { PipeClient } from "@we-are-singular/pipes"
+import type { WorkerServer } from "./server.ts"
+
+export const pipesClient = PipeClient.http<WorkerServer>({
+  baseUrl: process.env.PIPES_API_URL!, // e.g. "https://workflows.internal.example/v1"
+  token: process.env.PIPES_TOKEN!,
+})
+
+// Workflow IDs, initial state inputs, PipeRun state outputs, and signal payloads are fully typed!
+const { run } = await pipesClient.trigger("expense-claim", {
+  externalKey: "claim-88",
+  state: { claimId: "c-88", employeeId: "emp-4", amountCents: 12_500 },
+})
+```
+
+For dedicated stateless `/v1` API pods sharing PostgreSQL with `src/worker.ts` (without an HTTP hop inside the worker pod), run [`PipeApi.open()`](/docs/reference/pipe-api/) in `src/api.ts`:
 
 ```ts title="src/api.ts"
 import { PipeApi } from "@we-are-singular/pipes"
-import { expenseClaim } from "./workflows/spec.ts"
+import { expenseClaimWorkflow } from "./workflows/expense-claim/workflow.ts"
+import { onboardingWorkflow } from "./workflows/onboarding.ts"
 
 const api = await PipeApi.open({
-  workflows: [expenseClaim],
+  workflows: [onboardingWorkflow, expenseClaimWorkflow],
   database: { postgresUrl: process.env.DATABASE_URL! },
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
 })
@@ -195,12 +316,9 @@ const api = await PipeApi.open({
 await api.listen({ host: "0.0.0.0", port: Number(process.env.PORT ?? 3000) })
 ```
 
-```ts title="src/worker.ts"
-import { createClaimServer } from "./server.ts"
-
-const server = createClaimServer({ postgresUrl: process.env.DATABASE_URL! }, true)
-await server.start()
-```
+<Aside type="note" title="Direct Node 26 execution">
+  Using `.ts` relative specifiers with `allowImportingTsExtensions` and `rewriteRelativeImportExtensions` in `tsconfig.json` lets `node src/worker.ts` run directly on Node.js 26 while still compiling cleanly to `.js` imports when emitting to `dist/`.
+</Aside>
 
 <CardGrid>
   <LinkCard
@@ -211,6 +329,6 @@ await server.start()
   <LinkCard
     title="Multi-node PostgreSQL recipe"
     href="/docs/cookbook/multi-node-postgres/"
-    description="Separate src/api.ts and src/worker.ts processes sharing PostgreSQL."
+    description="Separate stateless API pods, worker nodes, and remote PipeClient.http callers over PostgreSQL."
   />
 </CardGrid>

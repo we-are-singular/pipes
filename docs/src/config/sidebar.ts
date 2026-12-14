@@ -2,7 +2,7 @@ import type { StarlightUserConfig } from "@astrojs/starlight/types"
 
 /**
  * Three top-level Starlight documentation areas rendered by DocsSidebar's area switcher:
- * Learn, Adapters, and Reference (54 documentation slugs).
+ * Learn, Adapters, and Reference (53 documentation slugs).
  */
 export const docsSidebar: NonNullable<StarlightUserConfig["sidebar"]> = [
   {
@@ -105,6 +105,7 @@ export const docsSidebar: NonNullable<StarlightUserConfig["sidebar"]> = [
       {
         label: "Authoring",
         items: [
+          { label: "Context", slug: "docs/reference/context" },
           { label: "Workflows", slug: "docs/reference/workflows" },
           { label: "Steps", slug: "docs/reference/steps" },
           { label: "Directives", slug: "docs/reference/directives" },
@@ -112,18 +113,11 @@ export const docsSidebar: NonNullable<StarlightUserConfig["sidebar"]> = [
         ],
       },
       {
-        label: "Models",
-        items: [
-          { label: "Run models", slug: "docs/reference/run-models" },
-          { label: "Telemetry models", slug: "docs/reference/telemetry-models" },
-        ],
-      },
-      {
         label: "Runtime",
         items: [
           { label: "PipeServer", slug: "docs/reference/pipe-server" },
           { label: "PipeClient", slug: "docs/reference/pipe-client" },
-          { label: "HTTP client", slug: "docs/reference/http-client" },
+          { label: "Runs & history", slug: "docs/reference/runs" },
           { label: "Lifecycle hooks", slug: "docs/reference/hooks" },
         ],
       },

@@ -9,7 +9,7 @@ Pipes treats cancellation and recovery as first-class durable operations. Active
 
 ## Cooperative cancellation and `AbortSignal` (`signal`)
 
-Every `step.run()`, `step.decide()`, and [`ctx()`](/docs/steps/) call receives a Web `AbortSignal` (`signal`). Forward it to `fetch()`, database drivers, and external SDK sessions. Four runtime events fire `signal`:
+Every `step.run()`, `step.decide()`, and per-step [`defineContext()`](/docs/reference/context/) call receives a Web `AbortSignal` (`signal`). Forward it to `fetch()`, database drivers, and external SDK sessions. Four runtime events fire `signal`:
 
 | Event | Trigger | Behavior |
 | --- | --- | --- |
@@ -21,9 +21,12 @@ Every `step.run()`, `step.decide()`, and [`ctx()`](/docs/steps/) call receives a
 `signal.reason` is a [`PipeError`](/docs/reference/errors/) (`code: "run_aborted"`, `details: { reason }`) for cancel, shutdown, and lease loss, and an `Error` instance for step timeout.
 
 ```ts
-import { NonRetriableError } from "@we-are-singular/pipes"
+import { NonRetriableError, defineStep } from "@we-are-singular/pipes"
 
-const callWebhook = workflow.step("call_webhook", {
+const step = defineStep<WebhookState>()
+
+export const callWebhook = step({
+  id: "call_webhook",
   timeoutMs: 15_000,
   retryPolicy: { maximumAttempts: 3 },
   run: async ({ state, signal, next }) => {
@@ -52,11 +55,12 @@ const callWebhook = workflow.step("call_webhook", {
 
 Clean up step-scoped handles without masking `signal` aborts:
 
-1. **Prefer top-level `[Symbol.asyncDispose]()` on `ctx()`:** Pipes awaits `[Symbol.asyncDispose]()` in a `finally` block after every attempt—including cancel, timeout, shutdown, and lease loss—and logs disposal failures as warnings without overriding the step outcome (see [Steps](/docs/steps/)).
+1. **Prefer top-level `[Symbol.asyncDispose]()` on per-step `defineContext()` objects:** Pipes awaits `[Symbol.asyncDispose]()` in a `finally` block after every attempt—including cancel, timeout, shutdown, and lease loss—and logs disposal failures as warnings without overriding the step outcome (see [Steps](/docs/steps/)).
 2. **Use `try / finally` for local step resources:** Release temporary files, streams, or locks in `finally`, and re-throw whenever `signal.aborted` is `true`:
 
 ```ts
-const syncBatch = workflow.step("sync_batch", {
+export const syncBatch = step({
+  id: "sync_batch",
   timeoutMs: 30_000,
   run: async ({ state, ctx, signal, next }) => {
     const handle = await ctx.openTempHandle(state.batchId)
@@ -83,7 +87,7 @@ const syncBatch = workflow.step("sync_batch", {
 
 Idempotency and error behavior:
 
-- Canceling an already-`canceled` run is an idempotent no-op returning the [`PipeRun`](/docs/reference/run-models/).
+- Canceling an already-`canceled` run is an idempotent no-op returning the [`PipeRun`](/docs/reference/runs/#piperun).
 - Canceling a `completed` or `failed` run throws `PipeError` (`409` [`run_finished`](/docs/reference/errors/)).
 - Future signals sent to a canceled run fail with `410` `run_finished`.
 
@@ -134,6 +138,6 @@ Key rules for [`RetryOptions`](/docs/reference/pipe-client/):
   <LinkCard
     title="Testing workflows"
     href="/docs/testing/"
-    description="Verify AbortSignal handling, ctx() disposal, and run cancellation in Vitest."
+    description="Verify AbortSignal handling, defineContext() disposal, and run cancellation in Vitest."
   />
 </CardGrid>

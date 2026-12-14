@@ -24,9 +24,9 @@ Walkthrough of [`examples/postgres-workers`](https://github.com/we-are-singular/
 
 ## Goal
 
-- Isolate the site-publishing contract (`Publish`, `signals: { released: Release }`, [`concurrencyKey`](/docs/reference/workflows/)) with [`createPipes()`](/docs/reference/workflows/) in `src/workflows/spec.ts`.
-- Run `src/api.ts` via [`PipeApi.open()`](/docs/reference/pipe-api/) importing only `spec.ts` so API containers never load worker loops or step SDKs.
-- Run N independent `src/worker.ts` replicas ([`PipeServer`](/docs/reference/pipe-server/) with `handleSignals: true`), claiming steps exclusively and enforcing per-site `concurrencyKey` mutual exclusion across nodes.
+- Register `PublishContext` with [`defineContext()`](/docs/reference/context/) and `PipeRegister` in `src/ctx.ts`, and author `publishWorkflow` (`Publish`, `signals: { released: Release }`, [`concurrencyKey`](/docs/reference/workflows/)) with [`defineWorkflow()`](/docs/reference/workflows/) in `src/workflows/publish.ts`.
+- Run `src/api.ts` via [`PipeApi.open()`](/docs/reference/pipe-api/) importing only `publishWorkflow` (zero worker loop or `ctx` dependencies), and connect remote web or edge callers via [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) with TypeScript `import type`.
+- Run N independent `src/worker.ts` replicas ([`PipeServer`](/docs/reference/pipe-server/) with `handleSignals: true`, exporting `export type WorkerServer = typeof server`), claiming steps exclusively and enforcing per-site `concurrencyKey` mutual exclusion across nodes.
 - Propagate [`client.cancel(runId)`](/docs/reference/pipe-client/) from API pods to active workers in milliseconds and recover automatically after `SIGKILL` once `worker.leaseDurationMs` expires.
 
 ## Prerequisites
@@ -37,11 +37,10 @@ Walkthrough of [`examples/postgres-workers`](https://github.com/we-are-singular/
 
 ## Walkthrough source
 
-### 1. Pure workflow contract (`src/workflows/spec.ts`)
+### 1. Worker context (`src/ctx.ts`)
 
-```ts title="src/workflows/spec.ts"
-import { createPipes } from "@we-are-singular/pipes"
-import { z } from "zod"
+```ts title="src/ctx.ts"
+import { defineContext, type InferContext } from "@we-are-singular/pipes"
 
 export interface PublishContext {
   readonly node: string
@@ -51,9 +50,53 @@ export interface PublishContext {
   ) => Promise<void>
 }
 
+export function createPublishContext(node: string, emit: (event: string, fields: object) => void) {
+  return defineContext(
+    (): PublishContext => ({
+      node,
+      build: ({ site, durationMs }, signal) =>
+        new Promise<void>((resolve, reject) => {
+          if (signal.aborted) {
+            emit("build aborted", { site })
+            reject(signal.reason)
+            return
+          }
+          const onAbort = (): void => {
+            clearTimeout(timer)
+            emit("build aborted", { site })
+            reject(signal.reason)
+          }
+          const timer = setTimeout(() => {
+            signal.removeEventListener("abort", onAbort)
+            if (signal.aborted) {
+              emit("build aborted", { site })
+              reject(signal.reason)
+              return
+            }
+            resolve()
+          }, durationMs)
+          signal.addEventListener("abort", onAbort, { once: true })
+        }),
+    })
+  )
+}
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<ReturnType<typeof createPublishContext>>
+  }
+}
+```
+
+### 2. Site-publish workflow (`src/workflows/publish.ts`)
+
+```ts title="src/workflows/publish.ts"
+import { defineWorkflow } from "@we-are-singular/pipes"
+import { z } from "zod"
+
 export const Release = z.object({ by: z.string() })
 
-const Publish = z.object({
+export const Publish = z.object({
   site: z.string(),
   commit: z.string(),
   buildMs: z.number().int().nonnegative().default(500),
@@ -67,63 +110,52 @@ const Publish = z.object({
 
 export type Publish = z.infer<typeof Publish>
 
-const pipes = createPipes<PublishContext>()
-
-export const publish = pipes.workflow({
+export const publishWorkflow = defineWorkflow({
   id: "site-publish",
   state: Publish,
-  steps: ["build", "check", "release"] as const,
   signals: { released: Release },
   // Cross-node lock per site: releases automatically while parked on `waitFor` or `sleep`.
   concurrencyKey: state => state.site,
   maxTransitions: 12,
+  steps: ({ step }) => [
+    step("build", {
+      run: async ({ state, ctx, signal, next, recordMetrics }) => {
+        const startedAt = performance.now()
+        // Let abort rejections propagate so Pipes records cancellation or graceful shutdown yield cleanly.
+        await ctx.build({ site: state.site, commit: state.commit, durationMs: state.buildMs }, signal)
+        recordMetrics({
+          counters: { builds: 1 },
+          spans: [{ name: "build", durationMs: Math.round(performance.now() - startedAt) }],
+        })
+        return next(draft => {
+          draft.status = "built"
+          draft.builtBy = ctx.node
+          draft.builds += 1
+        })
+      },
+    }),
+    step("check", {
+      run: ({ state, signalName, waitFor, next, sleep }) => {
+        if (state.needsReview && signalName !== "released") {
+          return waitFor("released", { patch: { status: "awaiting_review" } })
+        }
+        return state.holdMs > 0
+          ? sleep(state.holdMs, { patch: { status: "released" } })
+          : next({ status: "released" })
+      },
+    }),
+    step("release", {
+      run: ({ ctx, next }) => next({ status: "published", publishedBy: ctx.node }),
+    }),
+  ],
 })
 ```
 
-### 2. Worker step definitions (`src/workflows/steps.ts`)
-
-```ts title="src/workflows/steps.ts"
-import { publish } from "./spec.js"
-
-const build = publish.step("build", {
-  run: async ({ state, ctx, signal, next, recordMetrics }) => {
-    const startedAt = performance.now()
-    // Let abort rejections propagate so Pipes records cancellation or graceful shutdown yield cleanly.
-    await ctx.build({ site: state.site, commit: state.commit, durationMs: state.buildMs }, signal)
-    recordMetrics({
-      counters: { builds: 1 },
-      spans: [{ name: "build", durationMs: Math.round(performance.now() - startedAt) }],
-    })
-    return next(draft => {
-      draft.status = "built"
-      draft.builtBy = ctx.node
-      draft.builds += 1
-    })
-  },
-})
-
-const check = publish.step("check", {
-  run: ({ state, signalName, waitFor, next, sleep }) => {
-    if (state.needsReview && signalName !== "released") {
-      return waitFor("released", { patch: { status: "awaiting_review" } })
-    }
-    return state.holdMs > 0 ? sleep(state.holdMs, { patch: { status: "released" } }) : next({ status: "released" })
-  },
-})
-
-const release = publish.step("release", {
-  run: ({ ctx, next }) => next({ status: "published", publishedBy: ctx.node }),
-})
-
-/** Registered by workers only. `src/api.ts` never imports this file. */
-export const publishWorkflow = publish.build([build, check, release])
-```
-
-### 3. Stateless HTTP control plane (`src/api.ts`)
+### 3. Stateless HTTP control plane & remote client (`src/api.ts`, `src/client.ts`)
 
 ```ts title="src/api.ts"
 import { PipeApi, type DatabaseConfig } from "@we-are-singular/pipes"
-import { publish } from "./workflows/spec.js"
+import { publishWorkflow } from "./workflows/publish.ts"
 
 const url = process.env.DATABASE_URL
 if (!url) {
@@ -147,9 +179,9 @@ const database: DatabaseConfig = {
   namespace: process.env.PIPES_NAMESPACE,
 }
 
-// Imports `publish` (WorkflowSpec) only: zero worker loops or step SDKs load in this process.
+// Imports `publishWorkflow` metadata only: zero worker loops or `src/ctx.ts` dependencies load here.
 const api = await PipeApi.open({
-  workflows: [publish],
+  workflows: [publishWorkflow],
   database,
   auth: { type: "bearer", token },
   ...(quiet ? { logger: { level: "silent" as const } } : {}),
@@ -175,12 +207,23 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 }
 ```
 
+Remote web apps, CLIs, and edge workers can call `src/api.ts` with end-to-end types and **zero runtime worker or database imports** by referencing `WorkerServer` via `import type`:
+
+```ts title="src/client.ts"
+import { PipeClient } from "@we-are-singular/pipes"
+import type { WorkerServer } from "./worker.ts"
+
+export function createPublishHttpClient(baseUrl: string, token: string) {
+  return PipeClient.http<WorkerServer>({ baseUrl, token })
+}
+```
+
 ### 4. Stateless worker replica (`src/worker.ts`)
 
 ```ts title="src/worker.ts"
 import { PipeServer, type DatabaseConfig } from "@we-are-singular/pipes"
-import { type PublishContext } from "./workflows/spec.js"
-import { publishWorkflow } from "./workflows/steps.js"
+import { createPublishContext } from "./ctx.ts"
+import { publishWorkflow } from "./workflows/publish.ts"
 
 const url = process.env.DATABASE_URL
 if (!url) {
@@ -200,35 +243,10 @@ function emit(event: string, fields: object): void {
   if (quiet) console.log(JSON.stringify({ event, node, ...fields }))
 }
 
-const server = new PipeServer<PublishContext>({
+const server = new PipeServer({
   workflows: [publishWorkflow],
+  ctx: createPublishContext(node, emit),
   database,
-  ctx: () => ({
-    node,
-    build: ({ site, durationMs }, signal) =>
-      new Promise<void>((resolve, reject) => {
-        if (signal.aborted) {
-          emit("build aborted", { site })
-          reject(signal.reason)
-          return
-        }
-        const onAbort = (): void => {
-          clearTimeout(timer)
-          emit("build aborted", { site })
-          reject(signal.reason)
-        }
-        const timer = setTimeout(() => {
-          signal.removeEventListener("abort", onAbort)
-          if (signal.aborted) {
-            emit("build aborted", { site })
-            reject(signal.reason)
-            return
-          }
-          resolve()
-        }, durationMs)
-        signal.addEventListener("abort", onAbort, { once: true })
-      }),
-  }),
   worker: {
     concurrency: Number(process.env.PIPE_CONCURRENCY ?? 2),
     leaseDurationMs: Number(process.env.PIPE_LEASE_MS ?? 60_000),
@@ -241,6 +259,8 @@ const server = new PipeServer<PublishContext>({
   // Drains active steps on SIGINT/SIGTERM and re-raises the signal for the process supervisor.
   handleSignals: true,
 })
+
+export type WorkerServer = typeof server
 
 await server.start()
 emit("ready", {})
@@ -311,7 +331,7 @@ ok  the API and the surviving worker stopped cleanly on SIGTERM
 ## Key takeaways
 
 <Steps>
-1. **Stateless API imports `spec.ts` only.** [`PipeApi.open()`](/docs/reference/pipe-api/) validates triggers and serves `/v1/*` with no worker loop; [`GET /v1/ready`](/docs/reference/http-endpoints/) returns `{ "status": "ready", "worker": null }`.
+1. **Stateless API and zero-runtime-import HTTP client.** [`PipeApi.open()`](/docs/reference/pipe-api/) validates triggers and serves `/v1/*` with no worker loop or `ctx` instantiation ([`GET /v1/ready`](/docs/reference/http-endpoints/) returns `{ "status": "ready", "worker": null }`), while remote web and edge callers use [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) via `import type`.
 2. **Exclusive claiming and cross-node locks.** Multiple [`PipeServer`](/docs/reference/pipe-server/) replicas share one schema so each step runs on one worker at a time. `concurrencyKey: state => state.site` serializes builds per site across nodes while other sites run in parallel, releasing the lock while parked on [`waitFor()`](/docs/reference/directives/) or [`sleep()`](/docs/reference/directives/).
 3. **Clean `AbortSignal` handling.** `ctx.build` checks `signal.aborted` immediately, registers `onAbort` with `{ once: true }`, removes it on resolve, and lets abort rejections propagate untouched so Pipes distinguishes cancel from graceful shutdown yield.
 4. **Instant cancel and crash takeover.** [`POST /v1/runs/:id/cancel`](/docs/reference/http-endpoints/) marks the run canceled in PostgreSQL and notifies workers immediately (falling back to `worker.cancelCheckMs` polling). After `SIGKILL`, a surviving replica takes over once `worker.leaseDurationMs` expires; on `SIGTERM`, `handleSignals: true` drains or yields active steps before re-raising `SIGTERM`.
@@ -323,7 +343,7 @@ Behind PgBouncer or another transaction pooler, set `database.listenUrl` on [`Da
 
 - **At-least-once execution after `SIGKILL`.** If a worker dies mid-step before committing, a surviving replica re-runs that step once `worker.leaseDurationMs` expires. Key external side effects in `build` and `release` by `runId` or `commit`.
 - **Non-loopback token guard.** `src/api.ts` exits with code `2` when `HOST` is non-loopback and `PIPES_TOKEN` is unset. Inject a high-entropy `PIPES_TOKEN` from a secrets manager and terminate TLS in front of the API.
-- **Startup migrations and `runMigrations: false`.** Concurrent replicas boot safely with the default `runMigrations: true`. Pipes ships no standalone migration CLI: for a pre-deploy step, open and close [`openPipeClient()`](/docs/reference/pipe-client/) once before rolling pods. `database.runMigrations: false` skips only the underlying workflow engine's migrations; Pipes' own store still checks its migration table on startup (see [Database & migrations](/docs/deploying/database/)).
+- **Startup migrations and `runMigrations: false`.** Concurrent replicas boot safely with the default `runMigrations: true`. Pipes ships no standalone migration CLI: for a pre-deploy step, open and close [`PipeClient.open()`](/docs/reference/pipe-client/) once before rolling pods. `database.runMigrations: false` skips only the underlying workflow engine's migrations; Pipes' own store still checks its migration table on startup (see [Database & migrations](/docs/deploying/database/)).
 - **Lease sizing.** Default `worker.leaseDurationMs` is `60_000` ms (renewed automatically while alive). Shorter leases speed up takeover (`PIPE_LEASE_MS=2000` in smoke), while overly short leases risk spurious handoffs during GC pauses.
 
 <Aside type="caution" title="Connection sizing and consistent uniqueExternalKey">
@@ -333,5 +353,5 @@ Behind PgBouncer or another transaction pooler, set `database.listenUrl` on [`Da
 ## Related docs
 
 - [Topologies & scaling](/docs/deploying/topologies/) · [Database & migrations](/docs/deploying/database/) · [PostgreSQL adapter](/docs/adapters/postgresql/) · [HTTP API](/docs/http-api/) · [Remote client](/docs/remote-client/) · [Signals & waits](/docs/signals/)
-- Reference: [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/) · [PipeApi](/docs/reference/pipe-api/) · [HTTP /v1 endpoints](/docs/reference/http-endpoints/)
+- Reference: [Context](/docs/reference/context/) · [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/) · [PipeApi](/docs/reference/pipe-api/) · [HTTP /v1 endpoints](/docs/reference/http-endpoints/)
 - Example source: [`examples/postgres-workers`](https://github.com/we-are-singular/pipes/tree/main/examples/postgres-workers)

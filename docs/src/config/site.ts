@@ -28,7 +28,7 @@ export const siteMeta = {
 export const siteMetadata = siteMeta
 
 /**
- * Authoritative ordering of all 54 documentation slugs across the three sidebar areas
+ * Authoritative ordering of all 53 documentation slugs across the three sidebar areas
  * (Learn -> Adapters -> Reference), used by `/llms.txt` and `/docs/llms.txt`.
  */
 export const sectionOrder = [
@@ -83,17 +83,15 @@ export const sectionOrder = [
   // Reference — Index
   "docs/reference",
   // Reference — Authoring
+  "docs/reference/context",
   "docs/reference/workflows",
   "docs/reference/steps",
   "docs/reference/directives",
   "docs/reference/errors",
-  // Reference — Models
-  "docs/reference/run-models",
-  "docs/reference/telemetry-models",
   // Reference — Runtime
   "docs/reference/pipe-server",
   "docs/reference/pipe-client",
-  "docs/reference/http-client",
+  "docs/reference/runs",
   "docs/reference/hooks",
   // Reference — HTTP
   "docs/reference/pipe-api",

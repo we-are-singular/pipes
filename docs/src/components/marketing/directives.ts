@@ -29,7 +29,10 @@ export const directiveSamples: readonly DirectiveSample[] = [
     transitionFlow: "draft → review",
     workerSlots: 1,
     guarantee: "Freezes Immer state, validates schema, and appends RFC-6902 patches before review.",
-    code: `const draft = workflow.step("draft", {
+    code: `const step = defineStep<TicketState>()
+
+export const draft = step({
+  id: "draft",
   run: async ({ state, ctx, next }) => {
     const body = await ctx.renderDraft(state.ticketId)
 
@@ -69,8 +72,11 @@ export const directiveSamples: readonly DirectiveSample[] = [
     statusLabel: "running",
     transitionFlow: "review → draft (visit 2)",
     workerSlots: 1,
-    guarantee: "Jumps to any typed step ID within maxVisits (5) and maxTransitions (25).",
-    code: `const review = workflow.step("review", {
+    guarantee: "Jumps to any workflow step ID (checked at compile time) within maxVisits (5) and maxTransitions (25).",
+    code: `const step = defineStep<TicketState>()
+
+export const review = step({
+  id: "review",
   run: ({ state, ctx }) => ctx.checkPolicy(state.draft),
   decide: ({ output, next, goto }) => {
     if (output.ok) return next({ approved: true })
@@ -114,7 +120,10 @@ export const directiveSamples: readonly DirectiveSample[] = [
     transitionFlow: "review (attempt 2 / 3)",
     workerSlots: 0,
     guarantee: "Sleeps delayMs before attempt 2; escalates via onExhausted after maxAttempts (3).",
-    code: `const review = workflow.step("review", {
+    code: `const step = defineStep<TicketState>()
+
+export const review = step({
+  id: "review",
   maxAttempts: 3,
   onExhausted: { waitFor: "human_review" },
   run: ({ state, ctx }) => ctx.scoreDraft(state.draft),
@@ -155,7 +164,10 @@ export const directiveSamples: readonly DirectiveSample[] = [
     transitionFlow: "review · awaiting approval",
     workerSlots: 0,
     guarantee: "Releases worker slot and concurrencyKey lock while parked; wakes on client.signal().",
-    code: `const review = workflow.step("review", {
+    code: `const step = defineStep<TicketState>()
+
+export const review = step({
+  id: "review",
   signals: { approval: z.object({ ok: z.boolean() }) },
   run: ({ signalName, signalData, next, waitFor }) => {
     if (signalName === "approval") {
@@ -201,7 +213,10 @@ export const directiveSamples: readonly DirectiveSample[] = [
     transitionFlow: "review · 15m timer → publish",
     workerSlots: 0,
     guarantee: "Schedules a durable timer at 0 worker slots, then advances to publish.",
-    code: `const review = workflow.step("review", {
+    code: `const step = defineStep<TicketState>()
+
+export const review = step({
+  id: "review",
   run: ({ sleep }) => {
     const cooldownMs = 15 * 60 * 1_000
 
@@ -240,7 +255,10 @@ export const directiveSamples: readonly DirectiveSample[] = [
     transitionFlow: "draft → completed",
     workerSlots: 0,
     guarantee: "Commits the final patch and completes the run immediately from any step.",
-    code: `const draft = workflow.step("draft", {
+    code: `const step = defineStep<TicketState>()
+
+export const draft = step({
+  id: "draft",
   run: async ({ state, ctx, done, next }) => {
     const cached = await ctx.findPublished(state.ticketId)
     if (cached) {

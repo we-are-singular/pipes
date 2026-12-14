@@ -6,7 +6,7 @@ description: Serve Pipes' fail-closed stateless Web Standard /v1 API from PipeSe
 import { Aside, CardGrid, LinkCard, TabItem, Tabs } from "@astrojs/starlight/components"
 import RequestGuardFlow from "../../../components/docs/RequestGuardFlow.astro"
 
-[`PipeApi`](/docs/reference/pipe-api/) is a stateless Web Standard (`Request -> Response`) HTTP control plane built on Hono. Every route delegates directly to [`PipeClient`](/docs/reference/pipe-client/), holds no worker state or step code, and returns predictable JSON envelopes.
+[`PipeApi`](/docs/reference/pipe-api/) is a stateless Web Standard (`Request -> Response`) HTTP control plane built on Hono. Every route delegates directly to [`PipeClient`](/docs/reference/pipe-client/), executes no worker loop, and returns predictable JSON envelopes.
 
 ## Ways to create and serve `PipeApi`
 
@@ -16,10 +16,14 @@ import RequestGuardFlow from "../../../components/docs/RequestGuardFlow.astro"
 Pass `http` to [`PipeServer`](/docs/reference/pipe-server/) to bind automatically at the end of `server.start()` and close first during `server.stop()`.
 
 ```ts
-const server = new pipes.PipeServer({
+import { PipeServer } from "@we-are-singular/pipes"
+import { ctx } from "./ctx.ts"
+import { orderWorkflow } from "./workflows/order.ts"
+
+const server = new PipeServer({
   workflows: [orderWorkflow],
   database: { sqlite: "./pipes.db" },
-  ctx: () => ({ /* ... */ }),
+  ctx,
   http: {
     host: "127.0.0.1",
     port: 3000,
@@ -50,14 +54,14 @@ console.log("API listening at", api.address!.url)
   </TabItem>
   <TabItem label="Standalone stateless API">
 
-Use [`PipeApi.open()`](/docs/reference/pipe-api/) in an API-only process importing only [`WorkflowSpec`](/docs/reference/workflows/) (zero step handlers or worker SDKs). It owns its database pool and publishes cancel notifications over PostgreSQL `LISTEN`/`NOTIFY`. Always pass `database`—omitting it opens an isolated `:memory:` SQLite database with no worker.
+Use [`PipeApi.open()`](/docs/reference/pipe-api/) in a stateless API pod that executes no worker loop. It owns its database pool and publishes cancel notifications over PostgreSQL `LISTEN`/`NOTIFY`. Always pass `database`—omitting it opens an isolated `:memory:` SQLite database with no worker.
 
 ```ts
 import { PipeApi } from "@we-are-singular/pipes"
-import { orderSpec } from "./workflows/spec.js"
+import { orderWorkflow } from "./workflows/order.ts"
 
 const api = await PipeApi.open({
-  workflows: [orderSpec],
+  workflows: [orderWorkflow],
   database: { postgresUrl: process.env.DATABASE_URL! },
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
 })
@@ -141,6 +145,6 @@ Mount `PipeApi` into Node `http`/`https`, Fastify v5, Express, or Hono via its f
   <LinkCard
     title="Remote client & parity"
     href="/docs/remote-client/"
-    description="Call PipeApi over HTTP from server-side services using createHttpPipeClient."
+    description="Call PipeApi over HTTP from server-side services using PipeClient.http."
   />
 </CardGrid>

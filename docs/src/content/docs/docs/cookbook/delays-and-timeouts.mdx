@@ -44,10 +44,47 @@ This standalone recipe runs on [SQLite](/docs/adapters/sqlite/) (`":memory:"`) w
 Save as `delays-and-timeouts.ts` and run directly with Node 26.
 
 ```ts title="delays-and-timeouts.ts"
-import { createPipes, PipeServer } from "@we-are-singular/pipes"
+import { defineContext, defineWorkflow, PipeServer, type InferContext } from "@we-are-singular/pipes"
 import { z } from "zod"
 
-// 1. Pure workflow contract & schemas
+const reminders: string[] = []
+const escalations: string[] = []
+const timeouts: string[] = []
+
+// 1. Typed application context
+const ctx = defineContext(() => ({
+  checkFraud: async (_orderId: string, signal: AbortSignal) => {
+    signal.throwIfAborted()
+    return { score: 0.04 }
+  },
+  reserveStock: async (_sku: string, signal: AbortSignal) => {
+    signal.throwIfAborted()
+    return { reserved: true as const }
+  },
+  requestPartnerApproval: async (orderId: string, signal: AbortSignal) => {
+    signal.throwIfAborted()
+    return { partnerJobId: `pjob-${orderId}` }
+  },
+  sendReminder: async (orderId: string, partnerJobId: string, signal: AbortSignal) => {
+    signal.throwIfAborted()
+    reminders.push(`${orderId}:${partnerJobId}`)
+  },
+  completeOrder: async (_orderId: string, _ref: string, signal: AbortSignal) => {
+    signal.throwIfAborted()
+  },
+  escalateOrder: async (orderId: string, signal: AbortSignal) => {
+    signal.throwIfAborted()
+    escalations.push(orderId)
+  },
+}))
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<typeof ctx>
+  }
+}
+
+// 2. Workflow schemas & single-file definition
 const PartnerApproval = z.object({
   approvalRef: z.string().min(1),
 })
@@ -66,130 +103,84 @@ const OrderState = z.object({
     .default("received"),
 })
 
-interface OrderContext {
-  readonly checkFraud: (orderId: string, signal: AbortSignal) => Promise<{ readonly score: number }>
-  readonly reserveStock: (sku: string, signal: AbortSignal) => Promise<{ readonly reserved: true }>
-  readonly requestPartnerApproval: (orderId: string, signal: AbortSignal) => Promise<{ readonly partnerJobId: string }>
-  readonly sendReminder: (orderId: string, partnerJobId: string, signal: AbortSignal) => Promise<void>
-  readonly completeOrder: (orderId: string, approvalRef: string, signal: AbortSignal) => Promise<void>
-  readonly escalateOrder: (orderId: string, signal: AbortSignal) => Promise<void>
-}
-
-const pipes = createPipes<OrderContext>()
-
-const fulfillment = pipes.workflow({
+const fulfillmentWorkflow = defineWorkflow({
   id: "order-fulfillment",
   state: OrderState,
-  steps: ["enrich", "awaitApproval", "cooldown", "finalize", "escalate"] as const,
   signals: { partner_approval: PartnerApproval },
   maxTransitions: 12,
+  steps: ({ step }) => [
+    step("enrich", {
+      run: async ({ state, ctx, signal, next, recordMetrics }) => {
+        const startedAt = performance.now()
+
+        // Fan out independent I/O inside one step; pass `signal` so cancel or timeout aborts both calls.
+        const [fraud, stock] = await Promise.all([
+          ctx.checkFraud(state.orderId, signal),
+          ctx.reserveStock(state.sku, signal),
+        ])
+        const { partnerJobId } = await ctx.requestPartnerApproval(state.orderId, signal)
+
+        recordMetrics({
+          counters: { externalChecks: 2, stockReserved: stock.reserved ? 1 : 0 },
+          spans: [{ name: "enrich.fanout", durationMs: Math.round(performance.now() - startedAt) }],
+        })
+
+        return next({ fraudScore: fraud.score, partnerJobId, status: "awaiting_approval" })
+      },
+    }),
+    step("awaitApproval", {
+      run: async ({ state, signalName, signalData, timedOutSignal, ctx, signal, waitFor, next }) => {
+        if (signalName === "partner_approval") {
+          const event = PartnerApproval.parse(signalData)
+          return next({ status: "approved", approvalRef: event.approvalRef })
+        }
+
+        if (timedOutSignal === "partner_approval") {
+          await ctx.sendReminder(state.orderId, state.partnerJobId ?? "unknown", signal)
+          return waitFor("partner_approval", {
+            timeoutMs: state.finalSlaMs,
+            onTimeout: { goto: "escalate" },
+            patch: { status: "reminded" },
+          })
+        }
+
+        // First entry (`timedOutSignal === null`): park for the initial SLA window.
+        // `onTimeout: "retry"` re-enters this step with `timedOutSignal === "partner_approval"`.
+        return waitFor("partner_approval", {
+          timeoutMs: state.firstSlaMs,
+          onTimeout: "retry",
+          patch: { status: "awaiting_approval" },
+        })
+      },
+    }),
+    step("cooldown", {
+      run: ({ state, sleep }) => {
+        // Parks durably in `status: "sleeping"` (0 worker slots), then advances automatically to `finalize`.
+        return sleep(state.settleDelayMs, { patch: { status: "cooling_down" } })
+      },
+    }),
+    step("finalize", {
+      run: async ({ state, ctx, signal, done }) => {
+        await ctx.completeOrder(state.orderId, state.approvalRef ?? "", signal)
+        // Return `done()` so the happy path ends cleanly without falling through to `escalate`.
+        return done({ status: "fulfilled" })
+      },
+    }),
+    step("escalate", {
+      run: async ({ state, ctx, signal, done }) => {
+        await ctx.escalateOrder(state.orderId, signal)
+        return done({ status: "escalated" })
+      },
+    }),
+  ],
 })
-
-// 2. Workflow steps
-const enrich = fulfillment.step("enrich", {
-  run: async ({ state, ctx, signal, next, recordMetrics }) => {
-    const startedAt = performance.now()
-
-    // Fan out independent I/O inside one step; pass `signal` so cancel or timeout aborts both calls.
-    const [fraud, stock] = await Promise.all([
-      ctx.checkFraud(state.orderId, signal),
-      ctx.reserveStock(state.sku, signal),
-    ])
-    const { partnerJobId } = await ctx.requestPartnerApproval(state.orderId, signal)
-
-    recordMetrics({
-      counters: { externalChecks: 2, stockReserved: stock.reserved ? 1 : 0 },
-      spans: [{ name: "enrich.fanout", durationMs: Math.round(performance.now() - startedAt) }],
-    })
-
-    return next({ fraudScore: fraud.score, partnerJobId, status: "awaiting_approval" })
-  },
-})
-
-const awaitApproval = fulfillment.step("awaitApproval", {
-  run: async ({ state, signalName, signalData, timedOutSignal, ctx, signal, waitFor, next }) => {
-    if (signalName === "partner_approval") {
-      const event = PartnerApproval.parse(signalData)
-      return next({ status: "approved", approvalRef: event.approvalRef })
-    }
-
-    if (timedOutSignal === "partner_approval") {
-      await ctx.sendReminder(state.orderId, state.partnerJobId ?? "unknown", signal)
-      return waitFor("partner_approval", {
-        timeoutMs: state.finalSlaMs,
-        onTimeout: { goto: "escalate" },
-        patch: { status: "reminded" },
-      })
-    }
-
-    // First entry (`timedOutSignal === null`): park for the initial SLA window.
-    // `onTimeout: "retry"` re-enters this step with `timedOutSignal === "partner_approval"`.
-    return waitFor("partner_approval", {
-      timeoutMs: state.firstSlaMs,
-      onTimeout: "retry",
-      patch: { status: "awaiting_approval" },
-    })
-  },
-})
-
-const cooldown = fulfillment.step("cooldown", {
-  run: ({ state, sleep }) => {
-    // Parks durably in `status: "sleeping"` (0 worker slots), then advances automatically to `finalize`.
-    return sleep(state.settleDelayMs, { patch: { status: "cooling_down" } })
-  },
-})
-
-const finalize = fulfillment.step("finalize", {
-  run: async ({ state, ctx, signal, done }) => {
-    await ctx.completeOrder(state.orderId, state.approvalRef ?? "", signal)
-    // Return `done()` so the happy path ends cleanly without falling through to `escalate`.
-    return done({ status: "fulfilled" })
-  },
-})
-
-const escalate = fulfillment.step("escalate", {
-  run: async ({ state, ctx, signal, done }) => {
-    await ctx.escalateOrder(state.orderId, signal)
-    return done({ status: "escalated" })
-  },
-})
-
-const fulfillmentWorkflow = fulfillment.build([enrich, awaitApproval, cooldown, finalize, escalate])
 
 // 3. Runnable demo exercising approval + cooldown and SLA reminder -> escalation
-const reminders: string[] = []
-const escalations: string[] = []
-const timeouts: string[] = []
-
-const server = new PipeServer<OrderContext>({
+const server = new PipeServer({
   workflows: [fulfillmentWorkflow],
+  ctx,
   database: { sqlite: ":memory:" },
   logger: { level: "silent" },
-  ctx: () => ({
-    checkFraud: async (_orderId, signal) => {
-      signal.throwIfAborted()
-      return { score: 0.04 }
-    },
-    reserveStock: async (_sku, signal) => {
-      signal.throwIfAborted()
-      return { reserved: true }
-    },
-    requestPartnerApproval: async (orderId, signal) => {
-      signal.throwIfAborted()
-      return { partnerJobId: `pjob-${orderId}` }
-    },
-    sendReminder: async (orderId, partnerJobId, signal) => {
-      signal.throwIfAborted()
-      reminders.push(`${orderId}:${partnerJobId}`)
-    },
-    completeOrder: async (_orderId, _ref, signal) => {
-      signal.throwIfAborted()
-    },
-    escalateOrder: async (orderId, signal) => {
-      signal.throwIfAborted()
-      escalations.push(orderId)
-    },
-  }),
   hooks: {
     "wait:timeout": event => {
       timeouts.push(`${event.stepId}:${event.signal}`)
@@ -200,7 +191,7 @@ const server = new PipeServer<OrderContext>({
 await server.start()
 try {
   // Path A: Parallel fan-out -> partner approval -> durable sleep cooldown -> finalize
-  const { run: fast } = await server.client.trigger(fulfillment.id, {
+  const { run: fast } = await server.client.trigger("order-fulfillment", {
     externalKey: "ord-100",
     state: { orderId: "ord-100", sku: "SKU-42", firstSlaMs: 1_000, finalSlaMs: 1_000, settleDelayMs: 60 },
   })
@@ -209,7 +200,7 @@ try {
   console.info(`ord-100 -> status=${fastDone.state.status}, checks=${fastDone.metrics.counters.externalChecks}`)
 
   // Path B: First SLA timeout -> reminder sent -> second SLA timeout -> escalate
-  const { run: stalled } = await server.client.trigger(fulfillment.id, {
+  const { run: stalled } = await server.client.trigger("order-fulfillment", {
     externalKey: "ord-200",
     state: { orderId: "ord-200", sku: "SKU-99", firstSlaMs: 120, finalSlaMs: 120, settleDelayMs: 50 },
   })

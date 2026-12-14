@@ -1,6 +1,6 @@
 ---
 title: FAQ
-description: Direct answers to common architectural questions about Pipes, keys, rolling deploys, state constraints, retries, and storage backends.
+description: Direct answers to common architectural questions about Pipes, keys, rolling deploys, end-to-end client typing, state constraints, retries, and storage backends.
 ---
 
 import { CardGrid, LinkCard } from "@astrojs/starlight/components"
@@ -12,9 +12,9 @@ Pipes builds on [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) 
 Pipes provides the application-level workflow model:
 
 - **Typed JSON state** managed by Immer with Standard Schema v1 validation and an append-only patch history.
-- **Explicit [control directives](/docs/reference/directives/)** (`next`, `done`, `goto`, `retry`, `waitFor`, `sleep`) with hard loop bounds (`maxAttempts`, `maxVisits`, `maxTransitions`).
+- **Explicit [control directives](/docs/reference/directives/)** (`next`, `done`, `goto`, `retry`, `waitFor`, `sleep`) with compile-time `goto()` target checking and hard loop bounds (`maxAttempts`, `maxVisits`, `maxTransitions`).
 - **Queryable operations** via [`PipeClient`](/docs/reference/pipe-client/) for filtering runs, inspecting ledgers, buffering early signals, and serializing active work per entity.
-- **Stateless HTTP control plane** ([`PipeApi`](/docs/reference/pipe-api/)) and remote [`createHttpPipeClient`](/docs/reference/http-client/).
+- **Stateless HTTP control plane** ([`PipeApi`](/docs/reference/pipe-api/)) and zero-runtime-import remote [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp).
 
 For table operations, see [Database & migrations](/docs/deploying/database/). For internal mechanics, see [How Pipes works internally](/docs/extending/architecture/).
 
@@ -22,9 +22,9 @@ For table operations, see [Database & migrations](/docs/deploying/database/). Fo
 
 | Key | Where set | Scope & purpose |
 | --- | --- | --- |
-| `externalKey` | [`client.trigger()`](/docs/reference/pipe-client/) | Domain correlation ID (for example, `"order-42"`). Query with `listRuns({ externalKey })`. Non-unique by default unless `database.uniqueExternalKey: true` is set. |
+| `externalKey` | [`client.trigger()`](/docs/reference/pipe-client/) | Domain correlation ID (for example, `"order-42"`). Query with `listRuns({ externalKey })`. Non-unique by default unless `uniqueExternalKey: true` is set. |
 | `idempotencyKey` | `client.trigger()`, `client.signal()` | Request deduplication for retried callers. Scoped per `(workflowId, idempotencyKey)` on triggers and `(runId, signal, idempotencyKey)` on signals; mismatched payloads throw [`idempotency_conflict`](/docs/reference/errors/). |
-| `concurrencyKey` | [`workflow({ concurrencyKey })`](/docs/reference/workflows/) | Mutual exclusion across active runs. Computed once from initial state at `trigger()`/`retry()` and scoped **namespace-wide across all workflows** (prefix keys like `account:${id}`). Competing runs yield without failing; parked `waitFor`/`sleep` runs release the lock. |
+| `concurrencyKey` | [`defineWorkflow({ concurrencyKey })`](/docs/reference/workflows/) | Mutual exclusion across active runs. Computed once from initial state at `trigger()`/`retry()` and scoped **namespace-wide across all workflows** (prefix keys like `account:${id}`). Competing runs yield without failing; parked `waitFor`/`sleep` runs release the lock. |
 
 ## How do rolling deploys and `version` affect parked runs?
 
@@ -34,13 +34,15 @@ Keep rolling deploys safe for in-flight and parked runs:
 
 - **Keep state changes backward-compatible:** Make new fields optional or add `.default(...)` values so persisted state validates on resume.
 - **Preserve step IDs and signal names** until all runs parked on them finish or are canceled.
-- **Track rollouts with `version`:** Recorded on every [`PipeRun`](/docs/reference/run-models/) (`workflowVersion`). For breaking step or schema changes alongside long-lived waits, deploy a new workflow ID (such as `"order-fulfillment-v2"`) until old runs drain.
+- **Track rollouts with `version`:** Recorded on every [`PipeRun`](/docs/reference/runs/#piperun) (`workflowVersion`). For breaking step or schema changes alongside long-lived waits, deploy a new workflow ID (such as `"order-fulfillment-v2"`) until old runs drain.
 
-## Why is `client.trigger()` runtime-validated instead of statically typed per workflow ID?
+## How does `PipeClient` type `trigger()`, `getRun()`, and `signal()` across in-process and remote HTTP callers?
 
-[`PipeClient`](/docs/reference/pipe-client/) is one interface shared across `server.client`, [`openPipeClient`](/docs/reference/pipe-client/), and remote [`createHttpPipeClient`](/docs/reference/http-client/) (which does not import workflow definitions). Because one client can address any workflow ID dynamically, `trigger(workflowId, { state })` accepts `Record<string, unknown>` and validates `state` at runtime against the workflow schema.
+[`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) derives allowed workflow IDs, initial `state` inputs, `PipeRun` state shapes, and declarative signal payload types directly from `TWorkflows`:
 
-For compile-time checking at call sites, export a typed wrapper alongside `spec.ts` (for example, `triggerOrder(client, state: OrderInput)`).
+- **In-process (`server.client`) and direct DB (`PipeClient.open({ workflows, database })`):** Infer `TWorkflows` automatically from the `workflows` tuple passed at construction.
+- **Remote HTTP (`PipeClient.http<WorkerServer>({ baseUrl, token })`):** Unwraps `typeof server` (or `typeof api`, a workflow tuple, or a single workflow definition) via TypeScript's erased `import type { WorkerServer } from "./server.ts"`, giving remote BFFs and services full compile-time checking with zero runtime worker imports.
+- **Dynamic callers (`PipeClient.http({ baseUrl, token })`):** Omitting the type parameter widens `workflowId` to `string` and `state` to `Record<string, unknown>`, while `PipeServer` and `PipeApi` always enforce Standard Schema validation at runtime.
 
 ## Why does Pipes not include a built-in web UI?
 
@@ -70,7 +72,8 @@ Steps often call paid LLM APIs, trigger webhooks, or mutate external systems. Au
 Pipes therefore sets [`DEFAULT_STEP_RETRY_POLICY`](/docs/reference/steps/) to `maximumAttempts: 1`. Opt in per step for idempotent operations:
 
 ```ts
-const fetchDocs = workflow.step("fetch_docs", {
+const fetchDocs = step({
+  id: "fetch_docs",
   retryPolicy: { maximumAttempts: 4, initialIntervalMs: 1_000, backoffCoefficient: 2 },
   run: async ({ ctx }) => ctx.fetchExternalDocs(),
 })
@@ -82,7 +85,7 @@ Semantic [`retry()`](/docs/reference/directives/) loops are separate and default
 
 A run parked on `waitFor("approval")` can resume days later on a **different worker process** after a deploy or crash. An inline JavaScript schema passed to `waitFor()` cannot be serialized into PostgreSQL or SQLite.
 
-Declare schemas statically on `workflow({ signals })` or `step({ signals })` so every worker validates payloads deterministically on resume. Inline `waitFor(name, { schema })` is ignored at runtime and logs a warning when no declarative schema exists.
+Declare schemas statically on `defineWorkflow({ signals })` or `step({ signals })` so every worker validates payloads deterministically on resume. Inline `waitFor(name, { schema })` is ignored at runtime and logs a warning when no declarative schema exists.
 
 ## Does Pipes support fan-out / parallel steps?
 
@@ -92,7 +95,7 @@ Inside a single step, use standard TypeScript concurrency (`Promise.all`, `Promi
   <LinkCard
     title="Core concepts"
     href="/docs/concepts/"
-    description="Workflow contracts, durable execution, and replay guarantees."
+    description="Workflow definitions, context lifecycles, durable execution, and replay guarantees."
   />
   <LinkCard
     title="Reference overview"

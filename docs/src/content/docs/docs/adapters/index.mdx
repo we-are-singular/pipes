@@ -28,7 +28,7 @@ Mount a [`PipeApi`](/docs/reference/pipe-api/) from a running [`PipeServer`](/do
 
 ```ts
 import { PipeServer } from "@we-are-singular/pipes"
-import { triageWorkflow } from "./workflows/steps.js"
+import { triageWorkflow } from "./workflows/triage.ts"
 
 // SQLite paths must live in an existing directory (node:sqlite does not create missing folders like .pipes/).
 const server = new PipeServer({
@@ -53,7 +53,7 @@ const api = server.api({
 
 ## Storage backends
 
-[`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`openPipeClient()`](/docs/reference/pipe-client/) each accept one [`DatabaseConfig`](/docs/reference/pipe-server/) for both the OpenWorkflow engine and the [`pipes_*` tables](/docs/deploying/database/).
+[`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`PipeClient.open()`](/docs/reference/pipe-client/) each accept one [`DatabaseConfig`](/docs/reference/pipe-server/) for both the OpenWorkflow engine and the [`pipes_*` tables](/docs/deploying/database/).
 
 | Backend | `DatabaseConfig` | Persistence | Multi-node & cancel |
 | --- | --- | --- | --- |
@@ -83,7 +83,7 @@ Pipes requires **Node.js 26+** (ESM only). Install optional peer dependencies on
     Pair [SQLite WAL](/docs/adapters/sqlite/) (`{ sqlite: "./pipes.db" }`) with [Fastify](/docs/adapters/fastify/), [Express](/docs/adapters/express/), [Hono](/docs/adapters/hono/), or [Node.js HTTP](/docs/adapters/node/). See the [Fastify + SQLite service recipe](/docs/cookbook/fastify-sqlite/).
   </Card>
   <Card title="Multi-node production cluster" icon="rocket">
-    Use [PostgreSQL](/docs/adapters/postgresql/) with stateless `PipeApi.open()` replicas (importing only pure [`WorkflowSpec`](/docs/reference/workflows/) modules) and N `PipeServer` workers. See [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/).
+    Use [PostgreSQL](/docs/adapters/postgresql/) with stateless `PipeApi.open()` replicas (importing [`defineWorkflow()`](/docs/reference/workflows/) definitions without worker `ctx` dependencies) and N `PipeServer` workers. See [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/).
   </Card>
   <Card title="Standalone control plane" icon="setting">
     Run `api.listen()` or `PipeServer({ http })` for a dedicated control plane with zero web-framework dependencies. See [Node.js HTTP](/docs/adapters/node/).

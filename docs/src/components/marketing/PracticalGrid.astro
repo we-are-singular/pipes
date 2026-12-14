@@ -33,11 +33,11 @@ const pipesOwns = [
   { term: "Frozen state", detail: "Immer + Standard Schema validation with RFC-6902 diffs" },
   { term: "Bounded loops", detail: "Enforced maxAttempts, maxVisits, maxTransitions, onExhausted" },
   { term: "Signals & locks", detail: "Buffered signals and cross-node concurrencyKey locks" },
-  { term: "Stateless /v1 API", detail: "Fail-closed auth with createHttpPipeClient parity" },
+  { term: "Stateless /v1 API", detail: "Fail-closed auth with PipeClient.http parity" },
 ] as const
 
 const youKeep = [
-  { term: "Any AI or SDK", detail: "Inject any AI SDK, HTTP client, or service via ctx()" },
+  { term: "Any AI or SDK", detail: "Inject any AI SDK, HTTP client, or service via defineContext()" },
   { term: "Prompts & tools", detail: "Plain TypeScript modules with zero vendor lock-in" },
   { term: "Auth & tenancy", detail: "Bearer tokens, JWTs, or custom verify(req) checks" },
   { term: "Your database", detail: "Keep your ORM and tables; Pipes uses its own schema" },

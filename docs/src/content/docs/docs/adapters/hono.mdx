@@ -45,7 +45,7 @@ import { Hono } from "hono"
 import { PipeServer } from "@we-are-singular/pipes"
 import { mountPipeApi } from "@we-are-singular/pipes/http/hono"
 import { toNodeHandler } from "@we-are-singular/pipes/http/node"
-import { triageWorkflow } from "./workflows/steps.js"
+import { triageWorkflow } from "./workflows/triage.ts"
 
 const server = new PipeServer({
   workflows: [triageWorkflow],
@@ -125,14 +125,14 @@ tenantApp.route("/projects/:projectId/pipes", pipesHonoApp(api))
 
 ### `api.fetch(request: Request): Promise<Response>`
 
-Call `api.fetch(request)` in custom Fetch hosts or wrappers (passing pure [`WorkflowSpec`](/docs/reference/workflows/) modules):
+Call `api.fetch(request)` in custom Fetch hosts or wrappers (passing [`defineWorkflow()`](/docs/reference/workflows/) definitions):
 
 ```ts
 import { PipeApi } from "@we-are-singular/pipes"
-import { triageSpec } from "./workflows/spec.js"
+import { triageWorkflow } from "./workflows/triage.ts"
 
 const api = await PipeApi.open({
-  workflows: [triageSpec],
+  workflows: [triageWorkflow],
   database: { postgresUrl: process.env.DATABASE_URL! },
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
 })
@@ -163,7 +163,7 @@ const runs = await api.request("/v1/runs?limit=10", {
 ```
 
 <Aside type="note" title="Node.js 26 runtime requirement">
-  `PipeApi.fetch()` uses Web Standard types, but storage drivers require Node.js 26+ (`node:sqlite`, `node:crypto`, `postgres.js`). From edge or browser runtimes, call `PipeApi` over HTTPS with [`createHttpPipeClient`](/docs/reference/http-client/) ([Remote client](/docs/remote-client/)).
+  `PipeApi.fetch()` uses Web Standard types, but storage drivers require Node.js 26+ (`node:sqlite`, `node:crypto`, `postgres.js`). From edge or browser runtimes, call `PipeApi` over HTTPS with [`PipeClient.http()`](/docs/reference/pipe-client/#pipeclienthttp) ([Remote client](/docs/remote-client/)).
 </Aside>
 
 ## Troubleshooting

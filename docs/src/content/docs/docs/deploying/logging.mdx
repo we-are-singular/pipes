@@ -5,7 +5,7 @@ description: Configure safe structured logging with @we-are-singular/logger, use
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 
-Pipes ships with structured logging powered by `@we-are-singular/logger`. Pass plain `LoggerOptions`—or a pre-built `LoggerClass` instance—to [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), or [`openPipeClient()`](/docs/reference/pipe-client/) with no extra logging package required.
+Pipes ships with structured logging powered by `@we-are-singular/logger`. Pass plain `LoggerOptions`—or a pre-built `LoggerClass` instance—to [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), or [`PipeClient.open()`](/docs/reference/pipe-client/) with no extra logging package required.
 
 ## Safe defaults and redaction boundaries
 
@@ -34,7 +34,10 @@ Every `ctx({ logger })` and `step.run({ logger })` receives an immutable child l
 Because child loggers are immutable, adding step-local bindings with `logger.withBindings(...)` never mutates sibling steps or `server.logger`:
 
 ```ts
-const submitClaim = claimWorkflow.step("submit", {
+const step = defineStep<ClaimState>()
+
+export const submitClaim = step({
+  id: "submit",
   run: async ({ state, ctx, logger, next }) => {
     const stepLog = logger.withBindings({ claimId: state.claimId })
     stepLog.info("Submitting claim to carrier")
@@ -54,8 +57,9 @@ const submitClaim = claimWorkflow.step("submit", {
 Pass a partial `LoggerOptions` object to customize application name, log level, or error mode while keeping Pipes' defaults for any omitted fields:
 
 ```ts
-const server = new pipes.PipeServer({
+const server = new PipeServer({
   workflows: [invoiceWorkflow],
+  ctx,
   database: { postgresUrl: process.env.DATABASE_URL! },
   logger: {
     app: "billing-workers",
@@ -80,8 +84,9 @@ const appLogger = createLogger({
   errorMode: "safe",
 })
 
-const server = new pipes.PipeServer({
+const server = new PipeServer({
   workflows: [orderWorkflow],
+  ctx,
   database: { postgresUrl: process.env.DATABASE_URL! },
   logger: appLogger,
 })

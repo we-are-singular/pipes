@@ -13,7 +13,7 @@ Every step returns a branded [control directive](/docs/reference/directives/) de
 | --- | --- | --- |
 | **`next`** | `next(patch?)` | Applies optional `patch` and advances to the next step. On the final step, marks the run `completed`. |
 | **`done`** | `done(patch?)` | Applies optional `patch` and marks the run `completed` immediately. |
-| **`goto`** | `goto(stepId, { patch?, note? })` | Applies `patch` and jumps to `stepId`. Resets `attempt = 1`, `infraAttempt = 1`, and increments `visit` on `stepId` (including self-`goto`). |
+| **`goto`** | `goto(stepId, { patch?, note? })` | Applies `patch` and jumps to `stepId` (checked at compile time by [`defineWorkflow`](/docs/workflows/)). Resets `attempt = 1`, `infraAttempt = 1`, and increments `visit` on `stepId` (including self-`goto`). |
 | **`retry`** | `retry({ patch?, note?, delayMs? })` | Applies `patch` and re-runs the **current** step (`attempt + 1`, `infraAttempt = 1`). `delayMs > 0` parks in `sleeping`. Escalates via `onExhausted` past `maxAttempts`. |
 | **`waitFor`** | `waitFor(signal, { patch?, meta?, timeoutMs?, onTimeout? })` | Applies `patch` and parks in `waiting` (0 worker slots) until [`client.signal()`](/docs/reference/pipe-client/) arrives or `timeoutMs` (default 14 days) expires. |
 | **`sleep`** | `sleep(durationMs, { patch? })` | Applies `patch`, parks in `sleeping` (0 worker slots) for `durationMs`, then **advances to the next step** (or completes on the final step). |
@@ -67,31 +67,73 @@ Configure [`ExhaustedPolicy`](/docs/reference/directives/) per step or in `workf
 
 - **`"fail"` (default):** Fails immediately with `attempts_exhausted` or `cycle_limit_exceeded`.
 - **`{ waitFor: "signal_name", meta? }`:** Parks in `waiting` (14-day default timeout, `onTimeout: "fail"`), merges `{ ...meta, exhausted: true, reason }` into `run.waiting.meta`, and resets `attempt = 1` when an operator resumes or redirects the run via `client.signal()`.
-- **`{ goto: "fallback_step" }`:** Redirects once with re-escalation disabled so fallback cycles always terminate.
+- **`{ goto: "fallback_step" }`:** Redirects once with re-escalation disabled so fallback cycles always terminate. `defineWorkflow` checks `onExhausted.goto` targets at compile time and runtime.
 
 ```ts
-const workflow = pipes.workflow({
+import { defineWorkflow } from "@we-are-singular/pipes"
+
+export const contentPipeline = defineWorkflow({
   id: "content-pipeline",
   state: PipelineState,
-  steps: ["draft", "review", "escalate"] as const,
   maxTransitions: 20,
   defaults: {
     maxAttempts: 3,
     maxVisits: 4,
     onExhausted: "fail",
   },
+  steps: ({ step }) => [
+    step("draft", {
+      maxAttempts: 2,
+      maxVisits: 3,
+      onExhausted: { goto: "escalate" },
+      run: ({ state, next, retry }) =>
+        state.ready ? next() : retry({ note: "Waiting for content check" }),
+    }),
+    step("review", {
+      run: ({ next }) => next(),
+    }),
+    step("escalate", {
+      run: ({ done }) => done({ escalated: true }),
+    }),
+  ],
 })
+```
 
-const draft = workflow.step("draft", {
-  maxAttempts: 2,
-  maxVisits: 3,
-  onExhausted: { goto: "escalate" },
-  run: ({ state, next, retry }) => {
-    if (!state.ready) {
-      return retry({ note: "Waiting for content check" })
-    }
-    return next()
-  },
+#### Target-step placement for multi-step backward `goto` loops
+
+`maxVisits` and `onExhausted` are evaluated on the **target** step being entered, not on the step that calls `goto()`. In a two-step backward loop (`build -> canary -> goto("build")`), putting `maxVisits: 2, onExhausted: { goto: "rollback" }` only on `canary` lets `build` execute a **wasted 3rd time** before `build`'s `next()` hits `canary`'s limit. Place `maxVisits` and `onExhausted` on the loop entry target (`build`) so the 2nd failed canary transitions directly to `rollback`:
+
+```ts
+export const releasePipeline = defineWorkflow({
+  id: "release-pipeline",
+  state: ReleaseState,
+  steps: ({ step }) => [
+    step("build", {
+      // Evaluated when canary calls goto("build"): 3rd visit redirects straight to rollback.
+      maxVisits: 2,
+      onExhausted: { goto: "rollback" },
+      run: async ({ state, ctx, next }) => {
+        const artifact = await ctx.buildArtifact(state.releaseId)
+        return next(draft => {
+          draft.artifacts.push(artifact)
+        })
+      },
+    }),
+    step("canary", {
+      maxVisits: 2,
+      onExhausted: { goto: "rollback" },
+      run: async ({ state, ctx, done, goto }) => {
+        const healthy = await ctx.checkCanary(state.releaseId)
+        return healthy ? done({ status: "released" }) : goto("build", { note: "Canary failed" })
+      },
+    }),
+    step("rollback", {
+      run: async ({ state, ctx, done }) => {
+        await ctx.rollback(state.releaseId)
+        return done({ status: "rolled_back" })
+      },
+    }),
+  ],
 })
 ```
 

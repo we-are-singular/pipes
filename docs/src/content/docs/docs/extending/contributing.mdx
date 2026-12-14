@@ -107,11 +107,11 @@ For native Web Standard frameworks (such as H3 v2, Elysia, or WinterCG runtimes)
 
 ### Run the shared `PipeClient` parity suite
 
-Every HTTP adapter must pass the shared parity suite in `tests/integration/client/parity.ts`. It drives every [`PipeClient`](/docs/reference/pipe-client/) method (`listWorkflows`, `getWorkflow`, `getWorkflowSummary`, `trigger`, `getRun`, `listRuns`, `listSteps`, `listHistory`, `signal`, `cancel`, `retry`, `waitForRun`) over `createHttpPipeClient` so transport bugs surface immediately:
+Every HTTP adapter must pass the shared parity suite in `tests/integration/client/parity.ts`. It drives every [`PipeClient`](/docs/reference/pipe-client/) method (`listWorkflows`, `getWorkflow`, `getWorkflowSummary`, `trigger`, `getRun`, `listRuns`, `listSteps`, `listHistory`, `signal`, `cancel`, `retry`, `waitForRun`) over [`PipeClient.http()`](/docs/reference/pipe-client/#pipeclienthttp) so transport bugs surface immediately:
 
 ```ts
 import { afterEach, describe, expect, it } from "vitest"
-import { createHttpPipeClient, PipeServer } from "../../../src/index.js"
+import { PipeClient, PipeServer } from "../../../src/index.js"
 import { defineClientParitySuite, type ClientHarness } from "../client/parity.js"
 import { AUTH, bearer, TOKEN, workerWorkflows } from "../http/helpers.js"
 
@@ -120,7 +120,7 @@ const harness: ClientHarness = {
   async open(workflows) {
     // Start a PipeServer, mount your adapter at "/pipes", and listen on 127.0.0.1:0.
     const { url } = await startMyFramework({ workflows, prefix: "/pipes", auth: AUTH })
-    return createHttpPipeClient({ baseUrl: url, token: TOKEN })
+    return PipeClient.http({ baseUrl: url, token: TOKEN })
   },
   async close() {
     await closeMyFramework()

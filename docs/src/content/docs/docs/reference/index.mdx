@@ -5,7 +5,7 @@ description: Package exports map, Node 26+ ESM requirements, optional peer depen
 
 import { Aside } from "@astrojs/starlight/components"
 
-Public APIs, directives, transition rules, HTTP endpoints, and testing helpers for `@we-are-singular/pipes`. For conceptual walkthroughs, see [Core concepts](/docs/concepts/); for production operations, see [Deploying](/docs/deploying/); for runnable end-to-end patterns, see the [Cookbook](/docs/cookbook/).
+Public APIs, dependency injection, directives, transition rules, run inspection, HTTP endpoints, and testing helpers for `@we-are-singular/pipes`. For conceptual walkthroughs, see [Core concepts](/docs/concepts/); for production operations, see [Deploying](/docs/deploying/); for runnable end-to-end patterns, see the [Cookbook](/docs/cookbook/).
 
 ## Reference pages
 
@@ -14,10 +14,18 @@ Public APIs, directives, transition rules, HTTP endpoints, and testing helpers f
 <div class="api-reference-grid">
   <div class="api-reference-card">
     <div>
+      <code>Context</code>
+      <span>Authoring</span>
+    </div>
+    <p><code>defineContext</code>, the three context lifecycles, <code>PipeRegister</code> ambient typing, <code>PipeCtxInfo</code>, <code>Symbol.asyncDispose</code> cleanup, and retry semantics.</p>
+    <strong><a href="/docs/reference/context/">Open Context →</a></strong>
+  </div>
+  <div class="api-reference-card">
+    <div>
       <code>Workflows</code>
       <span>Authoring</span>
     </div>
-    <p><code>createPipes</code>, <code>definePipeWorkflowSpec</code>, <code>defineWorkflow</code>, workflow builder, <code>WorkflowGraph</code>, default bounds, and JSON state rules.</p>
+    <p><code>defineWorkflow</code>, compile-time <code>goto()</code> checks, <code>WorkflowOptions</code>, <code>WorkflowGraph</code>, default bounds, and JSON state rules.</p>
     <strong><a href="/docs/reference/workflows/">Open Workflows →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -25,7 +33,7 @@ Public APIs, directives, transition rules, HTTP endpoints, and testing helpers f
       <code>Steps</code>
       <span>Authoring</span>
     </div>
-    <p><code>workflow.step()</code>, <code>defineStep</code>, step options, execution contexts, <code>StepRetryPolicy</code>, and <code>DEFAULT_STEP_RETRY_POLICY</code>.</p>
+    <p><code>defineStep</code>, inline <code>step()</code>, execution contexts, <code>recordMetrics()</code> (<code>StepMetrics</code>, <code>RunMetrics</code>, <code>StepSpan</code>), and <code>StepRetryPolicy</code>.</p>
     <strong><a href="/docs/reference/steps/">Open Steps →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -46,27 +54,6 @@ Public APIs, directives, transition rules, HTTP endpoints, and testing helpers f
   </div>
 </div>
 
-### Models
-
-<div class="api-reference-grid">
-  <div class="api-reference-card">
-    <div>
-      <code>Run models</code>
-      <span>Data shapes</span>
-    </div>
-    <p><code>PipeRun</code>, <code>RunStatus</code>, <code>WaitInfo</code>, <code>RunError</code>, <code>StepAttemptRecord</code>, <code>TransitionRecord</code>, pagination, and filters.</p>
-    <strong><a href="/docs/reference/run-models/">Open Run models →</a></strong>
-  </div>
-  <div class="api-reference-card">
-    <div>
-      <code>Telemetry models</code>
-      <span>Metrics &amp; spans</span>
-    </div>
-    <p>Framework-agnostic <code>StepMetrics</code>, <code>RunMetrics</code>, and <code>StepSpan</code> payloads with rollup and JSON rules.</p>
-    <strong><a href="/docs/reference/telemetry-models/">Open Telemetry models →</a></strong>
-  </div>
-</div>
-
 ### Runtime
 
 <div class="api-reference-grid">
@@ -75,7 +62,7 @@ Public APIs, directives, transition rules, HTTP endpoints, and testing helpers f
       <code>PipeServer</code>
       <span>Worker runtime</span>
     </div>
-    <p><code>PipeServer</code>, worker defaults, per-step <code>ctx()</code> disposal, <code>DatabaseConfig</code>, and <code>PipeLogger</code>.</p>
+    <p><code>PipeServer</code>, worker defaults, context wiring, graceful shutdown, <code>DatabaseConfig</code>, and <code>PipeLogger</code>.</p>
     <strong><a href="/docs/reference/pipe-server/">Open PipeServer →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -83,16 +70,16 @@ Public APIs, directives, transition rules, HTTP endpoints, and testing helpers f
       <code>PipeClient</code>
       <span>Control plane</span>
     </div>
-    <p><code>PipeClient</code>, <code>openPipeClient</code>, workflow inspection, and <code>trigger</code>/<code>signal</code>/<code>retry</code> semantics.</p>
+    <p><code>server.client</code>, <code>PipeClient.open</code>, <code>PipeClient.http&lt;TSource&gt;</code>, type inference helpers, workflow inspection, and typed run control methods.</p>
     <strong><a href="/docs/reference/pipe-client/">Open PipeClient →</a></strong>
   </div>
   <div class="api-reference-card">
     <div>
-      <code>HTTP client</code>
-      <span>Remote client</span>
+      <code>Runs &amp; history</code>
+      <span>Inspection</span>
     </div>
-    <p><code>createHttpPipeClient</code>, auth headers, timeouts, <code>waitForRun</code> budget caps, and <code>PipeError</code> reconstruction.</p>
-    <strong><a href="/docs/reference/http-client/">Open HTTP client →</a></strong>
+    <p><code>PipeRun</code>, <code>RunStatus</code>, <code>WaitInfo</code>, <code>RunError</code>, <code>StepAttemptRecord</code>, <code>TransitionRecord</code> patch diffs, pagination, and filters.</p>
+    <strong><a href="/docs/reference/runs/">Open Runs &amp; history →</a></strong>
   </div>
   <div class="api-reference-card">
     <div>
@@ -112,7 +99,7 @@ Public APIs, directives, transition rules, HTTP endpoints, and testing helpers f
       <code>PipeApi</code>
       <span>HTTP handler</span>
     </div>
-    <p>Stateless <code>PipeApi</code>, fail-closed auth, request guards, JSON envelopes, and exports for Node, Fastify, Express, and Hono adapters.</p>
+    <p>Stateless <code>PipeApi</code>, <code>PipeApi.open</code>, fail-closed auth, request guards, JSON envelopes, and exports for Node, Fastify, Express, and Hono adapters.</p>
     <strong><a href="/docs/reference/pipe-api/">Open PipeApi →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -133,7 +120,7 @@ Public APIs, directives, transition rules, HTTP endpoints, and testing helpers f
       <code>Testing harness</code>
       <span>pipes/testing</span>
     </div>
-    <p><code>createTestServer</code>, run/hook waiters, recorded hook events, and timeout behavior.</p>
+    <p><code>createTestServer</code>, <code>waitFor</code>, run/hook waiters, recorded hook events, and timeout behavior.</p>
     <strong><a href="/docs/reference/testing/">Open Testing harness →</a></strong>
   </div>
 </div>
@@ -150,7 +137,7 @@ Public APIs, directives, transition rules, HTTP endpoints, and testing helpers f
 
 | Subpath | Main exports | Reference |
 | --- | --- | --- |
-| `@we-are-singular/pipes` | `createPipes`, `definePipeWorkflowSpec`, `defineWorkflow`, `defineStep`, `PipeServer`, `openPipeClient`, `createHttpPipeClient`, `PipeApi`, `PipeError`, `NonRetriableError`, default constants | [Root export map](#root-export-map) |
+| `@we-are-singular/pipes` | `defineContext`, `defineStep`, `defineWorkflow`, `PipeServer`, `PipeApi`, `PipeClient`, `PipeError`, `NonRetriableError`, `isNonRetriableError`, `isPipeDirective`, default constants | [Root export map](#root-export-map) |
 | `@we-are-singular/pipes/testing` | `createTestServer` | [Testing harness](/docs/reference/testing/) |
 | `@we-are-singular/pipes/http/node` | `toNodeHandler`, `toWebRequest`, `answerWith`, `requestHead`, `hasWireBody` | [PipeApi](/docs/reference/pipe-api/#we-are-singularpipeshttpnode), [Node adapter](/docs/adapters/node/) |
 | `@we-are-singular/pipes/http/fastify` | `pipesFastifyPlugin` | [PipeApi](/docs/reference/pipe-api/#we-are-singularpipeshttpfastify), [Fastify adapter](/docs/adapters/fastify/) |
@@ -159,22 +146,21 @@ Public APIs, directives, transition rules, HTTP endpoints, and testing helpers f
 
 ### Root export map
 
-Every runtime export from `@we-are-singular/pipes` and its main companion types, grouped by reference page:
+Every runtime export from `@we-are-singular/pipes` and its companion types, grouped across the 12 Reference pages:
 
 | Page | Runtime exports | Main types |
 | --- | --- | --- |
-| [Workflows](/docs/reference/workflows/) | `createPipes`, `definePipeWorkflowSpec`, `defineWorkflow`, `DEFAULT_MAX_ATTEMPTS`, `DEFAULT_MAX_VISITS`, `DEFAULT_MAX_TRANSITIONS`, `DEFAULT_WAIT_TIMEOUT_MS` | `WorkflowSpec`, `WorkflowDefinition`, `WorkflowGraph` |
-| [Steps](/docs/reference/steps/) | `defineStep`, `DEFAULT_STEP_RETRY_POLICY` | `StepDefinition`, `StepRunContext`, `StepDecideContext`, `StepRetryPolicy` |
-| [Directives](/docs/reference/directives/) | `isPipeDirective` | `StepHelpers`, `StepDirective`, `StatePatch`, `ExhaustedPolicy`, `WaitTimeoutPolicy` |
+| [Context](/docs/reference/context/) | `defineContext` | `PipeRegister`, `RegisteredAppCtx`, `InferContext`, `PipeContextDefinition`, `PipeContextInput`, `PipeCtxFactory`, `PipeCtxInfo` |
+| [Workflows](/docs/reference/workflows/) | `defineWorkflow`, `DEFAULT_MAX_ATTEMPTS`, `DEFAULT_MAX_VISITS`, `DEFAULT_MAX_TRANSITIONS`, `DEFAULT_WAIT_TIMEOUT_MS` | `WorkflowDefinition`, `AnyWorkflowDefinition`, `WorkflowOptions`, `WorkflowDefaults`, `WorkflowInlineHelpers`, `WorkflowInlineStep`, `WorkflowGraph`, `WorkflowGraphNode`, `WorkflowGraphEdge`, `SignalSchemas` |
+| [Steps](/docs/reference/steps/) | `defineStep`, `DEFAULT_STEP_RETRY_POLICY` | `StepDefinition`, `BoundStateStep`, `StepBaseConfig`, `DirectStepConfig`, `DecidedStepConfig`, `SchemaDecidedStepConfig`, `StepRunContext`, `StepDecideContext`, `StepRetryPolicy`, `StepMetrics`, `RunMetrics`, `StepSpan` |
+| [Directives](/docs/reference/directives/) | `isPipeDirective` | `StepHelpers`, `StepDirective`, `StepDirectiveKind`, `StatePatch`, `ExhaustedPolicy`, `WaitTimeoutPolicy` |
 | [Errors](/docs/reference/errors/) | `PipeError`, `NonRetriableError`, `isNonRetriableError` | `PipeError`, `NonRetriableError` |
-| [Run models](/docs/reference/run-models/) | — | `PipeRun`, `RunStatus`, `WaitInfo`, `RunError`, `StepAttemptRecord`, `TransitionRecord`, `Page`, `PageRequest`, `ListRunsFilter` |
-| [Telemetry models](/docs/reference/telemetry-models/) | — | `StepMetrics`, `RunMetrics`, `StepSpan` |
-| [PipeServer](/docs/reference/pipe-server/) | `PipeServer` | `PipeServerOptions`, `PipeCtxFactory`, `PipeCtxInfo`, `DatabaseConfig`, `PipeLogger` |
-| [PipeClient](/docs/reference/pipe-client/) | `openPipeClient` | `PipeClient`, `OwnedPipeClient`, `WorkflowInfo`, `WorkflowDetail`, `WorkflowRunCounts`, `TriggerOptions`, `TriggerResult`, `SignalOptions`, `SignalReceipt`, `RetryOptions`, `WaitForRunOptions` |
-| [HTTP client](/docs/reference/http-client/) | `createHttpPipeClient` | `HttpPipeClientOptions` |
-| [Lifecycle hooks](/docs/reference/hooks/) | — | `PipeHooks`, `RunEvent`, `StepEvent`, `TransitionEvent` |
-| [PipeApi](/docs/reference/pipe-api/) | `PipeApi` | `PipeApiOptions`, `PipeApiDeps`, `StandalonePipeApiOptions`, `PipeApiListenOptions`, `PipeApiAddress`, `PipeAuth`, `Readiness` |
-| [HTTP `/v1` endpoints](/docs/reference/http-endpoints/) | — | *(REST wire contract for `PipeApi` and `createHttpPipeClient`)* |
+| [PipeServer](/docs/reference/pipe-server/) | `PipeServer` | `PipeServerOptions`, `PipeServerBaseOptions`, `PipeServerCtxValue`, `DatabaseConfig`, `PipeLogger` |
+| [PipeClient](/docs/reference/pipe-client/) | `PipeClient` (`PipeClient.open`, `PipeClient.http`) | `PipeClient`, `PipeClientOptions`, `OwnedPipeClient`, `HttpPipeClientOptions`, `ExtractWorkflows`, `InferWorkflowStateInput`, `InferWorkflowState`, `InferSignalPayload`, `WorkflowInfo`, `WorkflowDetail`, `WorkflowRunCounts`, `TriggerOptions`, `TriggerOptionsFor`, `TriggerResult`, `SignalOptions`, `SignalOptionsFor`, `SignalPayloadFor`, `SignalReceipt`, `RetryOptions`, `RetryOptionsFor`, `WaitForRunOptions`, `ListRunsFilterFor`, `RunForWorkflow`, `WorkflowIdArg` |
+| [Runs & history](/docs/reference/runs/) | — | `PipeRun`, `DeepReadonly`, `RunStatus`, `WaitInfo`, `RunError`, `StepAttemptRecord`, `TransitionRecord`, `Page`, `PageRequest`, `ListRunsFilter` |
+| [Lifecycle hooks](/docs/reference/hooks/) | — | `PipeHooks`, `PipeHookName`, `PipeHookRegistry`, `RunEvent`, `StepEvent`, `TransitionEvent` |
+| [PipeApi](/docs/reference/pipe-api/) | `PipeApi` | `PipeApiOptions`, `PipeApiDeps`, `PipeApiBindOptions`, `StandalonePipeApiOptions`, `PipeApiListenOptions`, `PipeApiAddress`, `PipeAuth`, `BearerAuth`, `VerifyAuth`, `PipeApiAuthOptions`, `Readiness` |
+| [HTTP `/v1` endpoints](/docs/reference/http-endpoints/) | — | *(REST wire contract for `PipeApi` and `PipeClient.http`)* |
 | [Testing harness](/docs/reference/testing/) | *(`@we-are-singular/pipes/testing`: `createTestServer`)* | *(`TestPipeServer`, `TestServerOptions`, `HookEvent`)* |
 
 ## Runtime requirements

@@ -12,7 +12,10 @@ Pipes provides framework-agnostic step and run telemetry (`StepMetrics`, `RunMet
 Call `recordMetrics()` one or more times inside `step.run()` or `step.decide()`:
 
 ```ts
-const draft = supportTriage.step("draft", {
+const step = defineStep<TicketState>()
+
+export const draft = step({
+  id: "draft",
   run: async ({ state, ctx, recordMetrics, next }) => {
     const started = performance.now()
     const result = await ctx.llm.generate(state.prompt)
@@ -41,11 +44,11 @@ const draft = supportTriage.step("draft", {
 
 ### Merging, failures, and `RunMetrics` rollups
 
-- **Multiple calls per attempt:** Adds matching numeric keys in `counters`, concatenates [`StepSpan`](/docs/reference/telemetry-models/) entries, shallow-merges `meta`, and overrides `durationMs` when supplied.
+- **Multiple calls per attempt:** Adds matching numeric keys in `counters`, concatenates [`StepSpan`](/docs/reference/steps/#recording-metrics) entries, shallow-merges `meta`, and overrides `durationMs` when supplied.
 - **Automatic `durationMs`:** Measured automatically from attempt wall-clock time when omitted.
 - **Failed/retried vs aborted attempts:** Metrics recorded before a thrown error **still persist** on the attempt and roll up into `run.metrics`—so token spend and API calls on failed attempts are never lost. Attempts aborted by cancel or lease loss discard metrics.
 - **JSON guard:** Enforces [`state_not_serializable`](/docs/reference/errors/). If a step throws after recording non-JSON metrics, Pipes falls back to `{ durationMs }` so the original step error is never masked.
-- **Run-level rollups:** After every committed attempt, [`StepMetrics`](/docs/reference/telemetry-models/) rolls into [`RunMetrics`](/docs/reference/telemetry-models/) (`durationMs`, `stepCount`, and summed finite `counters`). Per-attempt `spans` and `meta` remain on [`StepAttemptRecord`](/docs/reference/run-models/) (`listSteps()`) and [`TransitionRecord`](/docs/reference/run-models/) (`listHistory()`).
+- **Run-level rollups:** After every committed attempt, [`StepMetrics`](/docs/reference/steps/#recording-metrics) rolls into [`RunMetrics`](/docs/reference/steps/#recording-metrics) (`durationMs`, `stepCount`, and summed finite `counters`). Per-attempt `spans` and `meta` remain on [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) (`listSteps()`) and [`TransitionRecord`](/docs/reference/runs/#transitionrecord) (`listHistory()`).
 
 ## Forwarding spans and counters to OpenTelemetry or Prometheus
 
@@ -102,8 +105,8 @@ Hooks are awaited on the commit path—keep exporter calls in-memory or queued a
 
 Every run keeps two permanent, cursor-paginated ledgers (`limit` default `50`, max `200`) exposed via [`PipeClient`](/docs/reference/pipe-client/) and the [`/v1` HTTP endpoints](/docs/reference/http-endpoints/):
 
-- **`client.listSteps(runId, page?)`:** One [`StepAttemptRecord`](/docs/reference/run-models/) per attempt (`stepId`, `stepKey`, `visit`, `attempt`, `infraAttempt`, `waitEpoch`, `status`, `directive`, `output`, `metrics`, `errorCode`, `errorMessage`, `startedAt`, `finishedAt`).
-- **`client.listHistory(runId, page?)`:** Append-only [`TransitionRecord`](/docs/reference/run-models/) sequence (`seq = 0, 1, 2, ...`) with `fromStep`, `toStep`, `fromStatus`, `toStatus`, `outcome`, `note`, `metrics`, and RFC-6902 state `patches`.
+- **`client.listSteps(runId, page?)`:** One [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) per attempt (`stepId`, `stepKey`, `visit`, `attempt`, `infraAttempt`, `waitEpoch`, `status`, `directive`, `output`, `metrics`, `errorCode`, `errorMessage`, `startedAt`, `finishedAt`).
+- **`client.listHistory(runId, page?)`:** Append-only [`TransitionRecord`](/docs/reference/runs/#transitionrecord) sequence (`seq = 0, 1, 2, ...`) with `fromStep`, `toStep`, `fromStatus`, `toStatus`, `outcome`, `note`, `metrics`, and RFC-6902 state `patches`.
 
 ```ts
 let cursor: string | undefined
@@ -136,9 +139,9 @@ For queue and backlog dashboards, poll `client.getWorkflowSummary(workflowId)` (
     description="Safe structured logging, per-step child loggers, and shutdown flushing."
   />
   <LinkCard
-    title="Telemetry models reference"
-    href="/docs/reference/telemetry-models/"
-    description="Exact TypeScript interfaces for StepMetrics, RunMetrics, and StepSpan."
+    title="Steps — Recording metrics"
+    href="/docs/reference/steps/#recording-metrics"
+    description="Exact TypeScript interfaces and rollup rules for recordMetrics(), StepMetrics, RunMetrics, and StepSpan."
   />
   <LinkCard
     title="Vercel AI SDK cookbook"

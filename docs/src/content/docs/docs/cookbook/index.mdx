@@ -17,9 +17,9 @@ import { Aside, Badge } from "@astrojs/starlight/components"
 
 ## Prerequisites
 
-See [Quick Start](/docs/getting-started/) for basic authoring and [Recommended project layout](/docs/project-layout/) for the `spec.ts` / `steps.ts` split used across the examples.
+See [Quick Start](/docs/getting-started/) for basic authoring and [Recommended project layout](/docs/project-layout/) for single-file and multi-file workflow structure across the examples.
 
-- **Runtime:** Node.js 26+ with `"type": "module"` in `package.json`.
+- **Runtime & imports:** Node.js 26+ with `"type": "module"` in `package.json`. Recipes use `.ts` relative import specifiers so files run directly with `node` on Node 26 (and compile cleanly to `dist/` when `tsconfig.json` sets `"allowImportingTsExtensions": true` and `"rewriteRelativeImportExtensions": true`).
 - **Schemas:** Recipes use `zod` (v4); any [Standard Schema v1](/docs/workflows/) validator (Valibot, ArkType) works identically.
 - **Testing subpath:** [`@we-are-singular/pipes/testing`](/docs/reference/testing/) ships inside `@we-are-singular/pipes`.
 - **Local `examples/`:** Example packages link to the root package via `"file:../.."`. Build the root library first.

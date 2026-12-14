@@ -5,15 +5,16 @@ description: Subscribe to all 14 PipeServer lifecycle hooks, understand commit-b
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 
-[`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open({ hooks })`](/docs/reference/pipe-api/), and [`openPipeClient({ hooks })`](/docs/reference/pipe-client/) expose a typed [`PipeHooks`](/docs/reference/hooks/) registry powered by `hookable`. Hooks let you emit alerts, forward [telemetry](/docs/deploying/telemetry/), and trigger notifications without coupling observability code into workflow steps.
+[`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open({ hooks })`](/docs/reference/pipe-api/), and [`PipeClient.open({ hooks })`](/docs/reference/pipe-client/) expose a typed [`PipeHooks`](/docs/reference/hooks/) registry powered by `hookable`. Hooks let you emit alerts, forward [telemetry](/docs/deploying/telemetry/), and trigger notifications without coupling observability code into workflow steps.
 
 ## Subscribing to hooks
 
 Pass `hooks` to the `PipeServer` constructor to capture startup events such as `server:ready`, or register handlers at any time via `server.hooks.hook(...)`:
 
 ```ts
-const server = new pipes.PipeServer({
+const server = new PipeServer({
   workflows: [orderWorkflow],
+  ctx,
   database: { postgresUrl: process.env.DATABASE_URL! },
   hooks: {
     "server:ready": () => {
@@ -56,7 +57,7 @@ Every hook belongs to one of four lifecycle phases. See [Lifecycle hooks referen
 | | `step:after` | `StepEvent & { outcome }` | After a directive step outcome (`next`, `done`, `goto`, `retry`, `wait`, `sleep`) commits. |
 | | `step:error` | `StepEvent & { error }` | After a retriable infrastructure error (`infra_retry`) or fatal step failure commits. |
 | | `step:transition` | [`TransitionEvent`](/docs/reference/hooks/) | After any committed run transition (including signal resume, timeout, sleep, exhaustion, or completion). |
-| **Wait (3)** | `wait:parked` | `{ runId, waiting }` ([`WaitInfo`](/docs/reference/run-models/)) | After an explicit `waitFor()` directive commits and parks the run in `"waiting"`. Does **not** fire for `onExhausted: { waitFor }`. |
+| **Wait (3)** | `wait:parked` | `{ runId, waiting }` ([`WaitInfo`](/docs/reference/runs/#piperun)) | After an explicit `waitFor()` directive commits and parks the run in `"waiting"`. Does **not** fire for `onExhausted: { waitFor }`. |
 | | `wait:resolved` | `{ runId, signal, data }` | After a buffered or live signal wakes a parked wait and commits its transition. |
 | | `wait:timeout` | `{ runId, signal, stepId }` | After a parked wait expires and commits its `onTimeout` transition. |
 
@@ -75,9 +76,9 @@ Delivery is **at-least-once**: hooks run on the node performing the work, and a 
 
 ## Split-node `workflow:cancel` behavior
 
-In a split deployment ([`PipeApi.open({ hooks })`](/docs/reference/pipe-api/) or [`openPipeClient({ hooks })`](/docs/reference/pipe-client/) separate from `PipeServer` workers):
+In a split deployment ([`PipeApi.open({ hooks })`](/docs/reference/pipe-api/) or [`PipeClient.open({ hooks })`](/docs/reference/pipe-client/) separate from `PipeServer` workers):
 
-- Calling `client.cancel(runId)` emits `workflow:cancel` on the **canceling API or client node** if `hooks` were configured there (`workflow:cancel` is the only hook `PipeApi.open()` and `openPipeClient()` emit).
+- Calling `client.cancel(runId)` emits `workflow:cancel` on the **canceling API or client node** if `hooks` were configured there (`workflow:cancel` is the only hook `PipeApi.open()` and `PipeClient.open()` emit).
 - A remote `PipeServer` worker emits `workflow:cancel` **only if that worker is actively executing a step** for `runId` when aborted.
 - Canceling a `"pending"`, `"waiting"`, or `"sleeping"` run fires `workflow:cancel` on the API/client node and **not** on idle workers. Register cancel telemetry and alerts on your API/client nodes too.
 - In a single-process `PipeServer` calling `server.client.cancel(runId)`, `workflow:cancel` fires once on `server.hooks`.

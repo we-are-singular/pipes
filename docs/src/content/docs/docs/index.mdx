@@ -16,23 +16,32 @@ import ArchitectureMap from "../../../components/docs/ArchitectureMap.astro"
 
 `@we-are-singular/pipes` is an embeddable TypeScript durable workflow orchestrator for Node.js 26+. Model workflows as typed stages over immutable JSON state validated by any [Standard Schema v1](https://standardschema.dev/) library (Zod, Valibot, or ArkType). Each stage returns a [control directive](/docs/reference/directives/) (`next`, `done`, `goto`, `retry`, `waitFor`, or `sleep`), and [`PipeServer`](/docs/reference/pipe-server/) executes runs durably on SQLite or PostgreSQL.
 
-Pipes stays framework-agnostic: inject AI SDKs, agent runtimes, browsers, or HTTP services per step through [`ctx()`](/docs/steps/) with automatic `[Symbol.asyncDispose]` cleanup.
+Pipes stays framework-agnostic: wire AI SDKs, agent runtimes, browsers, or HTTP services once through [`defineContext()`](/docs/reference/context/) with static, per-step, or two-tier memoized lifecycles and automatic `[Symbol.asyncDispose]` cleanup.
 
 ```ts title="At a glance"
-import { createPipes } from "@we-are-singular/pipes"
+import { type InferContext, defineContext, defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 
-const pipes = createPipes<{ review: (text: string) => Promise<boolean> }>()
-const flow = pipes.workflow({
+export const ctx = defineContext({
+  review: async (text: string) => text.length > 20,
+})
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<typeof ctx>
+  }
+}
+
+export const reviewWorkflow = defineWorkflow({
   id: "review-doc",
   state: z.object({ doc: z.string(), approved: z.boolean().default(false) }),
-  steps: ["check"] as const,
+  steps: ({ step }) => [
+    step("check", {
+      run: async ({ state, ctx, done, waitFor }) =>
+        (await ctx.review(state.doc)) ? done({ approved: true }) : waitFor("manual_override"),
+    }),
+  ],
 })
-const check = flow.step("check", {
-  run: async ({ state, ctx, done, waitFor }) =>
-    (await ctx.review(state.doc)) ? done({ approved: true }) : waitFor("manual_override"),
-})
-export const reviewWorkflow = flow.build([check])
 ```
 
 <ArchitectureMap />
@@ -42,10 +51,10 @@ export const reviewWorkflow = flow.build([check])
 | Guide | What you get |
 | --- | --- |
 | [Quick Start](/docs/getting-started/) | Build a durable two-step workflow on SQLite `:memory:`, pause for a signal, and expose `/v1` HTTP routes. |
-| [Recommended project layout](/docs/project-layout/) | Keep [`WorkflowSpec`](/docs/reference/workflows/) contracts pure TypeScript and isolate worker-only SDKs. |
-| [Core concepts](/docs/concepts/) | Separate contracts, durable execution, and the stateless HTTP control plane. |
-| [Workflows & state](/docs/workflows/) | Define `WorkflowSpec` contracts, immutable Immer JSON state, Standard Schema validation, and `concurrencyKey`. |
-| [Steps](/docs/steps/) | Author `run()`/`decide()` steps, validate outputs, and inject disposable dependencies via `ctx()`. |
+| [Recommended project layout](/docs/project-layout/) | Register ambient context once, organize single-file or multi-file workflows, and connect remote callers via `import type`. |
+| [Core concepts](/docs/concepts/) | Understand execution roles, `defineContext()` lifecycles, deterministic replay, and the stateless HTTP control plane. |
+| [Workflows & state](/docs/workflows/) | Define workflows with compile-time `goto()` checking, immutable Immer JSON state, Standard Schema validation, and `concurrencyKey`. |
+| [Steps](/docs/steps/) | Author `run()`/`decide()` steps with `defineStep`, validate outputs, and inject disposable dependencies via `defineContext()`. |
 | [Directives & loops](/docs/directives/) | Control transitions with `next`, `done`, `goto`, `retry`, `waitFor`, `sleep`, state patches, and bounded loops. |
 | [Signals & human-in-the-loop](/docs/signals/) | Park runs at zero worker slots with declarative signal schemas and race-free buffering. |
 | [Errors & retries](/docs/errors-and-retries/) | Separate semantic `retry()` loops from infrastructure `retryPolicy` backoff and `NonRetriableError`. |
@@ -76,12 +85,12 @@ npm install @we-are-singular/pipes
   <section class="docs-install-panel docs-install-panel--agent">
     <p class="docs-install-panel__eyebrow">Package entrypoints</p>
     <h3>Six focused exports</h3>
-    <p>Author with <a href="/docs/reference/workflows/"><code>createPipes</code></a> (or <code>defineWorkflow</code> / <a href="/docs/reference/steps/"><code>defineStep</code></a>), and import <a href="/docs/reference/testing/">testing</a> or <a href="/docs/adapters/">HTTP adapters</a> only where needed.</p>
+    <p>Author with <a href="/docs/reference/context/"><code>defineContext</code></a>, <a href="/docs/reference/steps/"><code>defineStep</code></a>, and <a href="/docs/reference/workflows/"><code>defineWorkflow</code></a>, and import <a href="/docs/reference/testing/">testing</a> or <a href="/docs/adapters/">HTTP adapters</a> only where needed.</p>
 
 ```text
 @we-are-singular/pipes
-  createPipes, PipeServer, PipeClient
-  PipeApi, createHttpPipeClient
+  defineContext, defineStep, defineWorkflow
+  PipeServer, PipeApi, PipeClient
 @we-are-singular/pipes/testing
   createTestServer
 @we-are-singular/pipes/http/node

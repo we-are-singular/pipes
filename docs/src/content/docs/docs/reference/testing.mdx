@@ -5,20 +5,20 @@ description: Reference for @we-are-singular/pipes/testing including createTestSe
 
 import { Aside } from "@astrojs/starlight/components"
 
-`@we-are-singular/pipes/testing` provides a deterministic in-memory test harness around a real [`PipeServer`](/docs/reference/pipe-server/). It replaces manual polling loops and records every [lifecycle hook](/docs/reference/hooks/) delivery from `"server:ready"` through `"server:stopped"`.
+`@we-are-singular/pipes/testing` provides a deterministic in-memory test harness around a real [`PipeServer`](/docs/reference/pipe-server/). It preserves `TAppCtx` and `const TWorkflows` generics across `test.trigger()` and `test.client`, replaces manual polling loops with bounded waiters, and records every [lifecycle hook](/docs/reference/hooks/) delivery from `"server:ready"` through `"server:stopped"`.
 
 For test patterns and Vitest examples, see [Testing workflows](/docs/testing/) and [Testing durable workflows](/docs/cookbook/testing-workflows/).
 
 ## `createTestServer`
 
-Constructs a `PipeServer` on SQLite (`":memory:"` by default) with a silent logger, attaches recorders for all 14 lifecycle hooks, starts the server, and resolves once the worker is polling.
+`createTestServer(options)` constructs a `PipeServer` on SQLite (`":memory:"` by default) with a silent logger, attaches recorders for all 14 lifecycle hooks, starts the server, and resolves once the worker is actively polling.
 
 ```ts
 import { createTestServer } from "@we-are-singular/pipes/testing"
 
 const test = await createTestServer({
   workflows: [orderWorkflow],
-  ctx: () => ({ db: fakeDb, mailer: fakeMailer }), // optional test doubles
+  ctx: () => ({ db: fakeDb, mailer: fakeMailer }), // static, per-step, or two-tier defineContext()
   database: ":memory:",          // default: ":memory:" (pass a file path for crash/restart tests)
   logger: { level: "silent" },   // default: silent
   uniqueExternalKey: false,      // optional
@@ -39,8 +39,8 @@ await test.stop()
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `workflows` | `WorkflowDefinition[]` | *(required)* | Workflows registered on the test server. |
-| `ctx` | [`(info) => AppCtx`](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo) | `undefined` | Injects test doubles, fake clients, or disposable fixtures into steps. |
+| `workflows` | `readonly WorkflowDefinition[]` | *(required)* | Workflows registered on the test server (`const TWorkflows` tuple preserved for typed `trigger`, `signal`, and `client`). |
+| `ctx` | [`PipeContextDefinition<TAppCtx> \| PipeContextInput<TAppCtx>`](/docs/reference/context/) | `undefined` | Injects test doubles, fake clients, or disposable fixtures in all 3 `defineContext()` shapes. Required at compile time when `TAppCtx` (`RegisteredAppCtx`) is non-empty. |
 | `database` | `string` | `":memory:"` | SQLite target passed as `{ sqlite: database }`. Pass a temporary file path to test crash/restart recovery. |
 | `logger` | [`PipeLogger`](/docs/reference/pipe-server/#pipelogger) | `{ level: "silent" }` | Override to view logs while debugging a test. |
 | `uniqueExternalKey` | `boolean` | `false` | Enables the partial unique index for `(workflowId, externalKey)`. |
@@ -55,26 +55,31 @@ await test.stop()
 
 ### Testing live HTTP endpoints on an ephemeral port
 
-`PipeApi` stays fail-closed inside `createTestServer()`, so pass `auth` or `allowUnauthenticated: true` when enabling `http`:
+`PipeApi` stays fail-closed inside `createTestServer()`, so pass `auth` or `allowUnauthenticated: true` when enabling `http`. Pass `port: 0` to let the OS assign an ephemeral port so parallel test files never collide:
 
 ```ts
+import { PipeClient } from "@we-are-singular/pipes"
+
 const harness = await createTestServer({
   workflows: [orderFlow],
+  ctx,
   http: { port: 0, allowUnauthenticated: true },
 })
-const remote = createHttpPipeClient({ baseUrl: harness.server.address!.url })
+const remote = PipeClient.http<typeof harness.server>({
+  baseUrl: harness.server.address!.url,
+})
 ```
 
 ## `TestPipeServer`
 
-`TestPipeServer` is the handle returned by `createTestServer()` (exported as a type only for annotations).
+`TestPipeServer<TAppCtx, TWorkflows>` is the handle returned by `createTestServer()` (exported as a type only for annotations).
 
 ### Properties
 
 | Property | Type | Description |
 | --- | --- | --- |
-| `server` | [`PipeServer`](/docs/reference/pipe-server/) | Underlying running `PipeServer` instance (`test.server.address`, `test.server.api()`, etc.). |
-| `client` | [`PipeClient`](/docs/reference/pipe-client/) | Shorthand for `test.server.client` for `getRun`, `listSteps`, `listHistory`, `listRuns`, and workflow inspection. |
+| `server` | [`PipeServer<TAppCtx, TWorkflows>`](/docs/reference/pipe-server/) | Underlying running `PipeServer` instance (`test.server.address`, `test.server.api()`, etc.). |
+| `client` | [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) | Shorthand for `test.server.client` for `getRun`, `listSteps`, `listHistory`, `listRuns`, and workflow inspection. |
 | `hooks` | [`PipeHookRegistry`](/docs/reference/hooks/#pipehooks) | Underlying `hookable` registry for registering custom handlers beyond built-in recording. |
 | `events` | [`HookEvent[]`](#recorded-hook-events) | Ordered log of every hook delivery recorded since `createTestServer()` started (`test.events[0]` is `"server:ready"`). |
 
@@ -82,11 +87,11 @@ const remote = createHttpPipeClient({ baseUrl: harness.server.address!.url })
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| `trigger` | `(workflowId, state, options?) => Promise<PipeRun>` | Wraps [`client.trigger(workflowId, { state, ...options })`](/docs/reference/pipe-client/#method-semantics) and returns [`PipeRun`](/docs/reference/run-models/#piperun) directly. `state` is the second positional argument here (unlike `PipeClient.trigger`); `options` accepts `{ externalKey?, startAt?, idempotencyKey? }`. |
+| `trigger` | `(workflowId, state, options?) => Promise<PipeRun>` | Wraps [`client.trigger(workflowId, { state, ...options })`](/docs/reference/pipe-client/#method-semantics) and returns typed [`PipeRun`](/docs/reference/runs/#piperun) directly. `state` is the second positional argument here (unlike `PipeClient.trigger`); `options` accepts `{ externalKey?, startAt?, idempotencyKey? }`. |
 | `signal` | `(runId, name, data?, options?) => Promise<SignalReceipt>` | Delegates to `client.signal(...)`. |
 | `cancel` | `(runId) => Promise<PipeRun>` | Delegates to `client.cancel(runId)`. |
 | `retry` | `(runId, options?) => Promise<PipeRun>` | Delegates to `client.retry(runId, options)`. |
-| `waitFor` | `(runId, target, options?) => Promise<PipeRun>` | Polls `client.getRun(runId)` every `25` ms until `target` matches — pass any `RunStatus` string (for example `"waiting"` or `"sleeping"`) or a predicate `(run) => boolean`. Options: `{ timeoutMs?: number }` (default `10_000`). |
+| `waitFor` | `(runId, target, options?) => Promise<PipeRun>` | Polls via `client.waitForRun(runId, { until, pollIntervalMs: 25 })` until `target` matches — pass any `RunStatus` string (for example `"waiting"` or `"sleeping"`) or a predicate `(run) => boolean`. Options: `{ timeoutMs?: number }` (default `10_000`). |
 | `waitForEnd` | `(runId, options?) => Promise<PipeRun>` | Calls `client.waitForRun(runId, { timeoutMs: options?.timeoutMs ?? 10_000, pollIntervalMs: 25 })`, resolving once status is `"completed"`, `"failed"`, or `"canceled"`. |
 | `hooksOf` | `(name) => HookEvent[]` | Returns every delivery of hook `name` recorded so far, oldest first, with narrowed `args` tuple typing. |
 | `waitForHook` | `(name, options?) => Promise<HookEvent>` | Resolves immediately with the first recorded delivery of `name` with `index >= after`, or waits for the next matching delivery. Options: `{ after?: number, timeoutMs?: number }` (defaults: `after: 0`, `timeoutMs: 5_000`). |
@@ -94,31 +99,28 @@ const remote = createHttpPipeClient({ baseUrl: harness.server.address!.url })
 
 ## Recorded hook events
 
-Every entry in `test.events`, `test.hooksOf(name)`, and `test.waitForHook(name)` has this shape:
+Every entry in `test.events`, `test.hooksOf(name)`, and `test.waitForHook(name)` is a `HookEvent<K>` with three fields: `index` (0-based position in `test.events`), `hook` (one of the 14 [`PipeHooks`](/docs/reference/hooks/#all-14-lifecycle-hooks) names), and `args` (the narrowed argument tuple passed to that hook's handlers).
+
+Capture `const checkpoint = test.events.length` before triggering a new phase when calling `waitForHook(..., { after: checkpoint })` so earlier deliveries do not satisfy the waiter:
 
 ```ts
-// Example recorded HookEvent
-const event = {
-  index: 4,              // 0-based position in test.events
-  hook: "wait:parked",   // one of the 14 PipeHooks names
-  args: [                // argument tuple passed to that hook handler
-    {
-      runId: "run_01JXYZ...",
-      waiting: {
-        signal: "approval",
-        stepId: "await_approval",
-        waitKey: "wait:await_approval:v1:e1",
-        requestedAt: "2026-01-15T10:30:02.000Z",
-        expiresAt: "2026-01-16T10:30:02.000Z",
-      },
-    },
-  ],
-}
+import { expect } from "vitest"
 
-// Checkpoint before triggering a second phase so waitForHook ignores earlier events:
+const run = await test.trigger("order-fulfillment", { orderId: "42" })
+await test.waitFor(run.id, "waiting")
+
+// Inspect already-recorded wait:parked deliveries with narrowed args typing
+const parkedEvents = test.hooksOf("wait:parked")
+expect(parkedEvents).toHaveLength(1)
+expect(parkedEvents[0]!.args[0].waiting.signal).toBe("approval")
+
+// Checkpoint before signaling so waitForHook ignores earlier hook deliveries
 const checkpoint = test.events.length
 await test.signal(run.id, "approval", { approved: true })
+
 const resolved = await test.waitForHook("wait:resolved", { after: checkpoint, timeoutMs: 2_000 })
+expect(resolved.index).toBeGreaterThanOrEqual(checkpoint)
+expect(resolved.args[0]).toMatchObject({ runId: run.id, signal: "approval", data: { approved: true } })
 ```
 
 ## Timeout and error semantics
@@ -126,7 +128,7 @@ const resolved = await test.waitForHook("wait:resolved", { after: checkpoint, ti
 | Helper | Trigger | Error type & details |
 | --- | --- | --- |
 | `waitFor` | Target status or predicate not met before `timeoutMs` | Throws [`PipeError`](/docs/reference/errors/#pipeerror) (`code: "run_wait_timeout"`, `details: { runId, timeoutMs, status, currentStep }`). |
-| `waitForEnd` | Run not terminal before `timeoutMs` | Throws `PipeError` (`code: "run_wait_timeout"`, `details: { runId, timeoutMs, status }`). |
+| `waitForEnd` | Run not terminal before `timeoutMs` | Throws `PipeError` (`code: "run_wait_timeout"`, `details: { runId, timeoutMs, status, currentStep }`). |
 | `waitForHook` | Hook not delivered before `timeoutMs` | Rejects with standard `Error`: `Hook "<name>" was not delivered within <timeoutMs>ms.` |
 | `waitForHook` (during `stop()`) | Server stops while waiter is pending | Rejects with standard `Error`: `Test server stopped before hook "<name>" was delivered.` |
 

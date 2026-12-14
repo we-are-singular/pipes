@@ -24,7 +24,7 @@ import TopologyDiagram from "../../../../components/docs/TopologyDiagram.astro"
 | --- | --- | --- | --- |
 | **1. Embedded single-process** | Host HTTP app ([Node.js](/docs/adapters/node/), [Fastify](/docs/adapters/fastify/), [Express](/docs/adapters/express/), [Hono](/docs/adapters/hono/)) + `PipeServer` in one process | [SQLite WAL](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Internal tools, sidecars, monoliths, local-first apps |
 | **2. Standalone worker + HTTP** | One `PipeServer` with `http: { port, auth }` | [SQLite WAL](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Dedicated workflow service with minimal glue |
-| **3. Multi-node split** | Stateless `PipeApi.open({ workflows: [spec] })` nodes + N `PipeServer` replicas | [PostgreSQL](/docs/adapters/postgresql/) | High availability, independent API/worker scaling, isolating worker SDKs from API pods |
+| **3. Multi-node split** | Stateless `PipeApi.open({ workflows: [orderWorkflow] })` nodes + N `PipeServer` replicas | [PostgreSQL](/docs/adapters/postgresql/) | High availability, independent API/worker scaling, isolating worker SDKs from API pods |
 
 ### 1. Embedded single-process
 
@@ -32,22 +32,43 @@ Mount [`server.api(options)`](/docs/reference/pipe-server/) directly on your hos
 
 ### 2. Standalone worker + HTTP
 
-Pass `http: { port, auth }` and `handleSignals: true` directly to `PipeServer` when you want a dedicated workflow service without maintaining a separate web framework wrapper. Upstream services interact with it through [`createHttpPipeClient`](/docs/remote-client/).
+Pass `http: { port, auth }` and `handleSignals: true` directly to `PipeServer` when you want a dedicated workflow service without maintaining a separate web framework wrapper. Upstream services interact with it through [`PipeClient.http()`](/docs/remote-client/).
 
 ### 3. Multi-node split (`PipeApi` + `PipeServer` fleet)
 
 For horizontal scaling and failure isolation, separate HTTP ingress from workflow execution over one PostgreSQL database:
 
-- **API pods** call [`PipeApi.open({ workflows: [orderSpec], database, auth })`](/docs/reference/pipe-api/) using pure [`WorkflowSpec`](/docs/reference/workflows/) files (`spec.ts`). They validate triggers, buffer signals, serve run queries, and commit cancels without importing worker SDKs or running a worker loop.
-- **Worker pods** run [`PipeServer`](/docs/reference/pipe-server/) with full executable [`WorkflowDefinition`](/docs/reference/workflows/) files (`workflow.ts`) and your `ctx()` factory.
+- **Worker pods** run [`PipeServer`](/docs/reference/pipe-server/) with [`defineWorkflow()`](/docs/reference/workflows/) definitions and your [`defineContext()`](/docs/reference/context/) dependencies, exporting `export type WorkerServer = typeof server` for remote callers.
+- **API pods** call [`PipeApi.open({ workflows: [orderWorkflow], database, auth })`](/docs/reference/pipe-api/) importing only the `WorkflowDefinition`. Because external SDKs live inside `defineContext()` (`ctx.ts`), API pods validate triggers, buffer signals, serve run queries, and commit cancels without loading worker SDKs or running a worker loop.
+- **Web and edge callers** use [`PipeClient.http<WorkerServer>({ baseUrl, token })`](/docs/reference/pipe-client/#pipeclienthttp) with TypeScript `import type`, preserving full workflow ID, state, and signal types with zero runtime worker or database imports.
 
 ```ts
-// api.ts — stateless HTTP pod (imports spec.ts only, zero worker SDKs)
+// worker.ts — horizontally scaled worker pod
+import { PipeServer } from "@we-are-singular/pipes"
+import { ctx } from "./ctx.ts"
+import { orderWorkflow } from "./workflows/order.ts"
+
+const server = new PipeServer({
+  workflows: [orderWorkflow],
+  ctx,
+  database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
+  uniqueExternalKey: true,
+  handleSignals: true,
+  worker: { concurrency: 8, shutdownMs: 20_000 },
+})
+
+export type WorkerServer = typeof server
+
+await server.start()
+```
+
+```ts
+// api.ts — stateless HTTP pod (zero worker loop or ctx SDKs)
 import { PipeApi } from "@we-are-singular/pipes"
-import { orderSpec } from "./workflows/order/spec.js"
+import { orderWorkflow } from "./workflows/order.ts"
 
 const api = await PipeApi.open({
-  workflows: [orderSpec],
+  workflows: [orderWorkflow],
   database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
   uniqueExternalKey: true,
   auth: { type: "bearer", token: process.env.PIPES_API_TOKEN! },
@@ -56,23 +77,19 @@ await api.listen({ host: "0.0.0.0", port: 8080 })
 ```
 
 ```ts
-// worker.ts — horizontally scaled worker pod
-import { pipes, orderWorkflow } from "./workflows/index.js"
+// client.ts — remote caller (type-only import, zero runtime worker/DB code)
+import { PipeClient } from "@we-are-singular/pipes"
+import type { WorkerServer } from "./worker.ts"
 
-const server = new pipes.PipeServer({
-  workflows: [orderWorkflow],
-  database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
-  uniqueExternalKey: true,
-  handleSignals: true,
-  ctx: createStepContext,
-  worker: { concurrency: 8, shutdownMs: 20_000 },
+export const pipes = PipeClient.http<WorkerServer>({
+  baseUrl: process.env.PIPES_API_URL!,
+  token: process.env.PIPES_API_TOKEN!,
 })
-await server.start()
 ```
 
 ## Scaling API pods independently of workers
 
-Splitting `spec.ts` from `workflow.ts` lets you scale HTTP ingress and background execution on separate metrics:
+Keeping worker dependencies inside `defineContext()` (`ctx.ts`) separate from `defineWorkflow()` lets you scale HTTP ingress and background execution on separate metrics:
 
 - **Scale API pods** on HTTP request rate and latency. API pods stay lightweight because they never bundle AI SDKs, browser drivers, or heavy step dependencies.
 - **Scale worker pods** on active run backlog from [`client.getWorkflowSummary(workflowId)`](/docs/reference/pipe-client/) and CPU/memory utilization. Parked runs (`waiting` or `sleeping`) occupy zero worker concurrency slots, so worker capacity scales with actively executing steps rather than total open runs.
@@ -80,14 +97,14 @@ Splitting `spec.ts` from `workflow.ts` lets you scale HTTP ingress and backgroun
 
 ## Entity serialization with `concurrencyKey`
 
-Declare `concurrencyKey` on [`WorkflowSpec`](/docs/reference/workflows/) when concurrent runs must not mutate the same customer, account, repository, or resource at the same time:
+Declare `concurrencyKey` on [`defineWorkflow()`](/docs/reference/workflows/) when concurrent runs must not mutate the same customer, account, repository, or resource at the same time:
 
 ```ts
-export const accountSync = pipes.workflow({
+export const accountSync = defineWorkflow({
   id: "account-sync",
   state: SyncState,
-  steps: ["fetch", "wait_review", "apply"] as const,
   concurrencyKey: state => `account:${state.accountId}`,
+  steps: [fetchStep, waitReviewStep, applyStep],
 })
 ```
 

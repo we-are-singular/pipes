@@ -15,7 +15,7 @@ import { Aside, Badge, Steps } from "@astrojs/starlight/components"
   </div>
 </div>
 
-[OpenCode](https://opencode.ai/) is an AI coding agent, and the [OpenCode SDK](https://opencode.ai/docs/) (`@opencode-ai/sdk`) exposes programmable coding-agent sessions with tool execution over HTTP. Wiring `createOpencodeClient` inside Pipes' [`ctx()`](/docs/reference/pipe-server/) factory gives each step attempt its own isolated session with automatic `[Symbol.asyncDispose]()` cleanup and clean cancellation.
+[OpenCode](https://opencode.ai/) is an AI coding agent, and the [OpenCode SDK](https://opencode.ai/docs/) (`@opencode-ai/sdk`) exposes programmable coding-agent sessions with tool execution over HTTP. Wiring `createOpencodeClient` inside a two-tier [`defineContext()`](/docs/reference/context/) closure shares one client per worker lifecycle while giving each step attempt its own isolated session with automatic `[Symbol.asyncDispose]()` cleanup and clean cancellation.
 
 ```text
   implement (OpenCode session, timeoutMs: 10m) ──▶ finalize (done)
@@ -25,10 +25,10 @@ Based on the coding-agent layer in [`examples/ai-steps`](https://github.com/we-a
 
 ## Goal
 
-- Create one disposable OpenCode session per step attempt inside [`ctx()`](/docs/reference/pipe-server/) and delete it in `[Symbol.asyncDispose]()` when the attempt returns, throws, or cancels.
+- Initialize one `OpencodeClient` per server lifecycle and open one disposable OpenCode session per step attempt using a two-tier [`defineContext()`](/docs/reference/context/) closure (`() => () => createCodingSession(opencode)`), deleting the session in `[Symbol.asyncDispose]()` when the attempt returns, throws, or cancels.
 - Set an explicit `timeoutMs` on the coding step so long-running edits do not hit the 5-minute default `worker.stepTimeoutMs`.
 - Forward `AbortSignal` to `session.create()`, `session.prompt()`, and `session.abort()` so [`client.cancel(runId)`](/docs/reference/pipe-client/) stops the remote agent immediately.
-- Record token usage, USD cost, and elapsed duration into [`StepMetrics`](/docs/reference/telemetry-models/) via [`recordMetrics()`](/docs/reference/steps/).
+- Record token usage, USD cost, and elapsed duration into [`StepMetrics`](/docs/reference/steps/#recording-metrics) via [`recordMetrics()`](/docs/reference/steps/#recording-metrics).
 
 ## Prerequisites
 
@@ -37,11 +37,11 @@ Based on the coding-agent layer in [`examples/ai-steps`](https://github.com/we-a
 
 ## Walkthrough source
 
-### 1. Pure workflow contract (`src/workflows/spec.ts`)
+### 1. Disposable OpenCode SDK adapter & two-tier context (`src/adapters/opencode.ts`)
 
-```ts title="src/workflows/spec.ts"
-import { createPipes, type StepMetrics } from "@we-are-singular/pipes"
-import { z } from "zod"
+```ts title="src/adapters/opencode.ts"
+import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk"
+import { defineContext, type InferContext, type StepMetrics } from "@we-are-singular/pipes"
 
 /** One per-attempt OpenCode session disposed when the step attempt ends. */
 export interface CodingContext {
@@ -52,33 +52,6 @@ export interface CodingContext {
   ): Promise<{ readonly summary: string; readonly telemetry: StepMetrics }>
   [Symbol.asyncDispose](): Promise<void>
 }
-
-export const FixTask = z.object({
-  issueId: z.string(),
-  area: z.string().min(1),
-  description: z.string().min(1),
-  changeSummary: z.string().optional(),
-  status: z.enum(["queued", "fixed"]).default("queued"),
-})
-
-export type FixTask = z.infer<typeof FixTask>
-
-const pipes = createPipes<CodingContext>()
-
-export const codeFix = pipes.workflow({
-  id: "code-fix",
-  state: FixTask,
-  steps: ["implement", "finalize"] as const,
-  maxTransitions: 8,
-})
-```
-
-### 2. Disposable OpenCode SDK adapter (`src/adapters/opencode.ts`)
-
-```ts title="src/adapters/opencode.ts"
-import type { OpencodeClient } from "@opencode-ai/sdk"
-import type { StepMetrics } from "@we-are-singular/pipes"
-import type { CodingContext } from "../workflows/spec.js"
 
 export function createCodingSession(opencode: OpencodeClient): CodingContext {
   let activeSessionId: string | null = null
@@ -135,59 +108,85 @@ export function createCodingSession(opencode: OpencodeClient): CodingContext {
     },
   }
 }
+
+export function createCodingContext(options: { readonly baseUrl: string; readonly directory: string }) {
+  // Two-tier defineContext: outer setup runs once per PipeServer start/stop lifecycle;
+  // inner factory runs per step attempt and disposes via `[Symbol.asyncDispose]()`.
+  return defineContext(() => {
+    const opencode = createOpencodeClient({
+      baseUrl: options.baseUrl,
+      directory: options.directory,
+    })
+    return (): CodingContext => createCodingSession(opencode)
+  })
+}
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<ReturnType<typeof createCodingContext>>
+  }
+}
 ```
 
-### 3. Workflow steps with `timeoutMs` (`src/workflows/steps.ts`)
+### 2. Workflow & steps with `timeoutMs` (`src/workflows/code-fix.ts`)
 
-```ts title="src/workflows/steps.ts"
-import { codeFix } from "./spec.js"
+```ts title="src/workflows/code-fix.ts"
+import { defineWorkflow } from "@we-are-singular/pipes"
+import { z } from "zod"
 
-const implement = codeFix.step("implement", {
-  // Coding-agent sessions often outlast the 5-minute default `worker.stepTimeoutMs`.
-  timeoutMs: 10 * 60_000,
-  run: async ({ state, ctx, signal, next, recordMetrics }) => {
-    const { summary, telemetry } = await ctx.prompt(
-      state.issueId,
-      `Fix "${state.issueId}" in the ${state.area} area:\n${state.description}\nSummarize what you changed.`,
-      signal
-    )
-    recordMetrics(telemetry)
-    return next({ changeSummary: summary })
-  },
+export const FixTask = z.object({
+  issueId: z.string(),
+  area: z.string().min(1),
+  description: z.string().min(1),
+  changeSummary: z.string().optional(),
+  status: z.enum(["queued", "fixed"]).default("queued"),
 })
 
-const finalize = codeFix.step("finalize", {
-  run: ({ done }) => done({ status: "fixed" }),
-})
+export type FixTask = z.infer<typeof FixTask>
 
-export const codeFixWorkflow = codeFix.build([implement, finalize])
+export const codeFixWorkflow = defineWorkflow({
+  id: "code-fix",
+  state: FixTask,
+  maxTransitions: 8,
+  steps: ({ step }) => [
+    step("implement", {
+      // Coding-agent sessions often outlast the 5-minute default `worker.stepTimeoutMs`.
+      timeoutMs: 10 * 60_000,
+      run: async ({ state, ctx, signal, next, recordMetrics }) => {
+        const { summary, telemetry } = await ctx.prompt(
+          state.issueId,
+          `Fix "${state.issueId}" in the ${state.area} area:\n${state.description}\nSummarize what you changed.`,
+          signal
+        )
+        recordMetrics(telemetry)
+        return next({ changeSummary: summary })
+      },
+    }),
+    step("finalize", {
+      run: ({ done }) => done({ status: "fixed" }),
+    }),
+  ],
+})
 ```
 
-### 4. `PipeServer` wiring over SQLite (`src/server.ts`)
+### 3. `PipeServer` wiring over SQLite (`src/server.ts`)
 
 ```ts title="src/server.ts"
-import { createOpencodeClient } from "@opencode-ai/sdk"
 import { PipeServer, type DatabaseConfig, type PipeLogger } from "@we-are-singular/pipes"
-import { createCodingSession } from "./adapters/opencode.js"
-import type { CodingContext } from "./workflows/spec.js"
-import { codeFixWorkflow } from "./workflows/steps.js"
+import { createCodingContext, type CodingContext } from "./adapters/opencode.ts"
+import { codeFixWorkflow } from "./workflows/code-fix.ts"
 
 export async function startCodeFixWorker(options: {
   readonly baseUrl: string
   readonly directory: string
   readonly database: DatabaseConfig
   readonly logger?: PipeLogger
-}): Promise<PipeServer<CodingContext>> {
-  const opencode = createOpencodeClient({
-    baseUrl: options.baseUrl,
-    directory: options.directory,
-  })
-  const server = new PipeServer<CodingContext>({
+}): Promise<PipeServer<CodingContext, readonly [typeof codeFixWorkflow]>> {
+  const server = new PipeServer({
     workflows: [codeFixWorkflow],
+    ctx: createCodingContext({ baseUrl: options.baseUrl, directory: options.directory }),
     database: options.database,
     logger: options.logger,
-    // Fresh disposable session per attempt; Pipes awaits `[Symbol.asyncDispose]()` when the step ends.
-    ctx: () => createCodingSession(opencode),
   })
   await server.start()
   return server
@@ -205,10 +204,10 @@ npm install && npm run smoke
 ## Key takeaways
 
 <Steps>
-1. **Per-step session disposal.** [`PipeServer`](/docs/reference/pipe-server/) invokes `ctx()` before every step attempt and awaits `ctx[Symbol.asyncDispose]()` on return, throw, or abort — deleting ephemeral OpenCode sessions automatically so stale sessions never accumulate.
+1. **Two-tier context & per-step session disposal.** `createCodingContext` uses a two-tier [`defineContext()`](/docs/reference/context/) closure so `createOpencodeClient` runs once per `PipeServer` start/stop lifecycle, while the inner factory runs before every step attempt and `ctx[Symbol.asyncDispose]()` deletes ephemeral OpenCode sessions automatically on return, throw, or abort.
 2. **Pre-create and post-create `AbortSignal` handling.** Canceling or timing out `implement` must stop the remote coding agent, not just drop the HTTP socket. Forwarding `signal` to `session.create()`, checking `if (signal.aborted)` right after creation, and registering a `{ once: true }` listener calling `opencode.session.abort(...)` covers the full window.
 3. **Explicit `timeoutMs`.** Setting `timeoutMs: 10 * 60_000` on `implement` overrides the 5-minute default `worker.stepTimeoutMs`, ensuring `signal` aborts only when a coding session is genuinely stuck.
-4. **Native token and cost telemetry.** OpenCode returns token counts and USD spend on `answer.info`, which roll up directly onto [`run.metrics.counters`](/docs/reference/telemetry-models/) alongside `opencode.prompt` spans.
+4. **Native token and cost telemetry.** OpenCode returns token counts and USD spend on `answer.info`, which roll up directly onto [`run.metrics.counters`](/docs/reference/steps/#recording-metrics) alongside `opencode.prompt` spans.
 </Steps>
 
 ## Failure and security notes
@@ -224,5 +223,5 @@ npm install && npm run smoke
 ## Related docs
 
 - [Vercel AI SDK](/docs/cookbook/vercel-ai/) · [Recipe index](/docs/cookbook/) · [Cancellation & recovery](/docs/cancellation/) · [Telemetry & metrics](/docs/deploying/telemetry/)
-- Reference: [Steps](/docs/reference/steps/) · [Workflows](/docs/reference/workflows/) · [Telemetry models](/docs/reference/telemetry-models/) · [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/)
+- Reference: [Context](/docs/reference/context/) · [Steps](/docs/reference/steps/) · [Steps — Recording metrics](/docs/reference/steps/#recording-metrics) · [Workflows](/docs/reference/workflows/) · [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/)
 - Example source: [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps)

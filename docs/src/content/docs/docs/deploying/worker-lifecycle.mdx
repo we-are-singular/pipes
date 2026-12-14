@@ -5,25 +5,34 @@ description: Operate PipeServer with atomic startup and rollback, health and rea
 
 import { Aside, CardGrid, LinkCard, Steps } from "@astrojs/starlight/components"
 
-[`PipeServer`](/docs/reference/pipe-server/) manages database connections, cancel notifications, worker claim loops, per-step `ctx()` lifecycles, and optional HTTP listeners as one atomic lifecycle.
+[`PipeServer`](/docs/reference/pipe-server/) manages database connections, cancel notifications, worker claim loops, [`defineContext()`](/docs/reference/context/) lifecycles, and optional HTTP listeners as one atomic lifecycle.
 
 ```ts
-import { pipes, orderWorkflow } from "./workflows/index.js"
+import { defineContext, PipeServer, type InferContext } from "@we-are-singular/pipes"
+import { orderWorkflow } from "./workflows/order.ts"
 
-const server = new pipes.PipeServer({
+export const ctx = defineContext(async ({ runId, stepId, signal, logger }) => {
+  const session = await openUpstreamSession({ runId, stepId, signal, logger })
+  return {
+    session,
+    async [Symbol.asyncDispose]() {
+      await session.close()
+    },
+  }
+})
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<typeof ctx>
+  }
+}
+
+const server = new PipeServer({
   workflows: [orderWorkflow],
+  ctx,
   database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
   uniqueExternalKey: true,
   handleSignals: true,
-  ctx: async ({ runId, stepId, signal, logger }) => {
-    const session = await openUpstreamSession({ runId, stepId, signal, logger })
-    return {
-      session,
-      async [Symbol.asyncDispose]() {
-        await session.close()
-      },
-    }
-  },
   worker: {
     concurrency: 8,
     leaseDurationMs: 60_000,
@@ -36,7 +45,7 @@ const server = new pipes.PipeServer({
 await server.start()
 ```
 
-Construct a server with `new pipes.PipeServer(...)` (from [`createPipes<TAppCtx>()`](/docs/reference/workflows/), which enforces `ctx` at compile time when `TAppCtx` is non-empty) or `new PipeServer<TAppCtx>(...)`. Omitting `database` defaults to SQLite `":memory:"`.
+Construct a server with `new PipeServer({ workflows, ctx, ... })`. Augmenting `PipeRegister` with `InferContext<typeof ctx>` enforces `ctx` at compile time whenever your registered context is non-empty, without repeating generics on `PipeServer`. Omitting `database` defaults to SQLite `":memory:"`.
 
 ## Atomic `start()` and rollback
 
@@ -108,9 +117,9 @@ If in-flight steps do not yield before `worker.shutdownMs` elapses, Pipes logs a
 
 See [`PipeServerOptions`](/docs/reference/pipe-server/) for validation rules and every option field.
 
-## Per-step `ctx()` lifecycle and `[Symbol.asyncDispose]`
+## Context lifecycle (`defineContext`) and `[Symbol.asyncDispose]`
 
-`PipeServer` calls [`ctx(info)`](/docs/reference/pipe-server/) **once per executed step attempt**—after [`step:before`](/docs/deploying/hooks/), never held open across `waitFor()`/`sleep()` parks or memoized replays:
+`PipeServer` accepts a [`defineContext()`](/docs/reference/context/) definition (or raw `ctx` value) in three shapes, never holding per-step resources open across `waitFor()`/`sleep()` parks or memoized replays (see the [Context reference](/docs/reference/context/) for full signatures and disposal semantics):
 
 ```ts
 interface PipeCtxInfo {
@@ -123,12 +132,15 @@ interface PipeCtxInfo {
 }
 ```
 
-- **Automatic cleanup (top-level only):** Pipes checks and awaits `[Symbol.asyncDispose]()` **only on the top-level object** returned by `ctx()`, in a `finally` block after completion, failure, or abort. Nested clients inside that object are not auto-disposed unless forwarded. Disposal errors log a warning without masking the step outcome.
-- **Factory errors:** Exceptions thrown by `ctx()` follow the step's `retryPolicy` and [`NonRetriableError`](/docs/reference/errors/) rules. Clean up partial resources inside `ctx()` before throwing.
+- **Static object (`defineContext({ db })`):** Shared across all step attempts and never disposed per step. If the object implements `[Symbol.asyncDispose]()`, `server.stop()` awaits it once during shutdown.
+- **Per-step factory (`defineContext(info => ({ ... }))`):** Invoked **once per executed step attempt** after [`step:before`](/docs/deploying/hooks/), with `[Symbol.asyncDispose]()` awaited in per-step `finally` after completion, failure, timeout, or abort.
+- **Two-tier memoized closure (`defineContext(async () => { ...; return info => ({ ... }) })`):** The outer function runs **once per `PipeServer` start/stop lifecycle** (guarded by a singleflight promise; reading per-step properties like `signal` or `runId` in the outer setup throws `PipeError` with `code: "definition_error"`). The returned inner function runs per step attempt with per-step `[Symbol.asyncDispose]()`, and `server.stop()` resets the cached closure (awaiting `[Symbol.asyncDispose]()` if attached to the inner function itself).
+- **Automatic cleanup (top-level only):** Pipes checks and awaits `[Symbol.asyncDispose]()` **only on the top-level object** returned by `ctx`. Nested clients inside that object are not auto-disposed unless forwarded. Disposal errors log a warning without masking the step outcome.
+- **Factory errors:** Exceptions thrown while resolving `ctx` follow the step's `retryPolicy` and [`NonRetriableError`](/docs/reference/errors/) rules. Clean up partial resources inside `ctx` before throwing.
 - **Abort propagation:** `info.signal` (shared with `step.run`) aborts with [`PipeError`](/docs/reference/errors/) (`code: "run_aborted"`) on cancel, shutdown, or lease loss, or an `Error` on step timeout. **Never swallow abort errors** in `try/catch`.
 
 ```ts
-ctx: () => {
+const ctx = defineContext(() => {
   const fulfillment = createFulfillmentClient()
   return {
     fulfillment,
@@ -136,7 +148,7 @@ ctx: () => {
       await fulfillment.close()
     },
   }
-}
+})
 ```
 
 ## Safe rolling deploys and `workflow.version`
@@ -167,6 +179,6 @@ ctx: () => {
   <LinkCard
     title="PipeServer reference"
     href="/docs/reference/pipe-server/"
-    description="Complete PipeServerOptions, DatabaseConfig, and PipeCtxFactory API reference."
+    description="Complete PipeServerOptions, DatabaseConfig, and PipeLogger API reference."
   />
 </CardGrid>

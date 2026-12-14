@@ -9,12 +9,12 @@ import { Aside } from "@astrojs/starlight/components"
 
 ## Zero-config `:memory:` vs durable WAL file
 
-[`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`openPipeClient()`](/docs/reference/pipe-client/) each accept a SQLite [`DatabaseConfig`](/docs/reference/pipe-server/) as `undefined`, a path string, or an explicit options object:
+[`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`PipeClient.open()`](/docs/reference/pipe-client/) each accept a SQLite [`DatabaseConfig`](/docs/reference/pipe-server/) as `undefined`, a path string, or an explicit options object:
 
 ```ts
 import { mkdirSync } from "node:fs"
 import { PipeServer, type DatabaseConfig } from "@we-are-singular/pipes"
-import { triageWorkflow } from "./workflows/steps.js"
+import { triageWorkflow } from "./workflows/triage.ts"
 
 // 1. Omitted or ":memory:" -> isolated in-memory SQLite (namespace: "default")
 const ephemeral: DatabaseConfig = ":memory:"
@@ -40,7 +40,7 @@ const server = new PipeServer({
 Omitting `database` or passing `":memory:"` / `{ sqlite: ":memory:" }` starts an ephemeral in-memory database that requires no disk I/O and cleans up automatically when closed. It is the fastest choice for local prototypes and unit/integration suites (see [Testing workflows](/docs/testing/) and [`createTestServer`](/docs/reference/testing/)).
 
 <Aside type="caution" title="In-memory SQLite is isolated per call">
-  Each `PipeServer`, `PipeApi.open()`, or `openPipeClient()` call with `":memory:"` creates its own private database. To serve HTTP against an in-memory server, call `server.api(...)` on the running server rather than `PipeApi.open()`.
+  Each `PipeServer`, `PipeApi.open()`, or `PipeClient.open()` call with `":memory:"` creates its own private database. To serve HTTP against an in-memory server, call `server.api(...)` on the running server rather than `PipeApi.open()`.
 </Aside>
 
 ### Durable WAL file (`{ sqlite: "./pipes.db" }`)
@@ -73,7 +73,7 @@ A WAL file persists run state, step attempts, transitions, pending [signals](/do
 
 ## `uniqueExternalKey` safety
 
-Passing `uniqueExternalKey: true` to [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), or [`openPipeClient()`](/docs/reference/pipe-client/) creates a partial unique index on `(namespace_id, workflow_id, external_key)` where `external_key IS NOT NULL AND retried_from_run_id IS NULL`:
+Passing `uniqueExternalKey: true` to [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), or [`PipeClient.open()`](/docs/reference/pipe-client/) creates a partial unique index on `(namespace_id, workflow_id, external_key)` where `external_key IS NOT NULL AND retried_from_run_id IS NULL`:
 
 - **Scoped per `namespace` and `workflowId`:** Separate workflows or namespaces can reuse the same `externalKey`.
 - **Retried runs are exempt:** [`client.retry()`](/docs/reference/pipe-client/) preserves the original `externalKey` across retries without conflict.

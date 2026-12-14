@@ -14,8 +14,8 @@ Start with the simplest process layout that matches your throughput and availabi
 | Topology | Process shape | Storage | Best for |
 | --- | --- | --- | --- |
 | **1. Embedded single-process** | Host HTTP app ([Node.js](/docs/adapters/node/), [Fastify](/docs/adapters/fastify/), [Express](/docs/adapters/express/), [Hono](/docs/adapters/hono/)) + `PipeServer` in one process | [SQLite WAL](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Internal tools, sidecars, monoliths, single-host apps |
-| **2. Standalone worker + HTTP** | One `PipeServer` with `http: { port, auth }` | [SQLite WAL](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Dedicated workflow service called over [`createHttpPipeClient`](/docs/remote-client/) |
-| **3. Multi-node split** | Stateless `PipeApi.open({ workflows: [spec] })` replicas + N `PipeServer` worker nodes | [PostgreSQL](/docs/adapters/postgresql/) | High availability, independent API/worker scaling, isolating worker SDKs from API pods |
+| **2. Standalone worker + HTTP** | One `PipeServer` with `http: { port, auth }` | [SQLite WAL](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Dedicated workflow service called over [`PipeClient.http`](/docs/remote-client/) |
+| **3. Multi-node split** | Stateless `PipeApi.open({ workflows: [orderWorkflow] })` replicas + N `PipeServer` worker nodes | [PostgreSQL](/docs/adapters/postgresql/) | High availability, independent API/worker scaling, isolating worker SDKs from API pods |
 
 See [Topologies & scaling](/docs/deploying/topologies/) for cross-node entity locks, crash takeover, and connection budgeting.
 

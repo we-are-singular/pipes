@@ -14,7 +14,7 @@ Pipes separates business retries (work ran cleanly but missed criteria) from inf
 
 | Dimension | Semantic retry ([`retry()`](/docs/reference/directives/)) | Infrastructure retry ([`step.retryPolicy`](/docs/reference/steps/)) |
 | --- | --- | --- |
-| **Triggered by** | Returning `retry({ patch?, note?, delayMs? })` | Uncaught error in `run()`, `decide()`, or `ctx()`, or `step_timeout` |
+| **Triggered by** | Returning `retry({ patch?, note?, delayMs? })` | Uncaught error in `run()`, `decide()`, or `ctx`, or `step_timeout` |
 | **Counter** | `attempt` (`1..maxAttempts`); resets `infraAttempt = 1` | `infraAttempt` (`1..retryPolicy.maximumAttempts`) |
 | **Default limit** | `3` (`DEFAULT_MAX_ATTEMPTS`) | `1` (`DEFAULT_STEP_RETRY_POLICY.maximumAttempts`, opt-in) |
 | **Delay** | Optional `delayMs` | Exponential backoff (`initialIntervalMs * backoffCoefficient ** (infraAttempt - 1)`, capped at `maximumIntervalMs`) |
@@ -27,7 +27,10 @@ Pipes separates business retries (work ran cleanly but missed criteria) from inf
 Use `retry()` when your step can record diagnostic feedback in state and try again:
 
 ```ts
-const draft = supportTriage.step("draft", {
+const step = defineStep<TicketState>()
+
+export const draft = step({
+  id: "draft",
   maxAttempts: 3,
   onExhausted: { waitFor: "specialist_help", meta: { queue: "tier-2" } },
   run: async ({ state, attempt, ctx, next, retry }) => {
@@ -58,7 +61,8 @@ const draft = supportTriage.step("draft", {
 Opt in per step for idempotent calls to flaky external services:
 
 ```ts
-const fetchAccount = workflow.step("fetch_account", {
+const fetchAccount = step({
+  id: "fetch_account",
   timeoutMs: 10_000,
   retryPolicy: {
     maximumAttempts: 4,
@@ -73,7 +77,7 @@ const fetchAccount = workflow.step("fetch_account", {
 })
 ```
 
-Errors thrown inside [`ctx()`](/docs/steps/) follow the same `step.retryPolicy`, `NonRetriableError`, and abort classification as `step.run()`.
+Errors thrown while resolving [`defineContext()`](/docs/reference/context/) follow the same `step.retryPolicy`, `NonRetriableError`, and abort classification as `step.run()`.
 
 <Aside type="note" title="Why maximumAttempts defaults to 1">
   LLM calls, payments, and external mutations are expensive or non-idempotent. Defaulting `retryPolicy.maximumAttempts` to `1` prevents silent double-billing; opt in explicitly on idempotent steps.
@@ -83,7 +87,7 @@ Errors thrown inside [`ctx()`](/docs/steps/) follow the same `step.retryPolicy`,
 
 Pipes uses two error classes (documented in full in [Errors & error codes](/docs/reference/errors/)):
 
-- **[`PipeError(message, { code, status?, details?, cause? })`](/docs/reference/errors/):** Standard error for definition, client, and HTTP API errors. Every error thrown by [`PipeClient`](/docs/reference/pipe-client/) and [`createHttpPipeClient`](/docs/reference/http-client/) is a `PipeError`.
+- **[`PipeError(message, { code, status?, details?, cause? })`](/docs/reference/errors/):** Standard error for definition, client, and HTTP API errors. Every error thrown by [`PipeClient`](/docs/reference/pipe-client/) (including [`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp)) is a `PipeError`.
 - **[`NonRetriableError(message, { code?, details?, cause? })`](/docs/reference/errors/):** Subclass of `PipeError` (default `code: "non_retriable"`), branded so [`isNonRetriableError(error)`](/docs/reference/errors/) works across bundle boundaries.
 
 Throw `NonRetriableError` for permanent failures (400 validation errors, declined cards, missing records). Even when `retryPolicy.maximumAttempts > 1`, Pipes fails the run immediately on attempt 1:
@@ -91,7 +95,8 @@ Throw `NonRetriableError` for permanent failures (400 validation errors, decline
 ```ts
 import { NonRetriableError, isNonRetriableError } from "@we-are-singular/pipes"
 
-const charge = workflow.step("charge", {
+const charge = step({
+  id: "charge",
   retryPolicy: { maximumAttempts: 4 },
   run: async ({ state, ctx, next }) => {
     try {

@@ -37,7 +37,7 @@ Pipes manages five `pipes_*` tables plus `pipes_migrations`. The underlying **Op
 
 ## Migrations and `runMigrations` behavior
 
-- **`pipes_*` migrations auto-run safely on every open:** `PipeServer.start()`, `openPipeClient()`, and `PipeApi.open()` check `pipes_migrations` automatically. On PostgreSQL, migrations acquire `pg_advisory_xact_lock` before any DDL so concurrent replicas never race on `CREATE SCHEMA` or `CREATE TABLE`. On SQLite, migrations run inside an immediate transaction. Steady-state startups perform only a lightweight read check.
+- **`pipes_*` migrations auto-run safely on every open:** `PipeServer.start()`, `PipeClient.open()`, and `PipeApi.open()` check `pipes_migrations` automatically. On PostgreSQL, migrations acquire `pg_advisory_xact_lock` before any DDL so concurrent replicas never race on `CREATE SCHEMA` or `CREATE TABLE`. On SQLite, migrations run inside an immediate transaction. Steady-state startups perform only a lightweight read check.
 - **Schema version immutability:** Applied version numbers in `pipes_migrations` are never rewritten; upgrades only append new versions.
 - **What `DatabaseConfig.runMigrations: false` controls:** Setting `runMigrations: false` skips **OpenWorkflow's** DDL migrations on startup (useful when a dedicated deploy job initializes OpenWorkflow tables ahead of application pods). It does **not** skip Pipes' `pipes_*` migration check.
 
@@ -47,11 +47,11 @@ For most teams, letting replicas run migrations on startup (`runMigrations: true
 
 ```ts
 // migrate.ts — one-shot pre-deploy job (Pipes ships no separate CLI)
-import { openPipeClient } from "@we-are-singular/pipes"
-import { orderSpec } from "./workflows/order/spec.js"
+import { PipeClient } from "@we-are-singular/pipes"
+import { orderWorkflow } from "./workflows/order.ts"
 
-const client = await openPipeClient({
-  workflows: [orderSpec],
+const client = await PipeClient.open({
+  workflows: [orderWorkflow],
   uniqueExternalKey: true, // include if production servers use uniqueExternalKey: true
   database: {
     postgresUrl: process.env.MIGRATION_DATABASE_URL!,
@@ -67,7 +67,7 @@ Application pods can then connect with `runMigrations: false`.
 
 ## Required PostgreSQL role privileges
 
-Grant the role used by [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`openPipeClient()`](/docs/reference/pipe-client/):
+Grant the role used by [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`PipeClient.open()`](/docs/reference/pipe-client/):
 
 - **Schema creation (first boot or auto-migration):** If Pipes creates the configured schema (default `"pipes"`), the role needs `CREATE` on the database. In hardened environments, pre-create the schema as a DBA and grant `USAGE, CREATE` on that schema so Pipes can create tables and indexes without database-level `CREATE`.
 - **Tables and indexes (DDL):** `CREATE` on the target schema to apply migrations (including `uniqueExternalKey` when enabled).
@@ -93,8 +93,9 @@ PgBouncer in `transaction` pool mode cannot hold persistent `LISTEN` sessions. U
 - **Disable `LISTEN` (`listen: false`):** Omit the extra persistent connection and rely on `worker.cancelCheckMs` polling (default `15_000ms`) for cross-node cancellation.
 
 ```ts
-const server = new pipes.PipeServer({
+const server = new PipeServer({
   workflows: [orderWorkflow],
+  ctx,
   database: {
     postgresUrl: process.env.PGBOUNCER_DATABASE_URL!,
     listenUrl: process.env.DIRECT_POSTGRES_URL!,
@@ -124,7 +125,7 @@ See [PostgreSQL adapter](/docs/adapters/postgresql/) for TLS parameters and conn
 
 ## `uniqueExternalKey` index safety
 
-Setting `uniqueExternalKey: true` on `PipeServer`, `PipeApi.open()`, or `openPipeClient()` creates a partial unique index (`pipes_runs_unique_external_key_idx`) on `pipes_runs` enforcing at most one non-retried run per `(namespace_id, workflow_id, external_key)`:
+Setting `uniqueExternalKey: true` on `PipeServer`, `PipeApi.open()`, or `PipeClient.open()` creates a partial unique index (`pipes_runs_unique_external_key_idx`) on `pipes_runs` enforcing at most one non-retried run per `(namespace_id, workflow_id, external_key)`:
 
 - **Retried runs stay exempt:** Runs created via [`client.retry()`](/docs/reference/pipe-client/) set `retriedFromRunId` and inherit the source `externalKey` without violating the index.
 - **Additive-only behavior:** Opening later with `uniqueExternalKey: false` **never drops** an existing index. Set `uniqueExternalKey: true` consistently across every `PipeServer` and `PipeApi` deployment sharing the database.

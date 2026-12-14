@@ -56,7 +56,7 @@ Mounting ahead of `express.json()` streams the raw body (`duplex: "half"`) strai
 import express from "express"
 import { PipeServer } from "@we-are-singular/pipes"
 import { pipesExpressMiddleware } from "@we-are-singular/pipes/http/express"
-import { triageWorkflow } from "./workflows/steps.js"
+import { triageWorkflow } from "./workflows/triage.ts"
 
 const server = new PipeServer({
   workflows: [triageWorkflow],

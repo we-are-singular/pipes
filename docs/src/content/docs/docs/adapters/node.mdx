@@ -9,14 +9,14 @@ Node.js includes built-in [`node:http`](https://nodejs.org/api/http.html) and `n
 
 ## Built-in TCP server (`api.listen()` and `PipeServer({ http })`)
 
-Open a stateless [`PipeApi`](/docs/reference/pipe-api/) (passing pure [`WorkflowSpec`](/docs/reference/workflows/) modules, [`DatabaseConfig`](/docs/reference/pipe-server/), and [`PipeAuth`](/docs/reference/pipe-api/)) and call `api.listen()`:
+Open a stateless [`PipeApi`](/docs/reference/pipe-api/) (passing [`defineWorkflow()`](/docs/reference/workflows/) definitions, [`DatabaseConfig`](/docs/reference/pipe-server/), and [`PipeAuth`](/docs/reference/pipe-api/)) and call `api.listen()`:
 
 ```ts
 import { PipeApi } from "@we-are-singular/pipes"
-import { triageSpec } from "./workflows/spec.js"
+import { triageWorkflow } from "./workflows/triage.ts"
 
 const api = await PipeApi.open({
-  workflows: [triageSpec],
+  workflows: [triageWorkflow],
   database: { postgresUrl: process.env.DATABASE_URL! },
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
 })
@@ -48,7 +48,7 @@ Pass `http` to [`PipeServer`](/docs/reference/pipe-server/) to manage the worker
 
 ```ts
 import { PipeServer } from "@we-are-singular/pipes"
-import { triageWorkflow } from "./workflows/steps.js"
+import { triageWorkflow } from "./workflows/triage.ts"
 
 const server = new PipeServer({
   workflows: [triageWorkflow],
@@ -89,7 +89,7 @@ Await `server.start()` before calling `server.api(...)`, and close the HTTP serv
 import { createServer } from "node:http"
 import { PipeServer } from "@we-are-singular/pipes"
 import { toNodeHandler } from "@we-are-singular/pipes/http/node"
-import { triageWorkflow } from "./workflows/steps.js"
+import { triageWorkflow } from "./workflows/triage.ts"
 
 const server = new PipeServer({
   workflows: [triageWorkflow],

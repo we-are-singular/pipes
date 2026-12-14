@@ -1,20 +1,24 @@
 ---
 title: PipeServer
-description: Reference for PipeServer, PipeServerOptions, ctx() factory, worker defaults, DatabaseConfig, and PipeLogger.
+description: Reference for PipeServer, PipeServerOptions, context wiring, worker defaults, DatabaseConfig, and PipeLogger.
 ---
 
-`PipeServer` runs registered workflows against SQLite or PostgreSQL, manages worker concurrency and `concurrencyKey` locks, reconciles durable cancels and buffered signals, and optionally serves [`PipeApi`](/docs/reference/pipe-api/). All symbols on this page are exported from `@we-are-singular/pipes`.
+`PipeServer` runs registered workflows against SQLite or PostgreSQL, resolves [`defineContext()`](/docs/reference/context/) dependencies, manages worker concurrency and `concurrencyKey` locks, reconciles durable cancels and buffered signals, and optionally serves [`PipeApi`](/docs/reference/pipe-api/). All symbols on this page are exported from `@we-are-singular/pipes`.
 
 ## `PipeServer`
 
+Instantiate `PipeServer` in your worker entrypoint, export `typeof server` for zero-import [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) callers, call `await server.start()` to run migrations and begin polling, and call `await server.stop()` during graceful shutdown.
+
 ```ts
-import { PipeServer } from "@we-are-singular/pipes"
+import { PipeServer, defineContext } from "@we-are-singular/pipes"
+
+export const ctx = defineContext(info => ({ db: openDb(info.runId) }))
 
 const server = new PipeServer({
   workflows: [orderWorkflow],
   database: { sqlite: "./data/pipes.db", namespace: "prod" },
   uniqueExternalKey: true, // optional: one non-retried run per (workflowId, externalKey)
-  ctx: info => ({ db: openDb(info.runId) }),
+  ctx,
   logger: { level: "info" },
   hooks: {
     "server:ready": () => console.log("Worker ready"),
@@ -32,28 +36,41 @@ const server = new PipeServer({
     auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
   },
 })
+export type WorkerServer = typeof server
 
 await server.start()
 server.isRunning // true
 server.address   // { host: "127.0.0.1", port: 3000, url: "http://127.0.0.1:3000/v1" }
-server.client    // PipeClient sharing this server's DB connection
+server.client    // PipeClient<typeof [orderWorkflow]> sharing this server's DB connection
 server.hooks     // hook registry for adding listeners anytime
 server.logger    // resolved LoggerClass instance
 
-// Or create an unstarted PipeApi to mount inside Fastify, Express, or Hono:
+// Or create an unstarted PipeApi<TWorkflows> to mount inside Fastify, Express, or Hono:
 const api = server.api({ auth: { type: "bearer", token: process.env.PIPES_TOKEN! } })
 
 await server.stop()
+```
+
+```ts
+export class PipeServer<
+  TAppCtx extends object = RegisteredAppCtx,
+  const TWorkflows extends readonly AnyWorkflowDefinition<TAppCtx>[] = readonly AnyWorkflowDefinition<TAppCtx>[],
+> {
+  constructor(options: PipeServerOptions<TAppCtx, TWorkflows>)
+  get client(): PipeClient<TWorkflows>
+  api(options?: PipeApiOptions): PipeApi<TWorkflows>
+  // start(), stop(), isRunning, address, hooks, logger
+}
 ```
 
 ## `PipeServerOptions`
 
 | Option | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `workflows` | `WorkflowDefinition[]` | Yes | — | Executable workflows. Duplicate `workflow.id` values or `maxTransitions > 300` throw [`PipeError`](/docs/reference/errors/#pipeerror) (`invalid_config`). |
+| `workflows` | `readonly WorkflowDefinition[]` | Yes | — | Executable workflows (`TWorkflows` tuple preserved for typed `server.client` and `PipeClient.http<typeof server>`). Duplicate `workflow.id` values or `maxTransitions > 300` throw [`PipeError`](/docs/reference/errors/#pipeerror) (`invalid_config`). |
 | `database` | [`DatabaseConfig`](#databaseconfig) | No | `{ sqlite: ":memory:" }` | SQLite path, PostgreSQL URL, or explicit database config object. |
 | `uniqueExternalKey` | `boolean` | No | `false` | Creates a partial unique index enforcing one non-retried run per `(workflowId, externalKey)` in this namespace. Retried runs stay exempt. Additive only: later opening with `false` never drops the index. See [Database & migrations](/docs/deploying/database/). |
-| `ctx` | [`(info) => AppCtx`](/docs/reference/pipe-server/#pipectxfactory-and-pipectxinfo) | Conditional | `undefined` | Per-step context factory. Required at compile time on `pipes.PipeServer` when [`createPipes<AppCtx>()`](/docs/reference/workflows/#createpipes) declares a non-empty context type. |
+| `ctx` | `PipeContextDefinition<TAppCtx> \| PipeContextInput<TAppCtx>` | Conditional | `undefined` | Static object, per-step factory, or two-tier memoized closure via [`defineContext(...)`](/docs/reference/context/) or raw input. Required at compile time when `TAppCtx` (`RegisteredAppCtx`) is non-empty. |
 | `logger` | [`PipeLogger`](#pipelogger) | No | `createLogger({ app: "pipes", errorMode: "safe" })` | Pre-built `LoggerClass` instance or `@we-are-singular/logger` `LoggerOptions` merged over Pipes defaults. |
 | `hooks` | [`Partial<PipeHooks>`](/docs/reference/hooks/#pipehooks) | No | `undefined` | Lifecycle handlers registered before `start()` (so `"server:ready"` is captured). Additional handlers can be added anytime on `server.hooks`. |
 | `worker.concurrency` | `number` | No | `4` | Maximum concurrent workflow runs executed by this worker node. Positive integer. |
@@ -68,47 +85,45 @@ await server.stop()
 
 | Member | Behavior |
 | --- | --- |
-| `start()` | Atomic startup: opens the database and runs migrations → subscribes to PostgreSQL cancel notifications when enabled (connection errors log a warning and fall back to polling) → creates [`PipeClient`](/docs/reference/pipe-client/) → starts the worker → binds optional `http` listener → starts maintenance timers (`cancelCheckMs` and 1-second buffered-signal delivery) → emits [`"server:ready"`](/docs/reference/hooks/#all-14-lifecycle-hooks). Rolls back all opened resources in reverse order if any step fails. No-op when already running. |
-| `stop()` | Idempotent graceful shutdown: stops maintenance timers and signal handlers → closes every `PipeApi` created via `options.http` or `server.api()` → emits `"server:stopping"` → aborts active runs so steps yield cleanly without consuming retries → drains the worker bounded by `shutdownMs` → closes notification subscriptions and the database connection → flushes the logger (5-second timeout) → emits `"server:stopped"`. |
+| `start()` | Atomic startup: opens the database and runs migrations → subscribes to PostgreSQL cancel notifications when enabled (connection errors log a warning and fall back to polling) → creates [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) → starts the worker → binds optional `http` listener → starts maintenance timers (`cancelCheckMs` and 1-second buffered-signal delivery) → emits [`"server:ready"`](/docs/reference/hooks/#all-14-lifecycle-hooks). Rolls back all opened resources in reverse order if any step fails. No-op when already running. |
+| `stop()` | Idempotent graceful shutdown: stops maintenance timers and signal handlers → closes every `PipeApi` created via `options.http` or `server.api()` → emits `"server:stopping"` → aborts active runs so steps yield cleanly without consuming retries → drains the worker bounded by `shutdownMs` → disposes static `ctx` object or cached two-tier inner function (and resets the two-tier cache for future restarts) → closes notification subscriptions and the database connection → flushes the logger (5-second timeout) → emits `"server:stopped"`. |
 | `isRunning` | `true` between `start()` resolving and `stop()` beginning. |
 | `address` | Bound [`PipeApiAddress`](/docs/reference/pipe-api/#option-interfaces) (`{ host, port, url }`) when `options.http` is active, otherwise `null`. |
-| `client` | Returns the server's [`PipeClient`](/docs/reference/pipe-client/) sharing its database connection and immediate local cancel abort notifications. Throws `PipeError` (`server_not_started`) before `start()` resolves or after `stop()`. |
-| `api(options?)` | Creates a [`PipeApi`](/docs/reference/pipe-api/) using [`PipeApiOptions`](/docs/reference/pipe-api/#option-interfaces) over this server's client and database connection (`GET /ready` pings the database and reports `{ worker: { running, activeRuns } }`). Not listening until you call `api.listen()`. Closed automatically on `server.stop()`. Throws `server_not_started` when not running. |
+| `client` | Returns the server's typed [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) sharing its database connection and immediate local cancel abort notifications. Throws `PipeError` (`server_not_started`) before `start()` resolves or after `stop()`. |
+| `api(options?)` | Creates a typed [`PipeApi<TWorkflows>`](/docs/reference/pipe-api/) using [`PipeApiOptions`](/docs/reference/pipe-api/#option-interfaces) over this server's client and database connection (`GET /ready` pings the database and reports `{ worker: { running, activeRuns } }`). Not listening until you call `api.listen()`. Closed automatically on `server.stop()`. Throws `server_not_started` when not running. |
 | `hooks` | [`PipeHookRegistry`](/docs/reference/hooks/#pipehooks) for registering lifecycle handlers. |
 | `logger` | Resolved `@we-are-singular/logger` `LoggerClass` instance. |
 
-## `PipeCtxFactory` and `PipeCtxInfo`
+## Context wiring
 
-`ctx(info)` runs once before every step attempt (sync or async) and receives step metadata, a step-scoped child logger, and an `AbortSignal`.
+Pass `ctx` to `new PipeServer({ workflows, ctx })` to inject runtime clients, database pools, mailers, or AI SDK wrappers into every step's `ctx` argument. When your codebase augments `PipeRegister` with a non-empty `context` type, TypeScript requires `ctx` on `PipeServerOptions` so workers cannot boot with missing dependencies.
+
+`PipeServer` supports all three [`defineContext()`](/docs/reference/context/) lifecycle shapes and manages their `[Symbol.asyncDispose]()` cleanup automatically:
+
+- **Static object:** Shared across every step attempt; disposed once during `server.stop()` if it implements `[Symbol.asyncDispose]()`.
+- **Per-step factory:** Invoked for each step attempt with `PipeCtxInfo` (`runId`, `workflowId`, `stepId`, `externalKey`, `signal`, `logger`); top-level `[Symbol.asyncDispose]()` runs in per-step `finally`.
+- **Two-tier memoized closure:** Runs outer setup once per `start()`/`stop()` lifecycle (singleflight-guarded), caches the returned per-step factory, disposes each attempt's returned object in per-step `finally`, and disposes + resets the cached inner function on `server.stop()`.
 
 ```ts
-// Example ctx() factory with automatic per-step disposal
-ctx: async ({ runId, workflowId, stepId, externalKey, signal, logger }) => {
-  const fulfillment = await createFulfillmentClient({ runId, signal, logger })
+import { PipeServer, defineContext } from "@we-are-singular/pipes"
 
-  return {
-    fulfillment,
-    // Awaited automatically in a finally block after the step finishes or throws
-    async [Symbol.asyncDispose]() {
-      await fulfillment.close()
-    },
-  }
-}
+// Outer setup runs once per server lifecycle; inner factory runs per step attempt
+const ctx = defineContext(async ({ logger }) => {
+  const pool = await openSharedPool({ logger })
+  return Object.assign(
+    ({ runId, signal }) => ({ db: pool.forAttempt({ runId, signal }) }),
+    { async [Symbol.asyncDispose]() { await pool.close() } }
+  )
+})
+
+const server = new PipeServer({ workflows: [orderWorkflow], ctx })
 ```
 
-| `info` field | Type | Description |
-| --- | --- | --- |
-| `runId`, `workflowId`, `stepId` | `string` | Active run, workflow, and step identifiers. |
-| `externalKey` | `string \| null` | Business correlation key passed to `trigger()`, or `null`. |
-| `signal` | `AbortSignal` | Aborted on cancel, step timeout, shutdown, or lease loss. |
-| `logger` | `LoggerClass` | Step-scoped child logger bound with workflow, step, and run identifiers. |
-
-- **Per-step disposal (top-level only):** Pipes awaits `[Symbol.asyncDispose]()` **only on the top-level object** returned by `ctx()`, in a `finally` block after every step attempt (whether `run`/`decide` succeeded or threw). Nested clients inside that object are not auto-disposed unless forwarded. Disposal errors log as warnings and never mask the step outcome.
-- **Factory failure handling:** Errors thrown by `ctx()` are classified through [`step.retryPolicy`](/docs/reference/steps/#stepretrypolicy) and [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) rules identically to errors thrown inside `step.run`. Clean up any partial resources acquired before throwing.
+See the dedicated [Context reference](/docs/reference/context/) for `defineContext()`, `PipeRegister` module augmentation, `PipeCtxInfo` fields, nested disposal forwarding, and factory error retry rules.
 
 ## `DatabaseConfig`
 
-Pass a connection string shorthand or an explicit SQLite / PostgreSQL config object:
+Pass a connection string shorthand or an explicit SQLite / PostgreSQL config object to control storage, multi-tenant namespaces, migrations, and cross-node cancel propagation:
 
 ```ts
 // 1. String shorthand
@@ -148,7 +163,7 @@ See [SQLite](/docs/adapters/sqlite/), [PostgreSQL](/docs/adapters/postgresql/), 
 
 ## `PipeLogger`
 
-Pass either an existing `@we-are-singular/logger` `LoggerClass` instance or a partial `LoggerOptions` object:
+Pass either an existing `@we-are-singular/logger` `LoggerClass` instance or a partial `LoggerOptions` object to integrate Pipes logs with your application's logging pipeline:
 
 ```ts
 // Partial LoggerOptions (merged over { app: "pipes", errorMode: "safe" })

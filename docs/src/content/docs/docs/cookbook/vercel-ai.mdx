@@ -15,7 +15,7 @@ import { Aside, Badge, Steps } from "@astrojs/starlight/components"
   </div>
 </div>
 
-The [Vercel AI SDK](https://ai-sdk.dev/docs/introduction) (`ai`) is a unified TypeScript toolkit for calling LLM providers (OpenAI, Anthropic, Google, and more) with structured outputs and streaming. Injecting it behind Pipes' [`ctx()`](/docs/reference/pipe-server/) factory keeps workflow specs pure and testable while giving every model call durable retries and per-step usage telemetry.
+The [Vercel AI SDK](https://ai-sdk.dev/docs/introduction) (`ai`) is a unified TypeScript toolkit for calling LLM providers (OpenAI, Anthropic, Google, and more) with structured outputs and streaming. Injecting it behind Pipes' [`defineContext()`](/docs/reference/context/) boundary keeps workflow definitions decoupled and testable while giving every model call durable retries and per-step usage telemetry.
 
 ```text
   triage (generateText) ──▶ draftReply (generateText) ──▶ done
@@ -27,7 +27,7 @@ Based on the model-calling layer in [`examples/ai-steps`](https://github.com/we-
 
 ## Goal
 
-- Keep `ai` out of `src/workflows/` by hiding `generateText()` behind a narrow `ModelContext` in [`createPipes()`](/docs/reference/workflows/).
+- Keep `ai` out of `src/workflows/` by hiding `generateText()` behind a narrow `ModelContext` registered with [`defineContext()`](/docs/reference/context/) and `PipeRegister`.
 - Disable SDK retries (`maxRetries: 0`) so Pipes' [`retryPolicy`](/docs/reference/steps/) owns backoff for transient `429`/`5xx` errors and records every attempt on [`client.listSteps()`](/docs/reference/pipe-client/).
 - Re-wrap `400`/`401`/`403` provider errors and `NoObjectGeneratedError` in [`NonRetriableError`](/docs/reference/errors/) so permanent failures stop immediately.
 - Forward `AbortSignal` into `generateText({ abortSignal })` and record token counts in [`recordMetrics()`](/docs/reference/steps/).
@@ -39,21 +39,12 @@ Based on the model-calling layer in [`examples/ai-steps`](https://github.com/we-
 
 ## Walkthrough source
 
-### 1. Pure workflow contract (`src/workflows/spec.ts`)
+### 1. Vercel AI SDK adapter & context (`src/adapters/vercel-ai.ts`)
 
-```ts title="src/workflows/spec.ts"
-import { createPipes, type StepMetrics } from "@we-are-singular/pipes"
-import { z } from "zod"
-
-export const Triage = z.object({
-  severity: z.enum(["low", "high"]),
-  area: z.string(),
-  needsFollowUp: z.boolean(),
-})
-
-export const Reply = z.object({
-  body: z.string(),
-})
+```ts title="src/adapters/vercel-ai.ts"
+import { APICallError, generateText, NoObjectGeneratedError, Output, type LanguageModel } from "ai"
+import { defineContext, NonRetriableError, type InferContext, type StepMetrics } from "@we-are-singular/pipes"
+import type { z } from "zod"
 
 export interface ModelContext {
   ask<A>(
@@ -62,34 +53,6 @@ export interface ModelContext {
     signal: AbortSignal
   ): Promise<{ readonly answer: A; readonly telemetry: StepMetrics }>
 }
-
-export const Report = z.object({
-  id: z.string(),
-  text: z.string().min(1, "The report is empty."),
-  severity: z.enum(["low", "high"]).optional(),
-  area: z.string().optional(),
-  reply: z.string().optional(),
-  status: z.enum(["received", "triaged", "answered", "closed"]).default("received"),
-})
-
-export type Report = z.infer<typeof Report>
-
-const pipes = createPipes<ModelContext>()
-
-export const supportInbox = pipes.workflow({
-  id: "support-inbox",
-  state: Report,
-  steps: ["triage", "draftReply"] as const,
-  maxTransitions: 10,
-})
-```
-
-### 2. Vercel AI SDK adapter (`src/adapters/vercel-ai.ts`)
-
-```ts title="src/adapters/vercel-ai.ts"
-import { APICallError, generateText, NoObjectGeneratedError, Output, type LanguageModel } from "ai"
-import { NonRetriableError, type StepMetrics } from "@we-are-singular/pipes"
-import type { ModelContext } from "../workflows/spec.js"
 
 /** Re-wrap permanent model/auth failures as NonRetriableError; let transient 429/5xx errors retry via Pipes. */
 function classifyAiError(error: unknown): never {
@@ -141,62 +104,98 @@ export function createModelClient(model: LanguageModel): ModelContext {
     },
   }
 }
+
+export function createModelContext(model: LanguageModel) {
+  // Static context object shared across step attempts (each step forwards its own `AbortSignal`).
+  return defineContext(createModelClient(model))
+}
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<ReturnType<typeof createModelContext>>
+  }
+}
 ```
 
-### 3. Workflow steps with `retryPolicy` and `recordMetrics()` (`src/workflows/steps.ts`)
+### 2. Workflow & steps with `retryPolicy` and `recordMetrics()` (`src/workflows/support-inbox.ts`)
 
-```ts title="src/workflows/steps.ts"
-import { Reply, supportInbox, Triage } from "./spec.js"
+```ts title="src/workflows/support-inbox.ts"
+import { defineWorkflow } from "@we-are-singular/pipes"
+import { z } from "zod"
 
-const triage = supportInbox.step("triage", {
-  // Transient 429/5xx errors retry on this schedule; 400/401/schema NonRetriableErrors fail immediately.
-  retryPolicy: { maximumAttempts: 3, initialIntervalMs: 200 },
-  run: async ({ state, ctx, signal, recordMetrics }) => {
-    const { answer, telemetry } = await ctx.ask(Triage, `Support report:\n${state.text}`, signal)
-    recordMetrics(telemetry)
-    return answer
-  },
-  decide: ({ output, next, done }) =>
-    output.needsFollowUp
-      ? next({ severity: output.severity, area: output.area, status: "triaged" })
-      : done({ severity: output.severity, area: output.area, status: "closed" }),
+export const Triage = z.object({
+  severity: z.enum(["low", "high"]),
+  area: z.string(),
+  needsFollowUp: z.boolean(),
 })
 
-const draftReply = supportInbox.step("draftReply", {
-  retryPolicy: { maximumAttempts: 3, initialIntervalMs: 200 },
-  run: async ({ state, ctx, signal, done, recordMetrics }) => {
-    const { answer, telemetry } = await ctx.ask(
-      Reply,
-      `Draft a concise ${state.severity} priority reply for the ${state.area} team:\n${state.text}`,
-      signal
-    )
-    recordMetrics(telemetry)
-    return done({ reply: answer.body, status: "answered" })
-  },
+export const Reply = z.object({
+  body: z.string(),
 })
 
-export const supportInboxWorkflow = supportInbox.build([triage, draftReply])
+export const Report = z.object({
+  id: z.string(),
+  text: z.string().min(1, "The report is empty."),
+  severity: z.enum(["low", "high"]).optional(),
+  area: z.string().optional(),
+  reply: z.string().optional(),
+  status: z.enum(["received", "triaged", "answered", "closed"]).default("received"),
+})
+
+export type Report = z.infer<typeof Report>
+
+export const supportInboxWorkflow = defineWorkflow({
+  id: "support-inbox",
+  state: Report,
+  maxTransitions: 10,
+  steps: ({ step }) => [
+    step("triage", {
+      // Transient 429/5xx errors retry on this schedule; 400/401/schema NonRetriableErrors fail immediately.
+      retryPolicy: { maximumAttempts: 3, initialIntervalMs: 200 },
+      run: async ({ state, ctx, signal, recordMetrics }) => {
+        const { answer, telemetry } = await ctx.ask(Triage, `Support report:\n${state.text}`, signal)
+        recordMetrics(telemetry)
+        return answer
+      },
+      decide: ({ output, next, done }) =>
+        output.needsFollowUp
+          ? next({ severity: output.severity, area: output.area, status: "triaged" })
+          : done({ severity: output.severity, area: output.area, status: "closed" }),
+    }),
+    step("draftReply", {
+      retryPolicy: { maximumAttempts: 3, initialIntervalMs: 200 },
+      run: async ({ state, ctx, signal, done, recordMetrics }) => {
+        const { answer, telemetry } = await ctx.ask(
+          Reply,
+          `Draft a concise ${state.severity} priority reply for the ${state.area} team:\n${state.text}`,
+          signal
+        )
+        recordMetrics(telemetry)
+        return done({ reply: answer.body, status: "answered" })
+      },
+    }),
+  ],
+})
 ```
 
-### 4. `PipeServer` wiring over SQLite (`src/server.ts`)
+### 3. `PipeServer` wiring over SQLite (`src/server.ts`)
 
 ```ts title="src/server.ts"
 import type { LanguageModel } from "ai"
 import { PipeServer, type DatabaseConfig, type PipeLogger } from "@we-are-singular/pipes"
-import { createModelClient } from "./adapters/vercel-ai.js"
-import type { ModelContext } from "./workflows/spec.js"
-import { supportInboxWorkflow } from "./workflows/steps.js"
+import { createModelContext, type ModelContext } from "./adapters/vercel-ai.ts"
+import { supportInboxWorkflow } from "./workflows/support-inbox.ts"
 
 export async function startSupportInbox(options: {
   readonly model: LanguageModel
   readonly database: DatabaseConfig
   readonly logger?: PipeLogger
-}): Promise<PipeServer<ModelContext>> {
-  const server = new PipeServer<ModelContext>({
+}): Promise<PipeServer<ModelContext, readonly [typeof supportInboxWorkflow]>> {
+  const server = new PipeServer({
     workflows: [supportInboxWorkflow],
+    ctx: createModelContext(options.model),
     database: options.database,
     logger: options.logger,
-    ctx: () => createModelClient(options.model),
   })
   await server.start()
   return server
@@ -214,10 +213,10 @@ npm install && npm run smoke
 ## Key takeaways
 
 <Steps>
-1. **Single retry owner (`maxRetries: 0`).** The Vercel AI SDK retries transient HTTP errors internally by default. Passing `maxRetries: 0` hands retry scheduling to Pipes' `retryPolicy` so [`client.listSteps(run.id)`](/docs/reference/pipe-client/) captures every [`StepAttemptRecord`](/docs/reference/run-models/) (`infraAttempt: 1` failed, `infraAttempt: 2` succeeded).
+1. **Single retry owner (`maxRetries: 0`).** The Vercel AI SDK retries transient HTTP errors internally by default. Passing `maxRetries: 0` hands retry scheduling to Pipes' `retryPolicy` so [`client.listSteps(run.id)`](/docs/reference/pipe-client/) captures every [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) (`infraAttempt: 1` failed, `infraAttempt: 2` succeeded).
 2. **Clear permanent vs. transient error boundaries.** Wrapping `400`/`401`/`403` `APICallError`s and `NoObjectGeneratedError` in [`NonRetriableError`](/docs/reference/errors/) fails immediately without burning retry budget, while `429` rate limits and `5xx` outages back off automatically.
 3. **Cancel propagation.** Forwarding the step's `signal` to `generateText({ abortSignal: signal })` aborts in-flight HTTP requests immediately on [`client.cancel(runId)`](/docs/reference/pipe-client/) or step timeout.
-4. **Automatic token rollups.** Calling [`recordMetrics(telemetry)`](/docs/reference/steps/) sums `calls`, `inputTokens`, and `outputTokens` across `triage` and `draftReply` onto [`run.metrics.counters`](/docs/reference/telemetry-models/), while keeping per-step `ai.generateText` spans on `listSteps()`.
+4. **Automatic token rollups.** Calling [`recordMetrics(telemetry)`](/docs/reference/steps/#recording-metrics) sums `calls`, `inputTokens`, and `outputTokens` across `triage` and `draftReply` onto [`run.metrics.counters`](/docs/reference/steps/#recording-metrics), while keeping per-step `ai.generateText` spans on `listSteps()`.
 </Steps>
 
 ## Failure and security notes
@@ -233,5 +232,5 @@ npm install && npm run smoke
 ## Related docs
 
 - [OpenCode SDK](/docs/cookbook/opencode/) · [Recipe index](/docs/cookbook/) · [Errors & retries](/docs/errors-and-retries/) · [Telemetry & metrics](/docs/deploying/telemetry/)
-- Reference: [Workflows](/docs/reference/workflows/) · [Steps](/docs/reference/steps/) · [Telemetry models](/docs/reference/telemetry-models/) · [Errors](/docs/reference/errors/) · [PipeServer](/docs/reference/pipe-server/)
+- Reference: [Context](/docs/reference/context/) · [Workflows](/docs/reference/workflows/) · [Steps](/docs/reference/steps/) · [Steps — Recording metrics](/docs/reference/steps/#recording-metrics) · [Errors](/docs/reference/errors/) · [PipeServer](/docs/reference/pipe-server/)
 - Example source: [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps)

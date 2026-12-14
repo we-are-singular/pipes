@@ -1,22 +1,23 @@
 ---
 title: PipeApi & adapters
-description: Reference for PipeApi, fail-closed PipeAuth, request guards, response envelopes, and all four HTTP framework adapter subpaths (node, fastify, express, hono).
+description: Reference for PipeApi, PipeApi.open, fail-closed PipeAuth, request guards, response envelopes, and all four HTTP framework adapter subpaths (node, fastify, express, hono).
 ---
 
 import RequestGuardFlow from "../../../../components/docs/RequestGuardFlow.astro"
 
-`PipeApi` is a stateless Web Standard HTTP handler over a [`PipeClient`](/docs/reference/pipe-client/). It runs without a worker loop or step handler code, making it safe to deploy in web servers, serverless entry points, or standalone API pods. For all 12 route definitions, see [HTTP `/v1` endpoints](/docs/reference/http-endpoints/).
+`PipeApi<TWorkflows>` is a stateless Web Standard HTTP handler over a [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/). It runs without a worker loop, making it safe to deploy inside web servers, serverless runtimes, or standalone API pods. For all 12 route definitions, see [HTTP `/v1` endpoints](/docs/reference/http-endpoints/).
 
 ## `PipeApi`
 
-Exported from `@we-are-singular/pipes`. Create a `PipeApi` in one of three ways:
+Exported from `@we-are-singular/pipes`. Create a `PipeApi` in one of three ways depending on whether you are running a standalone API pod, wrapping an existing client, or attaching HTTP routes to an active `PipeServer`:
 
 ```ts
 import { PipeApi } from "@we-are-singular/pipes"
+import { orderWorkflow } from "./workflows/order.ts"
 
-// 1. Standalone API pod (opens its own DB connection, no worker)
+// 1. Standalone API pod (opens its own DB connection, no worker loop)
 const api = await PipeApi.open({
-  workflows: [orderSpec],
+  workflows: [orderWorkflow],
   database: process.env.DATABASE_URL!,
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
   basePath: "/v1",         // default: "/v1"
@@ -47,8 +48,9 @@ await api.close()
 
 | Member | Description |
 | --- | --- |
-| `new PipeApi(deps)` | Wraps an existing [`PipeClient`](/docs/reference/pipe-client/) (does not close it on `api.close()`). Fail-closed: throws [`PipeError`](/docs/reference/errors/#pipeerror) (`invalid_config`) if neither `auth` nor `allowUnauthenticated: true` is set, if both are set, or if `maxBodyBytes` is not a positive integer. |
-| `PipeApi.open(options)` | Validates `auth` and `maxBodyBytes`, opens an owned `PipeClient` over [`options.database`](/docs/reference/pipe-server/#databaseconfig) (no worker started), and configures `GET /ready` to ping the database (`{ worker: null }`). Call `api.close()` on shutdown. |
+| `new PipeApi(deps)` | Wraps an existing [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) (does not close it on `api.close()`). Fail-closed: throws [`PipeError`](/docs/reference/errors/#pipeerror) (`invalid_config`) if neither `auth` nor `allowUnauthenticated: true` is set, if both are set, or if `maxBodyBytes` is not a positive integer. |
+| `PipeApi.open(options)` | Validates `auth` and `maxBodyBytes`, opens an owned `PipeClient<TWorkflows>` over [`options.database`](/docs/reference/pipe-server/#databaseconfig) (no worker started), and configures `GET /ready` to ping the database (`{ worker: null }`). Call `api.close()` on shutdown. |
+| `client` | Read-only typed [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) delegated to by all `/v1` routes. |
 | `fetch(request)` | Handles a Web Standard `Request` and returns a `Response`. Catches all thrown errors and formats them into `{ error: { code, message, details? } }`. |
 | `request(input, init?)` | In-process request helper resolving relative paths against `http://pipes.local` through the full middleware and auth pipeline. |
 | `listen(options?)` | Binds a `node:http` server using [`toNodeHandler(this)`](#we-are-singularpipeshttpnode). Defaults to `127.0.0.1:3000`. Throws `invalid_config` if already listening, or `http_listen_failed` if binding fails. |
@@ -64,14 +66,14 @@ await api.close()
 | `basePath` | All | `"/v1"` | Path prefix mounted in front of every route. |
 | `maxBodyBytes` | All | `1_048_576` | Largest request body accepted in bytes (1 MiB). |
 | `logger` | All | Pipes default | [`PipeLogger`](/docs/reference/pipe-server/#pipelogger) instance or options. |
-| `client` | `new PipeApi()` | *(required)* | Existing [`PipeClient`](/docs/reference/pipe-client/) instance. |
+| `client` | `new PipeApi()` | *(required)* | Existing [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) instance. |
 | `ready` | `new PipeApi()` | `() => ({ worker: null })` | Async readiness check returning `{ worker: { running, activeRuns } \| null }`. |
-| `workflows`, `database`, `uniqueExternalKey`, `hooks` | `PipeApi.open()` | Same as [`openPipeClient`](/docs/reference/pipe-client/#openpipeclient) | Pure workflow specs and database settings for standalone API pods. |
+| `workflows`, `database`, `uniqueExternalKey`, `hooks` | `PipeApi.open()` | Same as [`PipeClient.open`](/docs/reference/pipe-client/#pipeclientopen) | Workflow definitions and database settings for standalone API pods. |
 | `host`, `port` | `api.listen()`, `PipeServerOptions.http` | `"127.0.0.1"`, `3000` | Interface and port to bind (`port: 0` picks an ephemeral port). |
 
 ## Authentication (`PipeAuth`)
 
-Construction is **fail-closed**. Supply either `auth` or `allowUnauthenticated: true` — never both.
+Construction is **fail-closed** so an API pod never boots publicly by accident. Supply either `auth` or `allowUnauthenticated: true` — never both.
 
 ```ts
 // 1. Static bearer token (compared via SHA-256 + timingSafeEqual)
@@ -114,27 +116,42 @@ allowUnauthenticated: true
 
 ### Response envelopes
 
-```jsonc
-// Single resource
-{ "data": { "id": "run_01J...", "status": "running" } }
+Every HTTP `/v1` route returns one of four consistent JSON envelopes. [`PipeClient.http()`](/docs/reference/pipe-client/#pipeclienthttp) unwraps these envelopes automatically; direct HTTP callers inspect `res.ok` and read the matching wrapper:
 
-// Paginated list
-{ "data": [], "pagination": { "next": null } }
+- **Single resource (`200` / `201`):** `{ "data": <resource> }` for workflows, runs, and signal receipts.
+- **Paginated collection (`200`):** `{ "data": [<items>], "pagination": { "next": "<cursor>" | null } }` for runs, step attempts, and transition history.
+- **Probes (`200` / `503`):** `{ "status": "ok" }` on `/health`, `{ "status": "ready", "worker": { "running": true, "activeRuns": 2 } | null }` on healthy `/ready`, or `{ "status": "unavailable" }` on `503`.
+- **Errors (`4xx` / `5xx`):** `{ "error": { "code": "<PipeError.code>", "message": "...", "details": { ... } } }` (`details` omitted when absent).
 
-// Health & readiness
-{ "status": "ok" }
-{ "status": "ready", "worker": { "running": true, "activeRuns": 2 } }
-{ "status": "unavailable" }
+```ts
+const res = await fetch("https://pipes.internal/v1/runs/run_01JXYZ", {
+  headers: { Authorization: `Bearer ${process.env.PIPES_TOKEN}` },
+})
+const body = await res.json()
 
-// Error
-{ "error": { "code": "run_not_found", "message": "Run not found", "details": {} } }
+if (!res.ok) {
+  // Uniform error envelope across auth, guard, validation, and runtime failures
+  throw new Error(`${body.error.code}: ${body.error.message}`)
+}
+
+const run = body.data // unwrapped PipeRun
 ```
 
 ## HTTP adapter exports
 
-All four framework adapters forward requests into `PipeApi.fetch()` while preserving authentication, `415`/`413`/`400` guards, and `{ error }` JSON envelopes. See the [Adapters overview](/docs/adapters/) for mounting guides.
+All four framework adapters forward requests into `PipeApi.fetch()` while preserving authentication, `415`/`413`/`400` request guards, and `{ error }` JSON envelopes. See the [Adapters overview](/docs/adapters/) for complete mounting guides.
 
 ### `@we-are-singular/pipes/http/node`
+
+Mount `PipeApi` on Node's built-in `node:http` or `node:https` server with streaming request and response bodies:
+
+```ts
+import { createServer } from "node:http"
+import { toNodeHandler } from "@we-are-singular/pipes/http/node"
+
+const httpServer = createServer(toNodeHandler(api))
+httpServer.listen(3000, "127.0.0.1")
+```
 
 | Export | Usage / Role |
 | --- | --- |
@@ -148,6 +165,16 @@ Guide: [Node.js HTTP adapter](/docs/adapters/node/).
 
 ### `@we-are-singular/pipes/http/fastify`
 
+Register `PipeApi` as an encapsulated Fastify v5 plugin so Fastify's content-type parser errors (`FST_ERR_CTP_*`) are translated into Pipes JSON error envelopes:
+
+```ts
+import Fastify from "fastify"
+import { pipesFastifyPlugin } from "@we-are-singular/pipes/http/fastify"
+
+const app = Fastify()
+await app.register(pipesFastifyPlugin, { api, prefix: "/pipes" })
+```
+
 | Export | Usage / Role |
 | --- | --- |
 | `pipesFastifyPlugin(api, options?)` | Encapsulated Fastify v5 plugin using buffer parsing so `PipeApi` enforces JSON guards and maps Fastify parser errors (`FST_ERR_CTP_*`) into Pipes error envelopes. Options: `{ prefix?, bodyLimit? }` (`bodyLimit` defaults to `1_048_576`). |
@@ -155,6 +182,17 @@ Guide: [Node.js HTTP adapter](/docs/adapters/node/).
 Guide: [Fastify v5 adapter](/docs/adapters/fastify/).
 
 ### `@we-are-singular/pipes/http/express`
+
+Mount `PipeApi` in an Express app and attach `pipesExpressErrorHandler` so upstream `body-parser` errors return Pipes JSON envelopes:
+
+```ts
+import express from "express"
+import { pipesExpressErrorHandler, pipesExpressMiddleware } from "@we-are-singular/pipes/http/express"
+
+const app = express()
+app.use("/pipes", pipesExpressMiddleware(api))
+app.use(pipesExpressErrorHandler)
+```
 
 | Export | Usage / Role |
 | --- | --- |
@@ -164,6 +202,16 @@ Guide: [Fastify v5 adapter](/docs/adapters/fastify/).
 Guide: [Express adapter](/docs/adapters/express/).
 
 ### `@we-are-singular/pipes/http/hono`
+
+Mount `PipeApi` on an existing Hono application without buffering request bodies:
+
+```ts
+import { Hono } from "hono"
+import { mountPipeApi } from "@we-are-singular/pipes/http/hono"
+
+const app = new Hono()
+mountPipeApi(app, api, { prefix: "/pipes" })
+```
 
 | Export | Usage / Role |
 | --- | --- |

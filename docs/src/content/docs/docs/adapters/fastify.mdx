@@ -62,7 +62,7 @@ Follow the [shared embedded lifecycle](/docs/adapters/#shared-embedded-lifecycle
 import Fastify from "fastify"
 import { PipeServer } from "@we-are-singular/pipes"
 import { pipesFastifyPlugin } from "@we-are-singular/pipes/http/fastify"
-import { claimWorkflow } from "./workflows/claims.js"
+import { claimWorkflow } from "./workflows/claims.ts"
 
 const server = new PipeServer({
   workflows: [claimWorkflow],
@@ -107,7 +107,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 }
 ```
 
-See the [Fastify + SQLite recipe](/docs/cookbook/fastify-sqlite/) for a full app with Zod validation and per-step `[Symbol.asyncDispose]` cleanup.
+See the [Fastify + SQLite recipe](/docs/cookbook/fastify-sqlite/) for a full app with Zod validation, `defineContext`, and per-step `[Symbol.asyncDispose]` cleanup.
 
 ## Request pipeline, body parsing, and `reply.hijack()`
 

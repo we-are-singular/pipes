@@ -420,9 +420,9 @@ function sentenceCase(value: string): string {
 const architectureMapMarkdown = `
 **How Pipes splits work**
 
-- **Contract — [\`WorkflowSpec\`](/docs/workflows/):** State schema, ordered steps, and signals.
+- **Contract — [\`defineWorkflow\`](/docs/workflows/):** State schema, ordered steps, and signals.
 - **API / Client — [\`PipeApi\` / \`PipeClient\`](/docs/reference/pipe-api/):** Trigger, signal, cancel, and read runs.
-- **Worker — [\`PipeServer\`](/docs/reference/pipe-server/):** Execute steps with per-step \`ctx()\` dependencies.
+- **Worker — [\`PipeServer\`](/docs/reference/pipe-server/):** Execute steps with typed \`ctx\` dependencies.
 - **Storage — [SQLite / PostgreSQL](/docs/adapters/#storage-backends):** Durable state, history, signals, and locks.
 `
 
@@ -449,7 +449,7 @@ const topologyDiagramMarkdown = `
 **Deployment topologies**
 
 - **Embedded:** App + \`PipeApi\` + \`PipeServer\` in one Node process via \`server.client\`, backed by SQLite or PostgreSQL.
-- **Standalone:** \`PipeServer\` with built-in \`/v1\` HTTP (remote callers use \`createHttpPipeClient\`), backed by SQLite or PostgreSQL.
+- **Standalone:** \`PipeServer\` with built-in \`/v1\` HTTP (remote callers use \`PipeClient.http\`), backed by SQLite or PostgreSQL.
 - **Multi-node Postgres:** Stateless \`PipeApi\` replicas + \`PipeServer\` workers sharing PostgreSQL for state, locks, and crash takeover.
 `
 
