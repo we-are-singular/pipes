@@ -1,7 +1,6 @@
 # Fastify + SQLite in one process
 
-An expense-claim service where the app, the worker, and the Pipes HTTP control plane are one Fastify
-process, and runs live in a SQLite file. It is the smallest deployment there is: one process, one file.
+An expense-claim service where the app, the worker, and the Pipes HTTP control plane run in one Fastify process and store runs in a SQLite file. It is the smallest deployment topology: one process, one file.
 
 ```text
                      ┌──────────────── one Node process ────────────────┐
@@ -15,18 +14,15 @@ process, and runs live in a SQLite file. It is the smallest deployment there is:
 
 ## What it shows
 
-| File                      | Shows                                                                                                                                                                                                                    |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `src/workflows/spec.ts`   | The claim's state, the workflow's four steps by name, the `manager_decision` signal schema, and what `ctx` is. No step code.                                                                                             |
-| `src/workflows/steps.ts`  | A `decide` that picks the next step; an approval that waits for a person; a `retry` bounded by `maxAttempts`, then `onExhausted: { waitFor }`; a `NonRetriableError`; `concurrencyKey`, one claim per employee at a time |
-| `src/adapters/gateway.ts` | An in-memory payment provider with the shape of a real SDK. The only stand-in here.                                                                                                                                      |
-| `src/server.ts`           | A `ctx()` factory that opens a payment session per step attempt and `[Symbol.asyncDispose]`s it; your routes calling `server.client` in process; `pipesFastifyPlugin` serving the control plane at `/pipes`              |
-| `src/main.ts`             | Reads the environment, starts, and stops on `SIGINT`/`SIGTERM`.                                                                                                                                                          |
-| `src/smoke.ts`            | The automated walk-through.                                                                                                                                                                                              |
+| File                      | Shows                                                                                                                                                                                                                                                           |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/workflows/claim.ts`  | A single-file `defineWorkflow({ steps: ({ step }) => [...] })` with `Claim` state, `signals: { manager_decision: Decision }`, `decide` routing, `waitFor`, bounded `retry` + `onExhausted: { waitFor }`, `NonRetriableError`, and `concurrencyKey` per employee |
+| `src/adapters/gateway.ts` | An in-memory payment provider with the shape of a real SDK                                                                                                                                                                                                      |
+| `src/server.ts`           | `defineContext` + `PipeRegister` opening a per-attempt payment session and disposing it via `[Symbol.asyncDispose]`; domain routes calling typed `server.client` in process; `pipesFastifyPlugin` serving `/pipes`                                              |
+| `src/main.ts`             | Reads the environment, starts Fastify and `PipeServer`, and shuts down cleanly on `SIGINT`/`SIGTERM`                                                                                                                                                            |
+| `src/smoke.ts`            | Automated end-to-end verification using `PipeClient.http<typeof expense.server>({ baseUrl, token })`                                                                                                                                                            |
 
-The three routes of the app are a thin translation between the claim's vocabulary and `PipeClient`
-calls. Everything they can do is also on `/pipes/v1`, so a frontend, a cron job, or another service can
-trigger, signal, cancel, and retry claims remotely with `createHttpPipeClient`.
+The three application routes translate between the claim domain and typed `PipeClient` calls. Everything they do is also exposed on `/pipes/v1`, so a frontend, a cron job, or another service can trigger, signal, cancel, and retry claims remotely with `PipeClient.http<typeof expense.server>(...)`.
 
 ## Run it
 
@@ -51,7 +47,7 @@ curl -s -X POST localhost:3000/claims/c-1/decisions -H 'content-type: applicatio
 curl -s 'localhost:3000/pipes/v1/runs?externalKey=c-1' -H 'authorization: Bearer dev-token'
 ```
 
-| Variable         | Default             |                                              |
+| Variable         | Default             | Description                                  |
 | ---------------- | ------------------- | -------------------------------------------- |
 | `PIPES_DATABASE` | `.pipes/claims.db`  | Any SQLite path. `":memory:"` keeps nothing. |
 | `PIPES_TOKEN`    | `dev-token`         | Bearer token for `/pipes/v1`.                |
@@ -61,12 +57,8 @@ Stop it with Ctrl-C. Steps in flight finish first, then the database closes.
 
 ## Check it
 
-`npm run smoke` boots the app on a free port over a throwaway database and walks ten claims through
-it over HTTP: approvals, a decision that arrives before the run has parked, retried and declined
-payments, a canceled claim picked back up, two claims of one employee taking turns. It needs nothing but
-Node. `npm run check` only type-checks.
+`npm run smoke` boots the app on a free port over a throwaway database and walks ten claims through it over HTTP: approvals, a decision that arrives before the run has parked, retried and declined payments, a canceled claim picked back up, and two claims of one employee taking turns. It needs nothing but Node. `npm run check` only type-checks.
 
 ## With a real provider
 
-The steps do not change. `src/adapters/gateway.ts` is where a payment provider's SDK goes: a session per step
-attempt, transient failures, and declines are what the steps expect of it.
+The steps do not change. `src/adapters/gateway.ts` is where a payment provider SDK goes: a session per step attempt, transient failures, and declines are what the steps expect of it.

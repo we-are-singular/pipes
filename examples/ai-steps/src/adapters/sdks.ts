@@ -1,13 +1,25 @@
 import type { OpencodeClient } from "@opencode-ai/sdk"
 import { generateText, Output, type LanguageModel } from "ai"
-import type { StepMetrics } from "@we-are-singular/pipes"
-import type { InboxContext } from "../workflows/spec.js"
+import type { PipeCtxInfo, StepMetrics } from "@we-are-singular/pipes"
+import type { z } from "zod"
 
 export interface AssistantOptions {
   /** Any AI SDK model: the one your provider package exports. */
   readonly model: LanguageModel
   /** A client for a running OpenCode server, created with the checkout as its `directory`. */
   readonly opencode: OpencodeClient
+}
+
+export type StepScope = Pick<PipeCtxInfo, "signal" | "logger">
+
+export interface Assistants {
+  /** One structured answer from a model. Rejects as soon as `scope.signal` aborts. */
+  ask<A>(schema: z.ZodType<A>, instruction: string, scope: StepScope): Promise<{ answer: A; telemetry: StepMetrics }>
+  /** Has the coding agent change the code for an issue, and says what it changed. */
+  fix(
+    issue: { readonly title: string; readonly area: string },
+    scope: StepScope
+  ): Promise<{ change: string; telemetry: StepMetrics }>
 }
 
 /** Tokens and time under names both SDKs share, so a run's totals add up across its steps. */
@@ -23,11 +35,12 @@ function spent(
   }
 }
 
-/** The two SDKs, behind the two things a step can ask of them. Neither is imported anywhere else. */
-export function createAssistants(options: AssistantOptions): InboxContext {
+/** The two SDKs, behind the two things a step can ask of them. Neither is imported in workflow code. */
+export function createAssistants(options: AssistantOptions): Assistants {
   return {
-    async ask(schema, instruction, signal) {
+    async ask(schema, instruction, { signal, logger }) {
       const startedAt = performance.now()
+      logger.debug("Calling AI SDK generateText")
       // Retries are off: a failed call is the step's to retry, on the schedule the step declares.
       const { output, usage } = await generateText({
         model: options.model,
@@ -45,8 +58,9 @@ export function createAssistants(options: AssistantOptions): InboxContext {
       }
     },
 
-    async fix(issue, signal) {
+    async fix(issue, { signal, logger }) {
       const startedAt = performance.now()
+      logger.debug("Opening OpenCode session", { title: issue.title, area: issue.area })
       const { data: session } = await options.opencode.session.create({
         body: { title: issue.title },
         signal,

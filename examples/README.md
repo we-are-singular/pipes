@@ -1,14 +1,13 @@
 # Examples
 
-Each folder is its own package with its own dependencies, and each uses the library from this
-repository. They are not published with it.
+Each folder is its own package with its own dependencies, and each uses the library from this repository. They are not published with it.
 
-| Example                                    | Needs      | Shows                                                                      |
-| ------------------------------------------ | ---------- | -------------------------------------------------------------------------- |
-| [`fastify-sqlite`](fastify-sqlite)         | Nothing    | One process: your routes, the control plane on Fastify, a worker, SQLite   |
-| [`postgres-workers`](postgres-workers)     | PostgreSQL | Workers and an API as separate processes, locks across nodes, a node dying |
-| [`support-triage-aml`](support-triage-aml) | Nothing    | An agent framework plugged in through `ctx`, retries, a human unblocking   |
-| [`ai-steps`](ai-steps)                     | Nothing    | The Vercel AI SDK and the OpenCode SDK in steps, each reporting its usage  |
+| Example                                    | Needs      | Shows                                                                                                                                 |
+| ------------------------------------------ | ---------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| [`fastify-sqlite`](fastify-sqlite)         | Nothing    | One process: domain routes, the control plane on Fastify, a worker, SQLite, and `PipeClient.http<typeof server>`                      |
+| [`postgres-workers`](postgres-workers)     | PostgreSQL | Workers and a standalone `PipeApi` as separate processes, locks across nodes, and a node dying mid-build                              |
+| [`support-triage-aml`](support-triage-aml) | Nothing    | Multi-file `.tsx` steps (`defineStep<TriageState>()`), an AML agent framework plugged in through `ctx`, retries, and human escalation |
+| [`ai-steps`](ai-steps)                     | Nothing    | Two-tier memoized `defineContext`, the Vercel AI SDK and the OpenCode SDK in steps, and unified usage telemetry                       |
 
 Start with whichever deployment is nearest to yours:
 
@@ -18,22 +17,22 @@ Start with whichever deployment is nearest to yours:
 
 ## Recommended Project Layout
 
-Every example follows the same `src/` structure so APIs stay decoupled from worker dependencies:
+Every example separates process wiring, declarative workflows, and external SDK adapters:
 
 ```text
 src/
 ├── main.ts | api.ts | worker.ts   # Process entrypoints and smoke.ts
-├── server.ts                      # PipeServer wiring and per-step ctx() factory
+├── server.ts                      # defineContext(...), PipeRegister augmentation, and PipeServer wiring
 ├── workflows/
-│   ├── spec.ts                    # Pure TS contract: state schema, TAppCtx, createPipes<TAppCtx>().workflow()
-│   └── steps.ts                   # Worker step handlers and workflow.build([...]) (or steps.tsx for AML)
+│   ├── <workflow>.ts              # Declarative defineWorkflow({ id, state, steps })
+│   └── steps/*.tsx                # Multi-file steps via defineStep<State>() (e.g. support-triage-aml)
 ├── components/                    # JSX agent components (where applicable, e.g. support-triage-aml)
 └── adapters/                      # SDK wrappers, gateways, and test stand-ins (where applicable)
 ```
 
-Use `createPipes<TAppCtx>().workflow()` in `src/workflows/spec.ts` for full TypeScript inference of `state`, `ctx`, and step transitions while keeping `spec.ts` safe to import from API and UI processes.
+Augment `PipeRegister` once with `InferContext<...>` in your server/worker setup so `defineStep`, `defineWorkflow`, and `new PipeServer({ workflows, ctx })` infer your application `ctx` project-wide without explicit generics, and pass `typeof server` to `PipeClient.http<typeof server>({ baseUrl, token })` for end-to-end typed HTTP control-plane calls.
 
-In any of them:
+In any example directory:
 
 ```sh
 npm install && npm run build
@@ -41,9 +40,6 @@ npm run smoke      # drives the example end to end and checks what happened
 npm run check      # type-checks only
 ```
 
-Three run on nothing but Node. `postgres-workers` needs `DATABASE_URL`, and says so and exits when it
-is not set.
+Three run on nothing but Node. `postgres-workers` needs `DATABASE_URL` (or `TEST_DATABASE_URL`), and skips cleanly when neither is set.
 
-The examples that call a model or an agent run without one: a scripted provider, a mock model, or an
-in-process server stands in, through the same SDK a real deployment uses. Each README says where to
-put the real one.
+The examples that call a model or an agent run without external credentials: a scripted provider, a mock model, or an in-process server stands in through the same SDK a real deployment uses. Each README notes where to plug in a live provider.

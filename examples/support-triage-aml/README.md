@@ -1,6 +1,6 @@
 # Support Triage on AML
 
-A help-desk and knowledge-base drafting pipeline whose three stages are each an [AML](https://www.npmjs.com/package/@aml-jsx/sdk) evaluation: intake triages the ticket, draft writes a help article, and review checks QA readiness. The agents are plugged in through the step's `ctx`, so pipes runs the pipeline without knowing an agent framework exists.
+A help-desk and knowledge-base drafting pipeline whose three stages are each an [AML](https://www.npmjs.com/package/@aml-jsx/sdk) evaluation: `intake` triages the ticket, `draft` writes a help article, and `review` checks QA readiness. The agents plug in through `ctx`, so Pipes runs the pipeline without knowing an agent framework exists.
 
 ```text
   intake ──▶ draft ──▶ review ──▶ done
@@ -13,26 +13,36 @@ A help-desk and knowledge-base drafting pipeline whose three stages are each an 
 
 ## What it shows
 
-| File                            | Knows about | Shows                                                                                                      |
-| ------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------- |
-| `src/workflows/spec.ts`         | pipes, zod  | The ticket state, the three stages, the escalation signal shape, and what `ctx` is. No AML imports.        |
-| `src/workflows/steps.tsx`       | pipes, JSX  | The stages: evaluates the AML components, runs checklist retries, and routes QA send-backs.                |
-| `src/components/agents.tsx`     | AML         | Reusable AML JSX components (`IntakeAgent`, `DraftAgent`, `ReviewAgent`) kept separate from step logic     |
-| `src/adapters/aml.ts`           | AML, pipes  | All the glue: one disposable AML session per step attempt, its trace recorded as `StepMetrics`.            |
-| `src/adapters/fake-provider.ts` | AML         | A scripted provider that answers without a model.                                                          |
-| `src/server.ts`                 | pipes       | A `PipeServer` whose `ctx()` opens an AML session per attempt and disposes it via `[Symbol.asyncDispose]`. |
-| `src/main.ts`                   | pipes       | Runs one support ticket from the command line.                                                             |
-| `src/smoke.ts`                  | pipes       | The automated walk-through across all five paths plus session disposal checks.                             |
+| File                                            | Knows about | Shows                                                                                                                                                           |
+| ----------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/workflows/state.ts`                        | zod         | `TriageState` and stage output schemas (`TriagePlan`, `SpecialistHelp`, `ReviewVerdict`)                                                                        |
+| `src/workflows/steps/{intake,draft,review}.tsx` | pipes, JSX  | Multi-file `.tsx` steps bound via `const step = defineStep<TriageState>()`, evaluating AML JSX components, checklist retries, and QA `goto("draft")` send-backs |
+| `src/workflows/triage.ts`                       | pipes       | `defineWorkflow({ id: "support-triage", state: TriageState, steps: [intake, draft, review] })` with compile-time `goto` target validation                       |
+| `src/components/agents.tsx`                     | AML         | Reusable AML JSX components (`IntakeAgent`, `DraftAgent`, `ReviewAgent`) kept separate from step logic                                                          |
+| `src/adapters/aml.ts`                           | AML, pipes  | Glue opening one disposable AML session per step attempt and recording its trace as `StepMetrics`                                                               |
+| `src/adapters/fake-provider.ts`                 | AML         | A scripted provider that answers without a model                                                                                                                |
+| `src/server.ts`                                 | pipes       | `defineContext` + `PipeRegister` opening an AML session per attempt and disposing it via `[Symbol.asyncDispose]`                                                |
+| `src/main.ts`                                   | pipes       | Runs one support ticket from the command line                                                                                                                   |
+| `src/smoke.ts`                                  | pipes       | Automated walk-through across all five paths plus session disposal checks                                                                                       |
 
-A stage renders an AML component and passes it to `ctx.aml.evaluate`:
+Each `.tsx` step binds `TriageState` once with `defineStep<TriageState>()`, renders an AML component, and passes it to `ctx.aml.evaluate`:
 
 ```tsx
-const { text, telemetry } = await ctx.aml.evaluate(
-  <ReviewAgent summary={state.summary ?? ""} draft={state.draft ?? ""} />,
-  signal
-)
-recordMetrics(telemetry)
-return ReviewVerdict.parse(JSON.parse(text))
+const step = defineStep<TriageState>()
+
+export const review = step({
+  id: "review",
+  run: async ({ state, ctx, signal, recordMetrics }) => {
+    const { text, telemetry } = await ctx.aml.evaluate(
+      <ReviewAgent summary={state.summary ?? ""} draft={state.draft ?? ""} />,
+      signal
+    )
+    recordMetrics(telemetry)
+    return ReviewVerdict.parse(JSON.parse(text))
+  },
+  decide: ({ output, done, goto }) =>
+    output.approved ? done({ status: "approved" }) : goto("draft", { note: output.feedback }),
+})
 ```
 
 `signal` is the step's own `AbortSignal`. A canceled run aborts the evaluation and ends `canceled`, and `PipeServer` awaits `[Symbol.asyncDispose]()` on `ctx` to release the session's trace collector state.
@@ -42,14 +52,14 @@ return ReviewVerdict.parse(JSON.parse(text))
 - **The author's checklist retries.** A draft with an unfinished placeholder never reaches QA review: the step returns `retry`, recording the problem for the next attempt. `maxAttempts: 2` bounds that loop. Past it, `onExhausted: { waitFor: "specialist_help" }` parks the run until a person answers: `client.signal(runId, "specialist_help", { advice: "Include the SEPA invoice reference column" })`.
 - **QA review send-backs.** A rejected draft returns `goto("draft")`, which starts a new visit to the drafting step so `maxVisits` bounds it. If QA never approves, the run fails instead of looping forever.
 
-This workflow does not declare a `signals` schema for `specialist_help` on the workflow spec or step, so the `draft` step validates the specialist's answer itself and fails the run with `invalid_specialist_help` when it does not fit.
+This workflow does not declare a `signals` schema for `specialist_help` on the workflow or step, so `draft.tsx` validates the specialist's answer itself and fails the run with `invalid_specialist_help` when it does not fit.
 
 ## Run it
 
 ```sh
 npm install
 npm run build
-node dist/main.js "Quick guide for rotating API keys"       # triaged, drafted, reviewed, approved
+node dist/main.js "Quick guide for rotating API keys"         # triaged, drafted, reviewed, approved
 node dist/main.js "Billing export format for EU VAT invoices" # parks: needs specialist help
 ```
 

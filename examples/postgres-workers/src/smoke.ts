@@ -6,9 +6,9 @@ import assert from "node:assert/strict"
 import { spawn, type ChildProcess } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
-import { createHttpPipeClient, type PipeClient, type PipeRun } from "@we-are-singular/pipes"
+import { PipeClient } from "@we-are-singular/pipes"
 import postgres from "postgres"
-import type { Publish } from "./workflows/spec.js"
+import type { WorkerServer } from "./worker.js"
 
 const databaseUrl = process.env.DATABASE_URL ?? process.env.TEST_DATABASE_URL
 if (!databaseUrl) {
@@ -79,32 +79,6 @@ async function line(
   }
 }
 
-/** Re-read the run until `predicate` holds, and fail if it does not within a reasonable time. */
-async function untilRun(
-  api: PipeClient,
-  runId: string,
-  predicate: (run: PipeRun) => boolean,
-  what: string
-): Promise<PipeRun> {
-  for (const deadline = Date.now() + 60_000; ; await new Promise(resolve => setTimeout(resolve, 50))) {
-    const run = await api.getRun(runId)
-    if (predicate(run)) return run
-    if (Date.now() > deadline) {
-      throw new Error(`Gave up waiting for ${what}: the run is ${run.status} on ${run.currentStep}.`)
-    }
-  }
-}
-
-const stateOf = (run: PipeRun): Publish => run.state as Publish
-
-/** When a run's first step began and its last one ended, from the ledger anyone can read. */
-async function span(api: PipeClient, runId: string): Promise<{ from: number; to: number }> {
-  const steps = (await api.listSteps(runId, { limit: 100 })).data
-  const starts = steps.map(step => Date.parse(step.startedAt))
-  const ends = steps.flatMap(step => (step.finishedAt === null ? [] : [Date.parse(step.finishedAt)]))
-  return { from: Math.min(...starts), to: Math.max(...ends) }
-}
-
 const TOKEN = "smoke-token"
 // A dedicated throwaway schema (dropped in `finally`) so repeated smoke runs never accumulate rows forever.
 // Leases are short to make a killed node's work come free quickly; the default is a minute.
@@ -128,7 +102,15 @@ try {
   await Promise.all(both.map(worker => line([worker], l => l.event === "ready", "a worker to start")))
   const listening = await line([apiProcess], l => l.event === "listening", "the API to listen")
   const baseUrl = listening.line.url as string
-  const api = createHttpPipeClient({ baseUrl, token: TOKEN })
+  const api = PipeClient.http<WorkerServer>({ baseUrl, token: TOKEN })
+
+  /** When a run's first step began and its last one ended, from the ledger anyone can read. */
+  const span = async (runId: string): Promise<{ from: number; to: number }> => {
+    const steps = (await api.listSteps(runId, { limit: 100 })).data
+    const starts = steps.map(step => Date.parse(step.startedAt))
+    const ends = steps.flatMap(step => (step.finishedAt === null ? [] : [Date.parse(step.finishedAt)]))
+    return { from: Math.min(...starts), to: Math.max(...ends) }
+  }
 
   // --- The API is a process of its own: ready, and with no worker in it -----------------------
   assert.deepEqual(await fetch(`${baseUrl}/ready`).then(response => response.json()), {
@@ -152,21 +134,21 @@ try {
   const runs = await Promise.all(triggered.map(({ run }) => api.waitForRun(run.id, { timeoutMs: 60_000 })))
   for (const run of runs) {
     assert.equal(run.status, "completed")
-    assert.equal(stateOf(run).status, "published")
+    assert.equal(run.state.status, "published")
   }
 
   // Exactly once each. The workers said so themselves: one `build` began per run, across both nodes.
   const builds = both.flatMap(worker => worker.lines.filter(l => l.event === "step:before" && l.stepId === "build"))
   assert.equal(builds.length, 12)
   assert.equal(new Set(builds.map(l => l.runId)).size, 12)
-  assert.ok(runs.every(run => ["a", "b"].includes(stateOf(run).builtBy!)))
+  assert.ok(runs.every(run => ["a", "b"].includes(run.state.builtBy!)))
   console.info("ok  twelve runs were each built exactly once, by two nodes sharing one queue")
 
   // One site at a time, wherever its runs land: each of a site's runs began after the last one ended...
-  const spans = new Map(await Promise.all(runs.map(async run => [run.id, await span(api, run.id)] as const)))
+  const spans = new Map(await Promise.all(runs.map(async run => [run.id, await span(run.id)] as const)))
   for (const site of sites) {
     const turns = runs
-      .filter(run => stateOf(run).site === site)
+      .filter(run => run.state.site === site)
       .map(run => spans.get(run.id)!)
       .sort((one, other) => one.from - other.from)
     for (let i = 1; i < turns.length; i += 1) {
@@ -176,7 +158,7 @@ try {
   // ...while different sites were built side by side.
   const overlapped = runs.some((one, i) =>
     runs.slice(i + 1).some(other => {
-      if (stateOf(one).site === stateOf(other).site) return false
+      if (one.state.site === other.state.site) return false
       const a = spans.get(one.id)!
       const b = spans.get(other.id)!
       return a.from < b.to && b.from < a.to
@@ -187,18 +169,26 @@ try {
 
   // --- A signal sent from the API wakes a run parked on a worker ------------------------------
   const gated = await api.trigger("site-publish", { state: { site: "gated.test", commit: "g1", needsReview: true } })
-  const parked = await untilRun(api, gated.run.id, run => run.status === "waiting", "the gated run to park")
+  const parked = await api.waitForRun(gated.run.id, {
+    until: run => run.status === "waiting",
+    timeoutMs: 60_000,
+    pollIntervalMs: 50,
+  })
   assert.equal(parked.waiting?.signal, "released")
   await api.signal(gated.run.id, "released", { by: "release-bot" })
   const released = await api.waitForRun(gated.run.id)
-  assert.equal(stateOf(released).status, "published")
+  assert.equal(released.state.status, "published")
   console.info("ok  a signal from the API process reached a run parked on a worker")
 
   // --- A sleep holds a run without holding a worker --------------------------------------------
   const held = await api.trigger("site-publish", { state: { site: "held.test", commit: "h1", holdMs: 1_500 } })
-  const sleeping = await untilRun(api, held.run.id, run => run.status === "sleeping", "the held run to sleep")
+  const sleeping = await api.waitForRun(held.run.id, {
+    until: run => run.status === "sleeping",
+    timeoutMs: 60_000,
+    pollIntervalMs: 50,
+  })
   assert.equal(sleeping.currentStep, "check")
-  assert.equal(stateOf(await api.waitForRun(held.run.id)).status, "published")
+  assert.equal((await api.waitForRun(held.run.id)).state.status, "published")
   console.info("ok  a run slept through its hold, then was published")
 
   // --- A cancel from the API stops a build on whichever node has it, at once --------------------
@@ -212,7 +202,7 @@ try {
   const tookMs = Date.now() - canceledAt
   assert.equal((await api.getRun(slow.run.id)).status, "canceled")
   assert.ok(tookMs < 2_000, `the cancel took ${tookMs}ms to stop the build`)
-  assert.equal(stateOf(await api.getRun(slow.run.id)).builds, 0)
+  assert.equal((await api.getRun(slow.run.id)).state.builds, 0)
   console.info(`ok  a cancel from the API stopped a build on node ${holder} in ${tookMs}ms`)
 
   // --- A node dying mid-build: the other node picks the run up ---------------------------------
@@ -225,8 +215,8 @@ try {
 
   const rescued = await api.waitForRun(crash.run.id, { timeoutMs: 60_000 })
   assert.equal(rescued.status, "completed")
-  assert.equal(stateOf(rescued).builtBy, survivor)
-  assert.equal(stateOf(rescued).builds, 1)
+  assert.equal(rescued.state.builtBy, survivor)
+  assert.equal(rescued.state.builds, 1)
   console.info(`ok  node ${dying} was killed mid-build; node ${survivor} finished the run`)
 
   // --- What is left stops cleanly --------------------------------------------------------------

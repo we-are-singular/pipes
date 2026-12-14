@@ -1,16 +1,45 @@
 import Fastify, { type FastifyInstance, type FastifyReply } from "fastify"
 import {
+  defineContext,
   PipeError,
   PipeServer,
   type DatabaseConfig,
+  type InferContext,
   type PipeLogger,
-  type PipeRun,
-  type TriggerOptions,
+  type RegisteredAppCtx,
 } from "@we-are-singular/pipes"
 import { pipesFastifyPlugin } from "@we-are-singular/pipes/http/fastify"
 import { PaymentGateway } from "./adapters/gateway.js"
-import { Claim, claim, Decision, type ClaimContext } from "./workflows/spec.js"
-import { claimWorkflow } from "./workflows/steps.js"
+import { Claim, claimWorkflow, Decision } from "./workflows/claim.js"
+
+export type NotifyFn = (email: string, message: string) => Promise<void>
+
+/** `ctx.notify` when the app is given nowhere better: the message ends up in the logs. */
+const deliverToLog: NotifyFn = async (email, message) => {
+  process.stdout.write(`to: ${email}\n${message}\n\n`)
+}
+
+/**
+ * Called once per step attempt, including retries. Opens a fresh payment session per attempt so a retry
+ * never reuses a connection left in an unknown state, and disposes it automatically via `[Symbol.asyncDispose]`.
+ */
+function createClaimContext(gateway: PaymentGateway, deliver: NotifyFn = deliverToLog) {
+  return defineContext(() => {
+    const payments = gateway.session()
+    return {
+      payments,
+      notify: deliver,
+      // Pipes awaits this when the attempt ends, whether the step returned, threw, or was aborted.
+      [Symbol.asyncDispose]: async () => payments.close(),
+    }
+  })
+}
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<ReturnType<typeof createClaimContext>>
+  }
+}
 
 export interface AppOptions {
   readonly database: DatabaseConfig
@@ -18,20 +47,17 @@ export interface AppOptions {
   readonly token: string
   readonly gateway: PaymentGateway
   /** Where the `notify` step delivers to. Defaults to a log line. */
-  readonly deliver?: ClaimContext["notify"]
+  readonly deliver?: NotifyFn
   readonly logger?: PipeLogger
 }
 
+export type ClaimServer = PipeServer<RegisteredAppCtx, readonly [typeof claimWorkflow]>
+
 export interface ExpenseApp {
   readonly app: FastifyInstance
-  readonly server: PipeServer<ClaimContext>
+  readonly server: ClaimServer
   /** Stop taking requests, let running steps finish, and close the database. Safe to call twice. */
   close(): Promise<void>
-}
-
-/** `ctx.notify` when the app is given nowhere better: the message ends up in the logs. */
-const deliverToLog: ClaimContext["notify"] = async (email, message) => {
-  process.stdout.write(`to: ${email}\n${message}\n\n`)
 }
 
 /** Input fields a caller may submit for a new claim; derived workflow fields cannot be spoofed by clients. */
@@ -46,33 +72,23 @@ function sendPipeError(reply: FastifyReply, error: unknown): FastifyReply {
 
 type IdParams = { readonly Params: { readonly id: string } }
 
+/** Boot the `PipeServer` worker and mount both domain routes and `/pipes/v1` on one Fastify app. */
 export async function startApp(options: AppOptions): Promise<ExpenseApp> {
-  const server = new PipeServer<ClaimContext>({
+  const server = new PipeServer({
     workflows: [claimWorkflow],
     database: options.database,
     logger: options.logger,
-    // Called once per step attempt, including retries. Whatever it returns is that attempt's `ctx`.
-    // This is where a step would open a transaction or an SDK client: fresh for every attempt, so a
-    // retry never reuses a connection that a previous attempt left in an unknown state.
-    ctx: () => {
-      const payments = options.gateway.session()
-      return {
-        payments,
-        notify: options.deliver ?? deliverToLog,
-        // Pipes awaits this when the attempt ends, whether the step returned, threw, or was aborted.
-        [Symbol.asyncDispose]: async () => payments.close(),
-      }
-    },
+    ctx: createClaimContext(options.gateway, options.deliver),
   })
   await server.start()
 
   const app = Fastify()
-  // The same client the HTTP API is built on. In process, there is no network hop.
+  // The same typed client the HTTP API is built on. In process, there is no network hop.
   const client = server.client
 
   /** The run behind a claim. A retried claim has a newer run, which is the one that counts. */
-  async function runOf(id: string): Promise<PipeRun | null> {
-    const page = await client.listRuns({ workflowId: claim.id, externalKey: id })
+  async function runOf(id: string) {
+    const page = await client.listRuns({ workflowId: claimWorkflow.id, externalKey: id })
     return page.data[0] ?? null
   }
 
@@ -85,13 +101,12 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
       }
       // `externalKey` is the business id, which `GET /claims/:id` looks the run up by. `idempotencyKey`
       // makes sending the same claim twice harmless: the second call answers with the first run.
-      const trigger: TriggerOptions = {
-        state: parsed.data,
-        externalKey: parsed.data.id,
-        idempotencyKey: `claim:${parsed.data.id}`,
-      }
       try {
-        const { run, created } = await client.trigger(claim.id, trigger)
+        const { run, created } = await client.trigger(claimWorkflow.id, {
+          state: parsed.data,
+          externalKey: parsed.data.id,
+          idempotencyKey: `claim:${parsed.data.id}`,
+        })
         return reply.code(created ? 201 : 200).send({ id: parsed.data.id, runId: run.id, status: run.state.status })
       } catch (error) {
         return sendPipeError(reply, error)
@@ -103,7 +118,7 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
       if (!run) {
         return reply.code(404).send({ error: { code: "claim_not_found", message: `No claim "${request.params.id}".` } })
       }
-      return reply.send(Claim.parse(run.state))
+      return reply.send(run.state)
     })
 
     app.post<IdParams>("/claims/:id/decisions", async (request, reply) => {

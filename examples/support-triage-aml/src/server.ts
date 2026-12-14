@@ -1,8 +1,36 @@
 import type { AgentProvider } from "@aml-jsx/sdk"
-import { PipeServer, type DatabaseConfig, type PipeLogger } from "@we-are-singular/pipes"
+import {
+  defineContext,
+  PipeServer,
+  type DatabaseConfig,
+  type InferContext,
+  type PipeLogger,
+  type RegisteredAppCtx,
+} from "@we-are-singular/pipes"
 import { AmlAdapter } from "./adapters/aml.js"
-import type { SupportTriageContext } from "./workflows/spec.js"
-import { supportTriageWorkflow } from "./workflows/steps.js"
+import { supportTriageWorkflow } from "./workflows/triage.js"
+
+/**
+ * Called once per step attempt, retries included. Opens an isolated AML session per attempt and disposes
+ * its trace collector state via `[Symbol.asyncDispose]` when the attempt finishes or aborts.
+ */
+function createTriageContext(adapter: AmlAdapter) {
+  return defineContext(() => {
+    const aml = adapter.session()
+    return {
+      aml,
+      [Symbol.asyncDispose]: () => aml[Symbol.asyncDispose](),
+    }
+  })
+}
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<ReturnType<typeof createTriageContext>>
+  }
+}
+
+export type SupportTriageServer = PipeServer<RegisteredAppCtx, readonly [typeof supportTriageWorkflow]>
 
 export type SupportTriageOptions = {
   readonly database: DatabaseConfig
@@ -21,21 +49,13 @@ export type SupportTriageOptions = {
 )
 
 /** A worker for support triage, started and ready to take tickets. */
-export async function startSupportTriage(options: SupportTriageOptions): Promise<PipeServer<SupportTriageContext>> {
+export async function startSupportTriage(options: SupportTriageOptions): Promise<SupportTriageServer> {
   const adapter = options.aml ?? new AmlAdapter(options.provider)
-  const server = new PipeServer<SupportTriageContext>({
+  const server = new PipeServer({
     workflows: [supportTriageWorkflow],
     database: options.database,
     logger: options.logger,
-    // Called once per step attempt, retries included. Everything a stage needs from outside arrives
-    // this way, and `[Symbol.asyncDispose]` cleans up the session when the attempt ends.
-    ctx: () => {
-      const aml = adapter.session()
-      return {
-        aml,
-        [Symbol.asyncDispose]: () => aml[Symbol.asyncDispose](),
-      }
-    },
+    ctx: createTriageContext(adapter),
   })
   await server.start()
   return server

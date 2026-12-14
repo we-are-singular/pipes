@@ -6,10 +6,9 @@ import assert from "node:assert/strict"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createHttpPipeClient, type PipeClient, type PipeRun } from "@we-are-singular/pipes"
+import { PipeClient } from "@we-are-singular/pipes"
 import { PaymentGateway } from "./adapters/gateway.js"
 import { startApp } from "./server.js"
-import { Claim } from "./workflows/spec.js"
 
 const TOKEN = "smoke-token"
 const directory = mkdtempSync(join(tmpdir(), "pipes-fastify-sqlite-"))
@@ -29,9 +28,11 @@ const expense = await startApp({
 try {
   await expense.app.listen({ host: "127.0.0.1", port: 0 })
   const origin = expense.app.listeningOrigin
-  // Any `PipeClient` would do here. The remote one shows that everything below also works from
-  // another process.
-  const api = createHttpPipeClient({ baseUrl: `${origin}/pipes/v1`, token: TOKEN })
+  // Typed directly from `typeof expense.server`, so remote HTTP calls carry compile-time workflow and state types.
+  const api = PipeClient.http<typeof expense.server>({ baseUrl: `${origin}/pipes/v1`, token: TOKEN })
+
+  const waitUntilParked = (runId: string) =>
+    api.waitForRun(runId, { until: r => r.status === "waiting", timeoutMs: 30_000, pollIntervalMs: 50 })
 
   /** What `POST /claims` answers with. */
   interface Created {
@@ -64,10 +65,10 @@ try {
   let sent = await post<Created>("/claims", claim("claim-large", 250_00))
   assert.equal(sent.status, 201)
   const largeRun = sent.body.runId
-  let run = await untilRun(api, largeRun, r => r.status === "waiting", "the claim to park for approval")
+  let run = await waitUntilParked(largeRun)
   assert.equal(run.currentStep, "approve")
   assert.equal(run.waiting?.signal, "manager_decision")
-  assert.equal(Claim.parse(run.state).status, "awaiting_approval")
+  assert.equal(run.state.status, "awaiting_approval")
 
   // The same request again is the same claim, not a second run of it.
   sent = await post<Created>("/claims", claim("claim-large", 250_00))
@@ -78,7 +79,7 @@ try {
   assert.equal(sent.status, 200)
   run = await api.waitForRun(largeRun)
   assert.equal(run.status, "completed")
-  assert.deepEqual(Claim.parse(run.state), {
+  assert.deepEqual(run.state, {
     ...claim("claim-large", 250_00),
     status: "paid",
     decisions: [{ by: "ada", approved: true, note: "Fine by me" }],
@@ -97,9 +98,9 @@ try {
   assert.equal(sent.status, 201)
   assert.equal(sent.body.status, "screening")
   run = await api.waitForRun(sent.body.runId)
-  assert.equal(Claim.parse(run.state).status, "paid")
-  assert.deepEqual(Claim.parse(run.state).decisions, [{ by: "policy", approved: true }])
-  assert.equal(Claim.parse(run.state).paymentAttempts, 1)
+  assert.equal(run.state.status, "paid")
+  assert.deepEqual(run.state.decisions, [{ by: "policy", approved: true }])
+  assert.equal(run.state.paymentAttempts, 1)
   const lateDecision = await post<{ error: { code: string; message: string } }>("/claims/claim-small/decisions", {
     approved: true,
     by: "ada",
@@ -119,17 +120,17 @@ try {
   const earlyRun = sent.body.runId
   sent = await post("/claims/claim-early/decisions", { approved: true, by: "grace" })
   assert.equal(sent.status, 202)
-  assert.equal(Claim.parse((await api.waitForRun(earlyRun)).state).status, "paid")
+  assert.equal((await api.waitForRun(earlyRun)).state.status, "paid")
   console.info("ok  a decision sent before the run parked was delivered once it did")
 
   // --- A rejected claim ends without a payment -----------------------------------------------
   sent = await post<Created>("/claims", claim("claim-rejected", 800_00))
   const rejectedRun = sent.body.runId
-  await untilRun(api, rejectedRun, r => r.status === "waiting", "the claim to park for approval")
+  await waitUntilParked(rejectedRun)
   await post("/claims/claim-rejected/decisions", { approved: false, by: "ada" })
   run = await api.waitForRun(rejectedRun)
   assert.equal(run.status, "completed")
-  assert.equal(Claim.parse(run.state).status, "rejected")
+  assert.equal(run.state.status, "rejected")
   console.info("ok  a rejected claim completed without paying")
 
   // --- A provider blip is retried, and the retries are on the record -------------------------
@@ -137,8 +138,8 @@ try {
   sent = await post<Created>("/claims", claim("claim-flaky", 60_00))
   const flakyRun = sent.body.runId
   run = await api.waitForRun(flakyRun)
-  assert.equal(Claim.parse(run.state).status, "paid")
-  assert.equal(Claim.parse(run.state).paymentAttempts, 3)
+  assert.equal(run.state.status, "paid")
+  assert.equal(run.state.paymentAttempts, 3)
   const payAttempts = (await api.listSteps(flakyRun, { limit: 100 })).data.filter(step => step.stepId === "pay")
   assert.deepEqual(
     payAttempts.map(step => [step.attempt, step.directive]),
@@ -166,12 +167,12 @@ try {
   // --- A canceled claim can be picked back up ------------------------------------------------
   sent = await post<Created>("/claims", claim("claim-canceled", 220_00))
   const canceledRun = sent.body.runId
-  await untilRun(api, canceledRun, r => r.status === "waiting", "the claim to park for approval")
+  await waitUntilParked(canceledRun)
   assert.equal((await api.cancel(canceledRun)).status, "canceled")
   const resumed = await api.retry(canceledRun)
-  await untilRun(api, resumed.id, r => r.status === "waiting", "the retried claim to park again")
+  await waitUntilParked(resumed.id)
   await post("/claims/claim-canceled/decisions", { approved: true, by: "ada" })
-  assert.equal(Claim.parse((await api.waitForRun(resumed.id)).state).status, "paid")
+  assert.equal((await api.waitForRun(resumed.id)).state.status, "paid")
   console.info("ok  a canceled claim was retried and then paid")
 
   // --- Two claims from one employee take turns; the lock is per employee ---------------------
@@ -204,20 +205,4 @@ try {
 } finally {
   await expense.close()
   rmSync(directory, { recursive: true, force: true })
-}
-
-/** Re-read the run until `predicate` holds, and fail if it does not within a reasonable time. */
-async function untilRun(
-  client: PipeClient,
-  runId: string,
-  predicate: (run: PipeRun) => boolean,
-  what: string
-): Promise<PipeRun> {
-  for (const deadline = Date.now() + 30_000; ; await new Promise(resolve => setTimeout(resolve, 50))) {
-    const run = await client.getRun(runId)
-    if (predicate(run)) return run
-    if (Date.now() > deadline) {
-      throw new Error(`Gave up waiting for ${what}: the run is ${run.status} on ${run.currentStep}.`)
-    }
-  }
 }

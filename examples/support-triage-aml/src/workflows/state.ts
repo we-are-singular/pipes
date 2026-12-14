@@ -1,12 +1,4 @@
-import { createPipes } from "@we-are-singular/pipes"
 import { z } from "zod"
-import type { Aml } from "../adapters/aml.js"
-
-/** What each step is handed as `ctx`: one per-attempt AML session disposed when the attempt ends. */
-export interface SupportTriageContext {
-  readonly aml: Aml
-  [Symbol.asyncDispose](): Promise<void>
-}
 
 /** What the intake triage agent hands back before a help article is drafted. */
 export const TriagePlan = z.object({
@@ -26,7 +18,7 @@ export const ReviewVerdict = z.object({
 })
 
 /** One support ticket, from initial report to an approved knowledge-base help article. */
-export const Ticket = z.object({
+export const TriageState = z.object({
   ticketId: z.string(),
   subject: z.string().min(1, "A ticket needs a subject."),
   details: z.string().default(""),
@@ -40,18 +32,4 @@ export const Ticket = z.object({
   status: z.enum(["open", "drafting", "approved"]).default("open"),
 })
 
-export type Ticket = z.infer<typeof Ticket>
-
-const pipes = createPipes<SupportTriageContext>()
-
-/**
- * The workflow's contract and nothing that runs: its state, its stages, and what a stage can call.
- * A web app or a `PipeApi` imports this file to know what a ticket is, and loads no agent SDK doing so.
- * `src/workflows/steps.tsx` adds the stages themselves.
- */
-export const supportTriage = pipes.workflow({
-  id: "support-triage",
-  state: Ticket,
-  steps: ["intake", "draft", "review"] as const,
-  maxTransitions: 12,
-})
+export type TriageState = z.infer<typeof TriageState>

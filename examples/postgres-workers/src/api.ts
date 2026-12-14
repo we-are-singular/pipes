@@ -1,5 +1,5 @@
 import { PipeApi, type DatabaseConfig } from "@we-are-singular/pipes"
-import { publish } from "./workflows/spec.js"
+import { publishWorkflow } from "./workflows/publish.js"
 
 // The control plane on its own: a process that triggers, signals, cancels, and retries, and executes
 // nothing. Scale it with your traffic, apart from the workers.
@@ -27,11 +27,10 @@ const database: DatabaseConfig = {
   namespace: process.env.PIPES_NAMESPACE,
 }
 
-// `publish` is the workflow's contract and no more: this process never loads `src/workflows/steps.ts`, so no build
-// command, no SDK a step needs, and no worker loop ever reach it. It opens its own connection, and
-// serves every route under `/v1` behind the bearer token.
+// `PipeApi.open` registers `publishWorkflow` for state/signal validation and graph inspection without
+// starting a worker or instantiating `ctx`. It opens its own connection and serves `/v1` behind bearer auth.
 const api = await PipeApi.open({
-  workflows: [publish],
+  workflows: [publishWorkflow],
   database,
   auth: { type: "bearer", token },
   ...(quiet ? { logger: { level: "silent" as const } } : {}),

@@ -1,5 +1,5 @@
 import { Agent, FollowUp, System, type AmlRenderable } from "@aml-jsx/sdk"
-import { ReviewVerdict, TriagePlan } from "../workflows/spec.js"
+import { ReviewVerdict, TriagePlan } from "../workflows/state.js"
 
 const TRIAGE_PROMPT =
   "You are a support triage analyst. Identify the core troubleshooting summary and key resolution steps for a help-center article."
