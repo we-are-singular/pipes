@@ -9,6 +9,7 @@ import {
   validateSignalSchemas,
   validateStepConfig,
   type PIPE_STEP_GOTO_BRAND,
+  type PIPE_STEP_SIGNALS_BRAND,
   type DecidedStepConfig,
   type DirectStepConfig,
   type SchemaDecidedStepConfig,
@@ -32,6 +33,8 @@ export const DEFAULT_MAX_VISITS = 5
 
 /** Type-only contravariant phantom brand ensuring `PipeServer`'s `ctx` satisfies every workflow's `TAppCtx`. */
 declare const PIPE_WORKFLOW_CTX_BRAND: unique symbol
+/** Type-only phantom brand carrying step-scoped `signals` maps so `PipeClient.signal` and `InferSignalPayload` type them. */
+declare const PIPE_WORKFLOW_STEP_SIGNALS_BRAND: unique symbol
 
 /** Normalizes the `Record<string, never>` context-free sentinel to `object` so mixed workflow tuples keep typed `TAppCtx`. */
 type WorkflowCtxBrandInput<TAppCtx> = [TAppCtx] extends [Record<string, never>] ? object : TAppCtx
@@ -55,8 +58,10 @@ export interface WorkflowDefinition<
   TId extends string = string,
   TStateIn = TStateOut,
   TSignals extends SignalSchemas | undefined = SignalSchemas | undefined,
+  TStepSignals extends SignalSchemas | undefined = SignalSchemas | undefined,
 > {
   readonly [PIPE_WORKFLOW_CTX_BRAND]?: (ctx: WorkflowCtxBrandInput<TAppCtx>) => void
+  readonly [PIPE_WORKFLOW_STEP_SIGNALS_BRAND]?: readonly [TStepSignals]
   readonly id: TId
   readonly version: string
   readonly state: StandardSchemaV1<TStateIn, TStateOut>
@@ -77,9 +82,9 @@ export interface WorkflowDefinition<
 // oxlint-disable-next-line typescript/no-explicit-any
 export type AnyWorkflowDefinition<TAppCtx = any> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  | WorkflowDefinition<any, TAppCtx, any, string, any, any>
+  | WorkflowDefinition<any, TAppCtx, any, string, any, any, any>
   // oxlint-disable-next-line typescript/no-explicit-any
-  | WorkflowDefinition<any, Record<string, never>, any, string, any, any>
+  | WorkflowDefinition<any, Record<string, never>, any, string, any, any, any>
 
 /** Inline `step(id, config)` helper passed to `defineWorkflow({ steps: ({ step }) => [...] })`. */
 export interface WorkflowInlineStep<TState extends object, TAppCtx = RegisteredAppCtx> {
@@ -92,6 +97,7 @@ export interface WorkflowInlineStep<TState extends object, TAppCtx = RegisteredA
       | StepDirective<TState, string>,
     TDecideResult extends Promise<StepDirective<TState, string>> | StepDirective<TState, string>,
     const TExhaustedGoto extends string = never,
+    TSignals extends SignalSchemas | undefined = undefined,
   >(
     id: TId,
     config: SchemaDecidedStepConfig<
@@ -102,7 +108,8 @@ export interface WorkflowInlineStep<TState extends object, TAppCtx = RegisteredA
       TRunResult,
       TDecideResult,
       TExhaustedGoto,
-      TId
+      TId,
+      TSignals
     >
   ): StepDefinition<
     TState,
@@ -110,7 +117,8 @@ export interface WorkflowInlineStep<TState extends object, TAppCtx = RegisteredA
     string,
     StandardSchemaV1.InferOutput<TOutputSchema>,
     TId,
-    NoInfer<StepGotoUnion<TRunResult, TDecideResult, TExhaustedGoto>>
+    NoInfer<StepGotoUnion<TRunResult, TDecideResult, TExhaustedGoto>>,
+    TSignals
   >
 
   <
@@ -118,16 +126,18 @@ export interface WorkflowInlineStep<TState extends object, TAppCtx = RegisteredA
     TRunResult,
     TDecideResult extends Promise<StepDirective<TState, string>> | StepDirective<TState, string>,
     const TExhaustedGoto extends string = never,
+    TSignals extends SignalSchemas | undefined = undefined,
   >(
     id: TId,
-    config: DecidedStepConfig<TState, TAppCtx, string, TRunResult, TDecideResult, TExhaustedGoto, TId>
+    config: DecidedStepConfig<TState, TAppCtx, string, TRunResult, TDecideResult, TExhaustedGoto, TId, TSignals>
   ): StepDefinition<
     TState,
     TAppCtx,
     string,
     Exclude<Awaited<TRunResult>, BrandedPipeDirective>,
     TId,
-    NoInfer<StepGotoUnion<TRunResult, TDecideResult, TExhaustedGoto>>
+    NoInfer<StepGotoUnion<TRunResult, TDecideResult, TExhaustedGoto>>,
+    TSignals
   >
 
   <
@@ -138,10 +148,19 @@ export interface WorkflowInlineStep<TState extends object, TAppCtx = RegisteredA
       | StatePatch<TState>
       | void = void,
     const TExhaustedGoto extends string = never,
+    TSignals extends SignalSchemas | undefined = undefined,
   >(
     id: TId,
-    config: DirectStepConfig<TState, TAppCtx, string, TRunResult, TExhaustedGoto, TId>
-  ): StepDefinition<TState, TAppCtx, string, void, TId, NoInfer<StepGotoUnion<TRunResult, never, TExhaustedGoto>>>
+    config: DirectStepConfig<TState, TAppCtx, string, TRunResult, TExhaustedGoto, TId, TSignals>
+  ): StepDefinition<
+    TState,
+    TAppCtx,
+    string,
+    void,
+    TId,
+    NoInfer<StepGotoUnion<TRunResult, never, TExhaustedGoto>>,
+    TSignals
+  >
 }
 
 export interface WorkflowInlineHelpers<TState extends object, TAppCtx = RegisteredAppCtx> {
@@ -152,9 +171,9 @@ export interface WorkflowInlineHelpers<TState extends object, TAppCtx = Register
 // oxlint-disable-next-line typescript/no-explicit-any
 type AnyStepForState<TStateOut extends object> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  | StepDefinition<TStateOut, any, string, any, string, string>
+  | StepDefinition<TStateOut, any, string, any, string, string, SignalSchemas | undefined>
   // oxlint-disable-next-line typescript/no-explicit-any
-  | StepDefinition<Record<string, unknown>, any, string, any, string, string>
+  | StepDefinition<Record<string, unknown>, any, string, any, string, string, SignalSchemas | undefined>
 
 type StepIdsOfTuple<TSteps extends readonly { readonly id: string }[]> = {
   readonly [K in keyof TSteps]: TSteps[K] extends { readonly id: infer TId extends string } ? TId : never
@@ -169,10 +188,22 @@ type StepGotoOfDef<TStep> = TStep extends { readonly [PIPE_STEP_GOTO_BRAND]?: re
 
 type CollectStepsGoto<TSteps extends readonly unknown[]> = StepGotoOfDef<TSteps[number]>
 
+type ConcreteSignalMap<T> =
+  T extends Readonly<Record<string, StandardSchemaV1>> ? (string extends keyof T ? never : T) : never
+
+/** Extracts concrete step-scoped `signals` maps so they flow into `PipeClient.signal` and `InferSignalPayload`. */
+type StepSignalsOf<TStep> = TStep extends { readonly [PIPE_STEP_SIGNALS_BRAND]?: readonly [SignalSchemas | undefined] }
+  ? ConcreteSignalMap<NonNullable<TStep[typeof PIPE_STEP_SIGNALS_BRAND]>[0]>
+  : never
+
+type CollectStepSignals<TSteps extends readonly unknown[]> = [StepSignalsOf<TSteps[number]>] extends [never]
+  ? undefined
+  : StepSignalsOf<TSteps[number]>
+
 /** Extracts a step's required application context, ignoring the `Record<string, never>` context-free sentinel. */
 type StepAppCtxOf<TStep> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TStep extends StepDefinition<any, infer TCtx, any, any, any, any>
+  TStep extends StepDefinition<any, infer TCtx, any, any, any, any, any>
     ? [Record<string, never>] extends [TCtx]
       ? never
       : TCtx
@@ -312,7 +343,15 @@ export function defineWorkflow<
     ValidateWorkflowState<TStateOut> &
     ValidateNonEmptySteps<TSteps> &
     ValidateWorkflowGoto<StepIdsOfTuple<TSteps>[number], CollectStepsGoto<TSteps> | LiteralOnly<TDefaultExhaustedGoto>>
-): WorkflowDefinition<TStateOut, InferStepsAppCtx<TSteps>, StepIdsOfTuple<TSteps>, TId, TStateIn, TSignals> {
+): WorkflowDefinition<
+  TStateOut,
+  InferStepsAppCtx<TSteps>,
+  StepIdsOfTuple<TSteps>,
+  TId,
+  TStateIn,
+  TSignals,
+  CollectStepSignals<TSteps>
+> {
   if (!options.id || !ID_RE.test(options.id)) throw defError(`Invalid workflow id "${options.id}".`)
   const version = (options.version ?? "1").trim()
   if (!version) throw defError(`Workflow "${options.id}" version must be non-empty.`)

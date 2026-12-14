@@ -99,6 +99,37 @@ describe("core/context & ContextLifecycle", () => {
       })
     expectTypeOf<InferContext<typeof rawTwoTierAssigned>>().toEqualTypeOf<{ runId: string }>()
 
+    // Explicit `defineContext<DomainCtx>(...)` accepts `[Symbol.asyncDispose]()` on returned objects
+    // without requiring `[Symbol.asyncDispose]` on the domain interface itself.
+    interface ExplicitDomainCtx {
+      readonly db: SampleDb
+      readonly runId: string
+    }
+    const explicitStatic = defineContext<ExplicitDomainCtx>({
+      db: { query: async () => [] },
+      runId: "static",
+      async [Symbol.asyncDispose]() {},
+    })
+    const explicitPerStep = defineContext<ExplicitDomainCtx>(({ runId }) => ({
+      db: { query: async () => [] },
+      runId,
+      async [Symbol.asyncDispose]() {},
+    }))
+    const explicitTwoTier = defineContext<ExplicitDomainCtx>(async () => {
+      const db: SampleDb = { query: async () => [] }
+      return Object.assign(
+        ({ runId }: PipeCtxInfo) => ({
+          db,
+          runId,
+          async [Symbol.asyncDispose]() {},
+        }),
+        { async [Symbol.asyncDispose]() {} }
+      )
+    })
+    expectTypeOf<InferContext<typeof explicitStatic>>().toEqualTypeOf<ExplicitDomainCtx>()
+    expectTypeOf<InferContext<typeof explicitPerStep>>().toEqualTypeOf<ExplicitDomainCtx>()
+    expectTypeOf<InferContext<typeof explicitTwoTier>>().toEqualTypeOf<ExplicitDomainCtx>()
+
     // Unaugmented PipeRegister defaults RegisteredAppCtx to Record<string, never>.
     expectTypeOf<RegisteredAppCtx>().toEqualTypeOf<Record<string, never>>()
 

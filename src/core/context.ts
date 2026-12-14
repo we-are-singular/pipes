@@ -31,6 +31,7 @@ export interface PipeCtxInfo {
 }
 
 type MaybePromise<T> = T | Promise<T>
+type MaybeDisposable<T extends object> = T & { readonly [Symbol.asyncDispose]?: () => PromiseLike<void> | void }
 
 /**
  * Non-function, non-thenable context object shape (excludes callables, construct-only class constructors,
@@ -50,14 +51,17 @@ type StaticContextObject<T extends object> = T extends
  */
 export type PipeCtxFactory<TAppCtx extends object = RegisteredAppCtx> = (
   info: PipeCtxInfo
-) => StaticContextObject<TAppCtx> | Promise<StaticContextObject<TAppCtx>>
+) =>
+  | (MaybeDisposable<TAppCtx> & StaticContextObject<TAppCtx>)
+  | Promise<MaybeDisposable<TAppCtx> & StaticContextObject<TAppCtx>>
 
 export type PipeContextInput<TAppCtx extends object> =
-  | StaticContextObject<TAppCtx>
+  | (MaybeDisposable<TAppCtx> & StaticContextObject<TAppCtx>)
   | ((
       info: PipeCtxInfo
     ) => MaybePromise<
-      StaticContextObject<TAppCtx> | ((info: PipeCtxInfo) => MaybePromise<StaticContextObject<TAppCtx>>)
+      | (MaybeDisposable<TAppCtx> & StaticContextObject<TAppCtx>)
+      | ((info: PipeCtxInfo) => MaybePromise<MaybeDisposable<TAppCtx> & StaticContextObject<TAppCtx>>)
     >)
 
 export interface PipeContextDefinition<TAppCtx extends object = Record<string, never>> {
@@ -90,16 +94,18 @@ export function isPipeContextDefinition(value: unknown): value is PipeContextDef
 export function defineContext<TAppCtx extends object>(
   factory: (
     info: PipeCtxInfo
-  ) => MaybePromise<(info: PipeCtxInfo) => MaybePromise<TAppCtx & StaticContextObject<NoInfer<TAppCtx>>>>
+  ) => MaybePromise<
+    (info: PipeCtxInfo) => MaybePromise<MaybeDisposable<TAppCtx> & StaticContextObject<NoInfer<TAppCtx>>>
+  >
 ): PipeContextDefinition<TAppCtx>
 export function defineContext<TAppCtx extends object>(
-  factory: (info: PipeCtxInfo) => Promise<TAppCtx & StaticContextObject<NoInfer<TAppCtx>>>
+  factory: (info: PipeCtxInfo) => Promise<MaybeDisposable<TAppCtx> & StaticContextObject<NoInfer<TAppCtx>>>
 ): PipeContextDefinition<TAppCtx>
 export function defineContext<TAppCtx extends object>(
-  factory: (info: PipeCtxInfo) => TAppCtx & StaticContextObject<NoInfer<TAppCtx>>
+  factory: (info: PipeCtxInfo) => MaybeDisposable<TAppCtx> & StaticContextObject<NoInfer<TAppCtx>>
 ): PipeContextDefinition<TAppCtx>
 export function defineContext<TAppCtx extends object>(
-  input: TAppCtx & StaticContextObject<NoInfer<TAppCtx>>
+  input: MaybeDisposable<TAppCtx> & StaticContextObject<NoInfer<TAppCtx>>
 ): PipeContextDefinition<TAppCtx>
 export function defineContext<TAppCtx extends object>(input: PipeContextInput<TAppCtx>): PipeContextDefinition<TAppCtx>
 export function defineContext<TAppCtx extends object>(

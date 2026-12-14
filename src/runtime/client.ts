@@ -128,7 +128,7 @@ type WorkflowById<TWorkflows extends readonly AnyWorkflowDefinition<any>[], TId 
 
 type RunOfSingleWorkflow<TWf> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<infer TStateOut, any, infer TStepIds, any, any, any>
+  TWf extends WorkflowDefinition<infer TStateOut, any, infer TStepIds, any, any, any, any>
     ? IsAny<TStateOut> extends true
       ? PipeRun<Record<string, unknown>, string>
       : PipeRun<TStateOut, TStepIds extends readonly string[] ? TStepIds[number] : string>
@@ -148,7 +148,7 @@ export type RunForWorkflow<
 
 type TriggerOptionsOfSingle<TWf> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<any, any, infer TStepIds, any, infer TStateIn, any>
+  TWf extends WorkflowDefinition<any, any, infer TStepIds, any, infer TStateIn, any, any>
     ? TriggerOptions<
         IsAny<TStateIn> extends true ? Record<string, unknown> : TStateIn,
         TStepIds extends readonly string[] ? TStepIds[number] : string
@@ -169,7 +169,7 @@ export type TriggerOptionsFor<
 
 type StepIdsOfWorkflow<TWf> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<any, any, infer TStepIds, any, any, any>
+  TWf extends WorkflowDefinition<any, any, infer TStepIds, any, any, any, any>
     ? IsAny<TStepIds> extends true
       ? string
       : TStepIds extends readonly string[]
@@ -179,7 +179,7 @@ type StepIdsOfWorkflow<TWf> =
 
 type StateOutOfWorkflow<TWf> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<infer TStateOut, any, any, any, any, any>
+  TWf extends WorkflowDefinition<infer TStateOut, any, any, any, any, any, any>
     ? IsAny<TStateOut> extends true
       ? Record<string, unknown>
       : TStateOut
@@ -205,18 +205,23 @@ export type ListRunsFilterFor<
         readonly externalKey?: string
       }
 
-type SignalSchemaForInWorkflow<TWf, TSignal extends string> =
-  // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<any, any, any, any, any, infer TSignals>
-    ? IsAny<TSignals> extends true
-      ? never
-      : TSignals extends Readonly<Record<string, StandardSchemaV1>>
-        ? TSignal extends keyof TSignals
-          ? TSignals[TSignal] extends StandardSchemaV1
-            ? StandardSchemaV1.InferInput<TSignals[TSignal]>
+type SignalSchemaFromMap<TMap, TSignal extends string> =
+  IsAny<TMap> extends true
+    ? never
+    : TMap extends Readonly<Record<string, StandardSchemaV1>>
+      ? string extends keyof TMap
+        ? never
+        : TSignal extends keyof TMap
+          ? TMap[TSignal] extends StandardSchemaV1
+            ? StandardSchemaV1.InferInput<TMap[TSignal]>
             : never
           : never
-        : never
+      : never
+
+type SignalSchemaForInWorkflow<TWf, TSignal extends string> =
+  // oxlint-disable-next-line typescript/no-explicit-any
+  TWf extends WorkflowDefinition<any, any, any, any, any, infer TSignals, infer TStepSignals>
+    ? SignalSchemaFromMap<TSignals, TSignal> | SignalSchemaFromMap<TStepSignals, TSignal>
     : never
 
 export type SignalPayloadFor<
@@ -282,9 +287,22 @@ export type InferWorkflowState<
 
 /**
  * Infers the input payload type for signal `TSignal` from any `TSource` accepted by `PipeClient.http<TSource>()`.
- * Returns `unknown` for undeclared/ad-hoc signals or untyped sources.
+ * Checks both workflow-level and step-level `signals` schemas, returning `unknown` for undeclared/ad-hoc signals.
  */
 export type InferSignalPayload<TSource, TSignal extends string> = SignalPayloadFor<ExtractWorkflows<TSource>, TSignal>
+
+/**
+ * Infers the typed `SignalOptions` accepted by `client.signal(..., options)` for any `TSource` accepted by
+ * `PipeClient.http<TSource>()` (`typeof server`, `typeof api`, `TestPipeServer`, `PipeClient`, workflow tuple,
+ * or single workflow).
+ */
+export type InferSignalOptions<TSource> = SignalOptionsFor<ExtractWorkflows<TSource>>
+
+/**
+ * Infers the typed `RetryOptions` accepted by `client.retry(runId, options)` for any `TSource` accepted by
+ * `PipeClient.http<TSource>()`.
+ */
+export type InferRetryOptions<TSource> = RetryOptionsFor<ExtractWorkflows<TSource>>
 
 /** Type-only phantom brand preserving `TWorkflows` across `PipeClient` subtypes such as `OwnedPipeClient`. */
 declare const PIPE_CLIENT_WORKFLOWS_BRAND: unique symbol

@@ -5,14 +5,19 @@ import {
   PipeClient,
   PipeServer,
   defineContext,
+  defineStep,
   defineWorkflow,
   type DeepReadonly,
+  type InferRetryOptions,
+  type InferSignalOptions,
   type InferSignalPayload,
   type InferWorkflowState,
   type InferWorkflowStateInput,
   type OwnedPipeClient,
   type Page,
   type PipeRun,
+  type RetryOptions,
+  type SignalOptions,
 } from "../../src/index.js"
 import type { TestPipeServer } from "../../src/testing/index.js"
 
@@ -241,5 +246,114 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
     type BadState = InferWorkflowState<WorkerServer, "nonexistent">
     expectTypeOf<BadInput>().toBeNever()
     expectTypeOf<BadState>().toBeNever()
+  })
+
+  it("propagates step-scoped signals and exports InferSignalOptions / InferRetryOptions", () => {
+    const ApprovalPayload = z.object({
+      approved: z.boolean(),
+      approver: z.string(),
+      reason: z.string().optional(),
+    })
+    type ApprovalInput = z.input<typeof ApprovalPayload>
+
+    const EscalatedApprovalPayload = ApprovalPayload.extend({
+      directorId: z.string(),
+    })
+    type EscalatedApprovalInput = z.input<typeof EscalatedApprovalPayload>
+
+    const InvoiceState = z.object({
+      invoiceId: z.string(),
+      approved: z.boolean().default(false),
+    })
+    type InvoiceOut = z.infer<typeof InvoiceState>
+
+    // Multi-file `defineStep<TState>()` step declaring step-scoped signals (no workflow-level signals).
+    const invoiceStep = defineStep<InvoiceOut>()
+    const verifyStep = invoiceStep({
+      id: "verify",
+      run: ({ next }) => next(),
+    })
+    const approveStep = invoiceStep({
+      id: "approve",
+      signals: { manager_approval: ApprovalPayload },
+      run: ({ waitFor }) => waitFor("manager_approval"),
+    })
+    const payoutStep = invoiceStep({
+      id: "payout",
+      run: ({ done }) => done({ approved: true }),
+    })
+
+    const invoiceWorkflow = defineWorkflow({
+      id: "invoice-payout",
+      state: InvoiceState,
+      steps: [verifyStep, approveStep, payoutStep],
+    })
+
+    // Inline step overriding a workflow-level signal with an extended schema.
+    const overrideWorkflow = defineWorkflow({
+      id: "override-flow",
+      state: InvoiceState,
+      signals: { manager_approval: ApprovalPayload },
+      steps: ({ step }) => [
+        step("review", { run: ({ waitFor }) => waitFor("manager_approval") }),
+        step("escalate", {
+          signals: {
+            manager_approval: EscalatedApprovalPayload,
+            director_note: z.object({ note: z.string() }),
+          },
+          run: ({ waitFor }) => waitFor("manager_approval"),
+        }),
+      ],
+    })
+
+    const invoiceServer = new PipeServer({ workflows: [invoiceWorkflow] })
+    type InvoiceServer = typeof invoiceServer
+
+    const overrideServer = new PipeServer({ workflows: [overrideWorkflow] })
+    type OverrideServer = typeof overrideServer
+
+    // Step-scoped signal flows directly into InferSignalPayload and PipeClient.http<InvoiceServer>().signal()
+    expectTypeOf<InferSignalPayload<InvoiceServer, "manager_approval">>().toEqualTypeOf<ApprovalInput>()
+    expectTypeOf<InferSignalPayload<typeof invoiceWorkflow, "manager_approval">>().toEqualTypeOf<ApprovalInput>()
+    expectTypeOf<InferSignalPayload<InvoiceServer, "unregistered">>().toEqualTypeOf<unknown>()
+
+    // Workflow + step override resolves to the union of valid schemas, and inline step-only signals propagate too
+    expectTypeOf<InferSignalPayload<OverrideServer, "manager_approval">>().toEqualTypeOf<
+      ApprovalInput | EscalatedApprovalInput
+    >()
+    expectTypeOf<InferSignalPayload<OverrideServer, "director_note">>().toEqualTypeOf<{ note: string }>()
+
+    // InferSignalOptions & InferRetryOptions accept TSource directly (server, workflow, untyped client)
+    expectTypeOf<InferSignalOptions<InvoiceServer>>().toEqualTypeOf<
+      SignalOptions<Partial<InvoiceOut>, "verify" | "approve" | "payout">
+    >()
+    expectTypeOf<InferRetryOptions<InvoiceServer>>().toEqualTypeOf<
+      RetryOptions<Partial<InvoiceOut>, "verify" | "approve" | "payout">
+    >()
+    expectTypeOf<InferSignalOptions<PipeClient>>().toEqualTypeOf<SignalOptions>()
+    expectTypeOf<InferRetryOptions<PipeClient>>().toEqualTypeOf<RetryOptions>()
+
+    const remote = PipeClient.http<InvoiceServer>({ baseUrl: "http://127.0.0.1:3000/v1" })
+    const approveInvoice = (
+      runId: string,
+      decision: InferSignalPayload<InvoiceServer, "manager_approval">,
+      options?: InferSignalOptions<InvoiceServer>
+    ) => remote.signal(runId, "manager_approval", decision, options)
+
+    const retryInvoice = (runId: string, options?: InferRetryOptions<InvoiceServer>) => remote.retry(runId, options)
+
+    const verifyNegative = async () => {
+      await approveInvoice("run-1", { approved: true, approver: "alice" }, { goto: "payout" })
+      await retryInvoice("run-1", { startAt: "verify", patch: { approved: false } })
+
+      // @ts-expect-error missing required `approver` on step-scoped signal manager_approval
+      await remote.signal("run-1", "manager_approval", { approved: true })
+      // @ts-expect-error invalid goto step in InferSignalOptions<InvoiceServer>
+      await approveInvoice("run-1", { approved: true, approver: "alice" }, { goto: "unknown" })
+      // @ts-expect-error invalid startAt step in InferRetryOptions<InvoiceServer>
+      await retryInvoice("run-1", { startAt: "unknown" })
+    }
+
+    expect(verifyNegative).toBeTypeOf("function")
   })
 })

@@ -67,6 +67,8 @@ export type { HttpPipeClientOptions } from "./client/http-client.js"
 export {
   PipeClient,
   type ExtractWorkflows,
+  type InferRetryOptions,
+  type InferSignalOptions,
   type InferSignalPayload,
   type InferWorkflowState,
   type InferWorkflowStateInput,
