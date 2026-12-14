@@ -1,16 +1,53 @@
 ---
 import { withBase } from "../../config/site"
-import { directiveSamples } from "./directives"
 import { highlightCode } from "./highlight"
 
 const installCommand = "npm install @we-are-singular/pipes"
 
-const highlightedDirectives = await Promise.all(
-  directiveSamples.map(async sample => ({
-    ...sample,
-    codeLightHtml: await highlightCode(sample.code, "ts", "github-light"),
-    codeDarkHtml: await highlightCode(sample.code, "ts", "dark-plus"),
-    snapshotHtml: await highlightCode(sample.snapshotJson, "json", "dark-plus"),
+const blueprintParts = [
+  {
+    id: "ctx",
+    label: "Context",
+    href: withBase("docs/reference/context/"),
+    code: `const ctx = defineContext(() => ({
+  charge: stripe.charge,
+}))`,
+  },
+  {
+    id: "step",
+    label: "Step",
+    href: withBase("docs/reference/steps/"),
+    code: `const approve = defineStep<Order>()({
+  id: "approve",
+  run: ({ signalName, waitFor, next }) =>
+    signalName ? next({ approved: true }) : waitFor("approval"),
+})`,
+  },
+  {
+    id: "wf",
+    label: "Workflow",
+    href: withBase("docs/reference/workflows/"),
+    code: `const orders = defineWorkflow({
+  id: "orders",
+  state: OrderSchema,
+  steps: [approve, charge],
+})`,
+  },
+  {
+    id: "run",
+    label: "Run",
+    href: withBase("docs/reference/pipe-server/"),
+    code: `const server = new PipeServer({ workflows: [orders], ctx })
+await server.start()
+await server.client.trigger("orders", { state: { id: "ord_1" } })`,
+  },
+] as const
+
+const highlightedParts = await Promise.all(
+  blueprintParts.map(async part => ({
+    ...part,
+    codeLightHtml: await highlightCode(part.code, "ts", "github-light"),
+    codeDarkHtml: await highlightCode(part.code, "ts", "dark-plus"),
   }))
 )
 ---
@@ -93,105 +130,37 @@ const highlightedDirectives = await Promise.all(
     </div>
   </div>
 
-  <!-- Signature Element: The 6-Directive Live Workbench -->
-  <div class="ink-frame-lg mt-9 overflow-hidden rounded-xl sm:mt-11" data-tabs>
-    <div
-      class="flex flex-wrap items-center justify-between gap-2 border-b-2 border-[var(--home-border-ink)] bg-[var(--home-surface-muted)] px-4 py-2.5"
-    >
-      <div class="flex flex-wrap items-center gap-2.5">
-        <span class="home-mono text-[11.5px] font-bold uppercase tracking-[0.1em] text-[var(--home-ink)]">
-          Inspect a durable step
-        </span>
-        <span
-          class="home-mono rounded border border-[var(--home-rule-strong)] bg-[var(--home-surface)] px-2 py-0.5 text-[11px] text-[var(--home-ink-soft)]"
-        >
-          steps: [draft, review, publish]
-        </span>
-      </div>
-    </div>
-
-    <!-- Six Color-Coded Directive Switches -->
-    <div
-      role="tablist"
-      aria-label="Pipes step directives"
-      class="grid grid-cols-2 gap-px border-b-2 border-[var(--home-border-ink)] bg-[var(--home-rule)] sm:grid-cols-3 lg:grid-cols-6"
+  <!-- Signature Element: 4-Color Primitive Keys + Hover Spotlight Code -->
+  <div class="ink-frame-lg mt-9 overflow-hidden rounded-xl sm:mt-11" data-spotlight data-focus="all">
+    <nav
+      aria-label="Core Pipes primitives"
+      class="grid grid-cols-2 divide-y-2 divide-[var(--home-border-ink)] border-b-2 border-[var(--home-border-ink)] sm:grid-cols-4 sm:divide-x-2 sm:divide-y-0"
     >
       {
-        highlightedDirectives.map((item, index) => (
-          <button
-            type="button"
-            role="tab"
-            id={`directive-tab-${item.id}`}
-            aria-controls={`directive-panel-${item.id}`}
-            aria-selected={index === 0 ? "true" : "false"}
-            tabindex={index === 0 ? 0 : -1}
-            data-tone={item.tone}
-            class="workbench-tab min-w-0"
+        highlightedParts.map(part => (
+          <a
+            href={part.href}
+            data-part={part.id}
+            class="spotlight-key home-mono block px-4 py-3 text-center text-[13px] font-bold tracking-[-0.01em] no-underline"
           >
-            <span class="flex items-center gap-1.5">
-              <span
-                class="tone-dot size-2 shrink-0 rounded-[2px] border border-[var(--home-border-ink)]"
-                data-tone={item.tone}
-              />
-              <span class="home-mono text-[13px] font-bold tracking-[-0.01em]">{item.label}</span>
-            </span>
-            <span class="home-mono pl-3.5 text-[10.5px] font-medium text-[var(--home-muted)]">{item.actionTag}</span>
-          </button>
+            {part.label}
+          </a>
+        ))
+      }
+    </nav>
+
+    <div class="bg-[var(--home-surface)] py-5">
+      {
+        highlightedParts.map((part, index) => (
+          <>
+            <div data-part={part.id} class="spotlight-seg overflow-x-auto px-5 py-1.5 sm:px-6">
+              <pre class="workbench-pre workbench-code-light"><code set:html={part.codeLightHtml} /></pre>
+              <pre class="workbench-pre workbench-code-dark"><code set:html={part.codeDarkHtml} /></pre>
+            </div>
+            {index < highlightedParts.length - 1 && <div class="h-3" aria-hidden="true" />}
+          </>
         ))
       }
     </div>
-
-    <!-- Side-by-Side Dual-Theme TS Step & Durable Run Snapshot Console -->
-    {
-      highlightedDirectives.map((item, index) => (
-        <div
-          role="tabpanel"
-          id={`directive-panel-${item.id}`}
-          aria-labelledby={`directive-tab-${item.id}`}
-          hidden={index !== 0}
-          class="grid lg:min-h-[390px] lg:grid-cols-2"
-        >
-          {/* Left Pane: Plain TypeScript step (Shiki github-light / dark-plus) */}
-          <div class="flex min-w-0 flex-col border-b-2 border-[var(--home-border-ink)] bg-[var(--home-surface)] lg:border-r-2 lg:border-b-0">
-            <div class="flex items-center justify-between gap-2 border-b border-[var(--home-rule)] bg-[var(--home-pane-bar)] px-4 py-2">
-              <span class="home-mono text-[11.5px] font-semibold text-[var(--home-ink)]">{item.fileName}</span>
-            </div>
-            <div class="flex-1 overflow-x-auto p-4 sm:p-5">
-              <pre class="workbench-pre workbench-code-light"><code set:html={item.codeLightHtml} /></pre>
-              <pre class="workbench-pre workbench-code-dark"><code set:html={item.codeDarkHtml} /></pre>
-            </div>
-          </div>
-
-          {/* Right Pane: Resulting durable state snapshot */}
-          <div class="flex min-w-0 flex-col bg-[var(--home-console)] text-[var(--home-console-text)]">
-            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--home-console-rule)] bg-[var(--home-console-bar)] px-4 py-2">
-              <div class="flex flex-wrap items-center gap-2">
-                <span
-                  data-tone={item.tone}
-                  class="console-status-pill home-mono rounded border px-2 py-0.5 text-[11px] font-semibold"
-                >
-                  {item.statusLabel}
-                </span>
-                <span class="home-mono text-[11.5px] text-[var(--home-console-muted)]">{item.transitionFlow}</span>
-              </div>
-              <span
-                data-slots={item.workerSlots === 0 ? "0" : "1"}
-                class="console-slot-pill home-mono rounded border px-2 py-0.5 text-[10.5px] font-semibold"
-              >
-                {item.workerSlots === 0 ? "0 worker slots" : "1 worker slot"}
-              </span>
-            </div>
-
-            <div class="flex-1 overflow-x-auto p-4 sm:p-5">
-              <pre class="workbench-pre"><code set:html={item.snapshotHtml} /></pre>
-            </div>
-
-            <div class="border-t border-[var(--home-console-rule)] bg-[var(--home-console-footer)] px-4 py-2.5">
-              <p class="text-[12.5px] leading-snug text-[var(--home-console-guarantee)]">{item.guarantee}</p>
-            </div>
-          </div>
-        </div>
-      ))
-    }
   </div>
 </section>
