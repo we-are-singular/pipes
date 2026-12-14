@@ -3,6 +3,16 @@ title: Changelog
 description: Release history for @we-are-singular/pipes.
 ---
 
+## v0.3.1 (2026-12-14)
+
+### Bug Fixes
+
+- **root:** harden run input types, retry replay, patch guards, and transport parity
+
+### Documentation
+
+- fix v0.3 review inaccuracies and enrich llms.txt onboarding notes
+
 ## v0.3.0 (2026-12-14)
 
 ### Breaking Changes
