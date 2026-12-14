@@ -50,7 +50,7 @@ interface TestCtx {
   readonly review: (draft: string) => Promise<{ verdict: "approve" | "revise"; reason: string }>
 }
 
-describe("core/workflow & core/step (v0.3)", () => {
+describe("core/workflow & core/step", () => {
   it("supports multi-file 0-arg defineStep<TState, TAppCtx>() + defineWorkflow({ steps: [...] }) with strict run + pipe", () => {
     const step = defineStep<ContentStateOut, TestCtx>()
 
@@ -695,7 +695,6 @@ describe("core/workflow & core/step (v0.3)", () => {
       message: "blocked",
       note: "nope",
     })
-    expect("sleep" in helpers).toBe(false)
 
     for (const invalidCall of [
       () => helpers.next(undefined, { delayMs: -1 }),

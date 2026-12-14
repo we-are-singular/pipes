@@ -10,7 +10,7 @@ import {
   type DatabaseConfig,
   type PipeServerOptions,
 } from "../../../src/index.js"
-import { rejectOnAbort, waitForStatus } from "../runtime/helpers.js"
+import { deferred, rejectOnAbort, waitForStatus } from "../runtime/helpers.js"
 
 const url = process.env.TEST_DATABASE_URL
 if (!url && process.env.CI) {
@@ -36,15 +36,6 @@ async function until(ready: () => boolean, budgetMs: number): Promise<void> {
   for (const deadline = Date.now() + budgetMs; !ready() && Date.now() < deadline;) {
     await new Promise(resolve => setTimeout(resolve, 5))
   }
-}
-
-/** Deferred promise created before triggering a run so fast worker claims never miss the resolver. */
-function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
-  let resolve!: () => void
-  const promise = new Promise<void>(r => {
-    resolve = r
-  })
-  return { promise, resolve }
 }
 
 const JobState = z.object({ i: z.number().optional() })
@@ -238,15 +229,14 @@ describePostgres("PostgreSQL multi-node", () => {
           step({
             id: "gate",
             output: z.object({ preparedBy: z.string() }),
+            signals: { go: z.object({ i: z.number() }) },
             run: ({ ctx }) => {
               runCalls += 1
               return { preparedBy: ctx.node }
             },
             pipe: ({ waitFor, signalName, signalData, ctx, done }) => {
               pipeCalls += 1
-              return signalName === undefined
-                ? waitFor("go")
-                : done({ i: (signalData as { i: number }).i + (ctx.node === "b" ? 100 : 0) })
+              return signalName === undefined ? waitFor("go") : done({ i: signalData.i + (ctx.node === "b" ? 100 : 0) })
             },
           }),
         ],
@@ -374,8 +364,7 @@ describePostgres("PostgreSQL multi-node", () => {
             },
             pipe: ({ waitFor, signalName, signalData, done }) => {
               if (signalName === undefined) return waitFor("approval")
-              const approval = signalData as { decision: string; by: string }
-              return done({ summary: `${approval.decision} by ${approval.by}` })
+              return done({ summary: `${signalData.decision} by ${signalData.by}` })
             },
           }),
         ],

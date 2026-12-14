@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
-import { defineStep, defineWorkflow, type PipeClient, type PipeServer } from "../../../src/index.js"
+import { defineWorkflow, type PipeClient, type PipeServer } from "../../../src/index.js"
 import { SqlitePipeStore } from "../../../src/runtime/stores/sqlite.js"
 import { deferred, expectPipeError, startPipeServer, tempSqliteFile, waitForStatus } from "./helpers.js"
 
@@ -35,7 +35,6 @@ interface ReviewOptions {
 function buildReview(options: ReviewOptions = {}) {
   const id = options.id ?? "review"
   const withEscalation = typeof options.onTimeout === "object"
-  const step = defineStep<z.infer<typeof ReviewState>>()
   // What the waiting step saw each time `pipe` ran, keyed by runId so workflows can share one server.
   const seenByRun = new Map<string, { attempt: number; visit: number; signalName: string | undefined }[]>()
   const recordSeen = (runId: string, entry: { attempt: number; visit: number; signalName: string | undefined }) => {
@@ -43,69 +42,79 @@ function buildReview(options: ReviewOptions = {}) {
     list.push(entry)
     seenByRun.set(runId, list)
   }
-  const draft = step({
-    id: "draft",
-    run: async ({ externalKey }) => {
-      if (externalKey) await options.holds?.get(externalKey)
-    },
-    pipe: ({ next }) =>
-      next(d => {
-        d.trace.push("draft")
-      }),
-  })
-  const reviewNoEscalate = step({
-    id: "review",
-    pipe: ({ runId, waitFor, signalName, signalData, next, attempt, visit }) => {
-      recordSeen(runId, { attempt, visit, signalName })
-      if (signalName === undefined) {
-        return waitFor("approval", { timeoutMs: options.timeoutMs, onTimeout: "fail" })
-      }
-      const approval = signalData as { decision: string; by: string }
-      return next({ decision: `${approval.decision} by ${approval.by}` })
-    },
-  })
-  const reviewEscalate = step({
-    id: "review",
-    pipe: ({ runId, waitFor, signalName, signalData, next, attempt, visit }) => {
-      recordSeen(runId, { attempt, visit, signalName })
-      if (signalName === undefined) {
-        return waitFor("approval", { timeoutMs: options.timeoutMs, onTimeout: { goto: "escalate" } })
-      }
-      const approval = signalData as { decision: string; by: string }
-      return next({ decision: `${approval.decision} by ${approval.by}` })
-    },
-  })
-  const publish = step({
-    id: "publish",
-    pipe: ({ next }) =>
-      next(d => {
-        d.trace.push("published")
-      }),
-  })
   const escalateSeenByRun = new Map<string, { signalName: string | undefined; timedOutSignal: string | undefined }[]>()
-  const escalate = step({
-    id: "escalate",
-    pipe: ({ runId, next, signalName, timedOutSignal }) => {
-      const list = escalateSeenByRun.get(runId) ?? []
-      list.push({ signalName, timedOutSignal })
-      escalateSeenByRun.set(runId, list)
-      return next(d => {
-        d.trace.push("escalate")
-      })
-    },
-  })
   const workflow = withEscalation
     ? defineWorkflow({
         id,
         state: ReviewState,
         signals: { approval: Approval },
-        steps: [draft, reviewEscalate, publish, escalate],
+        steps: ({ step }) => [
+          step("draft", {
+            run: async ({ externalKey }) => {
+              if (externalKey) await options.holds?.get(externalKey)
+            },
+            pipe: ({ next }) =>
+              next(d => {
+                d.trace.push("draft")
+              }),
+          }),
+          step("review", {
+            pipe: ({ runId, waitFor, signalName, signalData, next, attempt, visit }) => {
+              recordSeen(runId, { attempt, visit, signalName })
+              if (signalName === undefined) {
+                return waitFor("approval", { timeoutMs: options.timeoutMs, onTimeout: { goto: "escalate" } })
+              }
+              return next({ decision: `${signalData.decision} by ${signalData.by}` })
+            },
+          }),
+          step("publish", {
+            pipe: ({ next }) =>
+              next(d => {
+                d.trace.push("published")
+              }),
+          }),
+          step("escalate", {
+            pipe: ({ runId, next, signalName, timedOutSignal }) => {
+              const list = escalateSeenByRun.get(runId) ?? []
+              list.push({ signalName, timedOutSignal })
+              escalateSeenByRun.set(runId, list)
+              return next(d => {
+                d.trace.push("escalate")
+              })
+            },
+          }),
+        ],
       })
     : defineWorkflow({
         id,
         state: ReviewState,
         signals: { approval: Approval },
-        steps: [draft, reviewNoEscalate, publish],
+        steps: ({ step }) => [
+          step("draft", {
+            run: async ({ externalKey }) => {
+              if (externalKey) await options.holds?.get(externalKey)
+            },
+            pipe: ({ next }) =>
+              next(d => {
+                d.trace.push("draft")
+              }),
+          }),
+          step("review", {
+            pipe: ({ runId, waitFor, signalName, signalData, next, attempt, visit }) => {
+              recordSeen(runId, { attempt, visit, signalName })
+              if (signalName === undefined) {
+                return waitFor("approval", { timeoutMs: options.timeoutMs, onTimeout: "fail" })
+              }
+              return next({ decision: `${signalData.decision} by ${signalData.by}` })
+            },
+          }),
+          step("publish", {
+            pipe: ({ next }) =>
+              next(d => {
+                d.trace.push("published")
+              }),
+          }),
+        ],
       })
   return {
     workflow,
@@ -220,8 +229,7 @@ describe("runtime/signals", () => {
                 }
                 return waitFor("approval", { timeoutMs: 80, onTimeout: "retry" })
               }
-              const approval = signalData as { decision: string; by: string }
-              return next({ decision: `${output.prepared}:${approval.decision} by ${approval.by}` })
+              return next({ decision: `${output.prepared}:${signalData.decision} by ${signalData.by}` })
             },
           }),
           step("publish", {

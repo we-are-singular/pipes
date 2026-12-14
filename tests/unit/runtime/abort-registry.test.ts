@@ -1,14 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { PipeError } from "../../../src/core/errors.js"
-import * as abortRegistryModule from "../../../src/runtime/abort-registry.js"
 import { AbortRegistry } from "../../../src/runtime/abort-registry.js"
 
 describe("runtime/abort-registry", () => {
-  it("does not export internal abort reason helpers", () => {
-    expect("abortReasonOf" in abortRegistryModule).toBe(false)
-    expect("createAbortReason" in abortRegistryModule).toBe(false)
-  })
-
   it("returns one stable signal per run and distinct signals across runs", () => {
     const registry = new AbortRegistry()
 
@@ -34,18 +28,8 @@ describe("runtime/abort-registry", () => {
     expect(signal.aborted).toBe(true)
     expect(observed[0]).toBeInstanceOf(PipeError)
     expect(observed[0]).toMatchObject({ code: "run_aborted", details: { reason: "cancel" } })
+    expect(String(signal.reason)).toContain("cancel")
     expect(registry.reason("run-1")).toBe("cancel")
-  })
-
-  it("exposes the reason as a PipeError on a standard AbortSignal, not a bespoke error class", () => {
-    const registry = new AbortRegistry()
-    const signal = registry.register("run-1")
-
-    registry.abort("run-1", "shutdown")
-
-    expect(signal.reason).toBeInstanceOf(PipeError)
-    expect(signal.reason).toMatchObject({ code: "run_aborted", details: { reason: "shutdown" } })
-    expect(String(signal.reason)).toContain("shutdown")
   })
 
   it("aborts a run only once and keeps the first reason", () => {

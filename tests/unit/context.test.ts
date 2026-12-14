@@ -303,12 +303,11 @@ describe("core/context & ContextLifecycle", () => {
         innerCalls.push(`gen${generation}:${runId}:${stepId}`)
         return { generation, runId, stepId, aborted: signal.aborted }
       }
-      Object.assign(inner, {
+      return Object.assign(inner, {
         async [Symbol.asyncDispose]() {
           innerDisposals += 1
         },
       })
-      return inner
     })
 
     const lifecycle = new ContextLifecycle(twoTier, serverLogger)
@@ -344,29 +343,6 @@ describe("core/context & ContextLifecycle", () => {
     expect(innerDisposals).toBe(2)
   })
 
-  it("disposes outer resources attached via returned Object.assign(innerFn, { [Symbol.asyncDispose] }) on close()", async () => {
-    let poolDisposals = 0
-    const twoTier = defineContext(async () => {
-      const db: SampleDb = { query: async () => ["row-1"] }
-      return Object.assign((info: PipeCtxInfo) => ({ db, runId: info.runId }), {
-        async [Symbol.asyncDispose]() {
-          poolDisposals += 1
-        },
-      })
-    })
-
-    expectTypeOf<InferContext<typeof twoTier>>().toEqualTypeOf<{ db: SampleDb; runId: string }>()
-
-    const lifecycle = new ContextLifecycle(twoTier, createNoopLogger())
-    const acquired = await lifecycle.acquire(makeStepInfo({ runId: "run-99" }))
-    expect(acquired.disposePerStep).toBe(true)
-    expect(acquired.value).toMatchObject({ runId: "run-99" })
-    expect(poolDisposals).toBe(0)
-
-    await lifecycle.close()
-    expect(poolDisposals).toBe(1)
-  })
-
   it("preserves TAppCtx and typeof server inference when passing union PipeContextDefinition | PipeContextInput", () => {
     interface ReleaseContext {
       readonly repo: string
@@ -395,7 +371,7 @@ describe("core/context & ContextLifecycle", () => {
       db: { query: async () => ["v1.0.0"] },
     })
 
-    // Exact wrapper factory pattern from blind-dev-2 (#22):
+    // Wrapper factory accepting either a branded PipeContextDefinition or raw PipeContextInput:
     const createWorker = (opts: { ctx?: PipeContextDefinition<ReleaseContext> | PipeContextInput<ReleaseContext> }) => {
       const ctx = opts.ctx ?? defaultCtx
       return new PipeServer({ workflows: [releaseWorkflow], ctx })

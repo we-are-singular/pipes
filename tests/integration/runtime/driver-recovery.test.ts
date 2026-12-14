@@ -357,12 +357,11 @@ describe("runtime/driver recovery", () => {
       defineWorkflow({
         id: "recovery",
         state: State,
+        signals: { go: z.object({ ok: z.boolean().optional() }) },
         steps: ({ step }) => [
           step("gate", {
-            pipe: ({ waitFor, signalName, signalData, next }) => {
-              const payload = signalData as { ok?: boolean } | null
-              return signalName === undefined ? waitFor("go") : next({ n: payload?.ok ? 1 : 0 })
-            },
+            pipe: ({ waitFor, signalName, signalData, next }) =>
+              signalName === undefined ? waitFor("go") : next({ n: signalData.ok ? 1 : 0 }),
           }),
           step("tail", { pipe: ({ next }) => next() }),
         ],

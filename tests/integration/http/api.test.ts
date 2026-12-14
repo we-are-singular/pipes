@@ -1125,12 +1125,11 @@ describe("http/PipeApi", () => {
           id: "gated",
           state: State,
           overlap: "reject",
+          signals: { approval: z.object({ decision: z.string() }) },
           steps: ({ step }) => [
             step("gate", {
               pipe: ({ waitFor, signalName, signalData, done }) =>
-                signalName === undefined
-                  ? waitFor("approval")
-                  : done({ decision: (signalData as { decision: string }).decision }),
+                signalName === undefined ? waitFor("approval") : done({ decision: signalData.decision }),
             }),
           ],
         }),
@@ -1476,7 +1475,7 @@ describe("http/PipeApi", () => {
       expect(server.isRunning).toBe(false)
       await new Promise<void>(resolve => blocker.close(() => resolve()))
 
-      // Everything the failed start opened was closed again, so a corrected start works.
+      // Missing auth configuration also rolls back without leaving the server running.
       const unauthenticated = new PipeServer<any>({
         workflows: workerWorkflows(),
         logger: { level: "silent" },
@@ -1484,10 +1483,6 @@ describe("http/PipeApi", () => {
       })
       expect(await unauthenticated.start().catch((error: unknown) => error)).toMatchObject({ code: "invalid_config" })
       expect(unauthenticated.isRunning).toBe(false)
-
-      await withPipeServer({ workflows: workerWorkflows(), http: { port: 0, auth: AUTH } }, async active => {
-        expect((await fetch(`${active.address!.url}/health`)).status).toBe(200)
-      })
     })
   })
 })

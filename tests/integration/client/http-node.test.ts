@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
 import { defineWorkflow, PipeClient, PipeServer, type PipeApi } from "../../../src/index.js"
-import { AUTH, TOKEN, workerWorkflows } from "../http/helpers.js"
+import { AUTH, TOKEN } from "../http/helpers.js"
 import { startPipeServer } from "../runtime/helpers.js"
 import { defineClientParitySuite, type ClientHarness } from "./parity.js"
 
@@ -28,12 +28,67 @@ const harness: ClientHarness = {
 defineClientParitySuite(harness)
 
 describe("PipeClient.http", () => {
-  let sharedServer: PipeServer<any, any>
-  let sharedApi: PipeApi
-  const extraApis: PipeApi[] = []
+  const tallyWorkflow = defineWorkflow({
+    id: "tally",
+    state: z.object({ n: z.number().int().default(0) }),
+    steps: ({ step }) => [
+      step("count", {
+        output: z.object({ doubled: z.number().int() }),
+        run: ({ state }) => ({ doubled: state.n * 2 }),
+        pipe: ({ output, next }) =>
+          next(draft => {
+            draft.n = output.doubled
+          }),
+      }),
+    ],
+  })
+  const pingWorkflow = defineWorkflow({
+    id: "ping",
+    meta: { kind: "health" },
+    state: z.object({ ok: z.boolean().default(true) }),
+    steps: ({ step }) => [
+      step("pong", {
+        meta: { fast: true },
+        output: z.object({ pong: z.boolean() }),
+        run: () => ({ pong: true }),
+      }),
+    ],
+  })
+  const orderWorkflow = defineWorkflow({
+    id: "order",
+    meta: { domain: "commerce" },
+    state: z.object({ failCharge: z.boolean().default(true), audited: z.boolean().default(false) }),
+    steps: ({ step }) => [
+      step("price", {
+        meta: { stage: "pricing" },
+        input: z.object({ sku: z.string(), qty: z.number().int().positive() }),
+        output: z.object({ sku: z.string(), total: z.number().int() }),
+        run: ({ input }) => ({ sku: input.sku, total: input.qty * 15 }),
+      }),
+      step("charge", {
+        meta: { stage: "billing" },
+        input: z.object({ sku: z.string(), total: z.number().int() }),
+        output: z.object({ receipt: z.string() }),
+        run: ({ input }) => ({ receipt: `${input.sku}:${input.total}` }),
+        pipe: ({ state, fail, done }) =>
+          state.failCharge
+            ? fail("Declined.", { code: "declined", patch: { audited: true }, note: "card declined" })
+            : done({ audited: true }),
+      }),
+    ],
+  })
+
+  const sharedServer = new PipeServer({
+    workflows: [tallyWorkflow, pingWorkflow, orderWorkflow],
+    logger: { level: "silent" },
+  })
+  type WorkerServer = typeof sharedServer
+  type WorkerApi = ReturnType<WorkerServer["api"]>
+  let sharedApi: WorkerApi
+  const extraApis: WorkerApi[] = []
 
   beforeAll(async () => {
-    sharedServer = await startPipeServer({ workflows: workerWorkflows() })
+    await sharedServer.start()
     sharedApi = await sharedServer.api({ auth: AUTH }).listen({ port: 0 })
   })
 
@@ -133,115 +188,67 @@ describe("PipeClient.http", () => {
   })
 
   it("preserves full typed PipeClient.http<WorkerServer> parity across trigger, retry, and read methods", async () => {
-    const pingWorkflow = defineWorkflow({
-      id: "ping",
-      meta: { kind: "health" },
-      state: z.object({ ok: z.boolean().default(true) }),
-      steps: ({ step }) => [
-        step("pong", {
-          meta: { fast: true },
-          output: z.object({ pong: z.boolean() }),
-          run: () => ({ pong: true }),
-        }),
-      ],
-    })
-    const orderWorkflow = defineWorkflow({
-      id: "order",
-      meta: { domain: "commerce" },
-      state: z.object({ failCharge: z.boolean().default(true), audited: z.boolean().default(false) }),
-      steps: ({ step }) => [
-        step("price", {
-          meta: { stage: "pricing" },
-          input: z.object({ sku: z.string(), qty: z.number().int().positive() }),
-          output: z.object({ sku: z.string(), total: z.number().int() }),
-          run: ({ input }) => ({ sku: input.sku, total: input.qty * 15 }),
-        }),
-        step("charge", {
-          meta: { stage: "billing" },
-          input: z.object({ sku: z.string(), total: z.number().int() }),
-          output: z.object({ receipt: z.string() }),
-          run: ({ input }) => ({ receipt: `${input.sku}:${input.total}` }),
-          pipe: ({ state, fail, done }) =>
-            state.failCharge
-              ? fail("Declined.", { code: "declined", patch: { audited: true }, note: "card declined" })
-              : done({ audited: true }),
-        }),
-      ],
+    const client = PipeClient.http<WorkerServer>({ baseUrl: sharedApi.address!.url, token: TOKEN })
+
+    // listWorkflows & getWorkflow carry workflow meta and step meta.
+    const workflows = await client.listWorkflows()
+    expect(workflows.filter(w => w.id === "ping" || w.id === "order").map(w => [w.id, w.meta])).toEqual([
+      ["ping", { kind: "health" }],
+      ["order", { domain: "commerce" }],
+    ])
+    const orderDetail = await client.getWorkflow("order")
+    expect(orderDetail.meta).toEqual({ domain: "commerce" })
+    expect(orderDetail.graph.steps.map(s => [s.id, s.meta])).toEqual([
+      ["price", { stage: "pricing" }],
+      ["charge", { stage: "billing" }],
+    ])
+
+    // 1-arg trigger when both state and input are optional.
+    const pinged = await client.trigger("ping")
+    const pingDone = await client.waitForRun<"ping">(pinged.run.id, { pollIntervalMs: 10 })
+    expect(pingDone).toMatchObject({ status: "completed", input: null, output: { pong: true }, state: { ok: true } })
+
+    // Typed trigger with required `input` and omitted optional `state`.
+    const ordered = await client.trigger("order", { input: { sku: "widget", qty: 3 } })
+    const failed = await client.waitForRun<"order">(ordered.run.id, { pollIntervalMs: 10 })
+    expect(failed).toMatchObject({
+      status: "failed",
+      input: { sku: "widget", qty: 3 },
+      output: null,
+      state: { failCharge: true, audited: true },
+      error: { code: "declined", stepId: "charge" },
     })
 
-    const workerServer = new PipeServer({
-      workflows: [pingWorkflow, orderWorkflow],
-      logger: { level: "silent" },
-    })
-    await workerServer.start()
-    const api = await workerServer.api({ auth: AUTH }).listen({ port: 0 })
-    try {
-      type WorkerServer = typeof workerServer
-      const client = PipeClient.http<WorkerServer>({ baseUrl: api.address!.url, token: TOKEN })
+    // getRun, listRuns, and listSteps return clean UI-ready input/output without internal outcome fields.
+    const fetched = await client.getRun<"order">(failed.id)
+    expect(fetched.input).toEqual({ sku: "widget", qty: 3 })
+    expect(fetched.output).toBeNull()
 
-      // listWorkflows & getWorkflow carry workflow meta and step meta.
-      const workflows = await client.listWorkflows()
-      expect(workflows.map(w => [w.id, w.meta])).toEqual([
-        ["ping", { kind: "health" }],
-        ["order", { domain: "commerce" }],
-      ])
-      const orderDetail = await client.getWorkflow("order")
-      expect(orderDetail.meta).toEqual({ domain: "commerce" })
-      expect(orderDetail.graph.steps.map(s => [s.id, s.meta])).toEqual([
-        ["price", { stage: "pricing" }],
-        ["charge", { stage: "billing" }],
-      ])
+    const runsPage = await client.listRuns({ workflowId: "order" })
+    expect(runsPage.data[0]?.input).toEqual({ sku: "widget", qty: 3 })
 
-      // 1-arg trigger when both state and input are optional.
-      const pinged = await client.trigger("ping")
-      const pingDone = await client.waitForRun<"ping">(pinged.run.id, { pollIntervalMs: 10 })
-      expect(pingDone).toMatchObject({ status: "completed", input: null, output: { pong: true }, state: { ok: true } })
-
-      // Typed trigger with required `input` and omitted optional `state`.
-      const ordered = await client.trigger("order", { input: { sku: "widget", qty: 3 } })
-      const failed = await client.waitForRun<"order">(ordered.run.id, { pollIntervalMs: 10 })
-      expect(failed).toMatchObject({
-        status: "failed",
-        input: { sku: "widget", qty: 3 },
-        output: null,
-        state: { failCharge: true, audited: true },
-        error: { code: "declined", stepId: "charge" },
-      })
-
-      // getRun, listRuns, and listSteps return clean UI-ready input/output without internal outcome fields.
-      const fetched = await client.getRun<"order">(failed.id)
-      expect(fetched.input).toEqual({ sku: "widget", qty: 3 })
-      expect(fetched.output).toBeNull()
-
-      const runsPage = await client.listRuns({ workflowId: "order" })
-      expect(runsPage.data[0]?.input).toEqual({ sku: "widget", qty: 3 })
-
-      const stepsPage = await client.listSteps(failed.id)
-      expect(stepsPage.data.map(s => [s.stepId, s.input, s.output])).toEqual([
-        ["price", { sku: "widget", qty: 3 }, { sku: "widget", total: 45 }],
-        ["charge", { sku: "widget", total: 45 }, { receipt: "widget:45" }],
-      ])
-      for (const s of stepsPage.data) {
-        expect("outcome" in s).toBe(false)
-      }
-
-      // Typed retry with startAt, explicit input override, patch, and note.
-      const retried = await client.retry(failed.id, {
-        startAt: "charge",
-        input: { sku: "widget", total: 99 },
-        patch: { failCharge: false },
-        note: "manual override",
-      })
-      const completed = await client.waitForRun<"order">(retried.id, { pollIntervalMs: 10 })
-      expect(completed).toMatchObject({
-        status: "completed",
-        input: { sku: "widget", total: 99 },
-        output: { receipt: "widget:99" },
-        state: { failCharge: false, audited: true },
-      })
-    } finally {
-      await api.close()
-      await workerServer.stop()
+    const stepsPage = await client.listSteps(failed.id)
+    expect(stepsPage.data.map(s => [s.stepId, s.input, s.output])).toEqual([
+      ["price", { sku: "widget", qty: 3 }, { sku: "widget", total: 45 }],
+      ["charge", { sku: "widget", total: 45 }, { receipt: "widget:45" }],
+    ])
+    for (const s of stepsPage.data) {
+      expect("outcome" in s).toBe(false)
     }
+
+    // Typed retry with startAt, explicit input override, patch, and note.
+    const retried = await client.retry(failed.id, {
+      startAt: "charge",
+      input: { sku: "widget", total: 99 },
+      patch: { failCharge: false },
+      note: "manual override",
+    })
+    const completed = await client.waitForRun<"order">(retried.id, { pollIntervalMs: 10 })
+    expect(completed).toMatchObject({
+      status: "completed",
+      input: { sku: "widget", total: 99 },
+      output: { receipt: "widget:99" },
+      state: { failCharge: false, audited: true },
+    })
   })
 })

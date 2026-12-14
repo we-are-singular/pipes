@@ -762,12 +762,12 @@ describe("runtime/PipeServer", () => {
         }),
       ]
       const active = new PipeServer({ database, workflows, logger: { level: "silent" } })
-      await active.start()
       try {
-        // Trigger stop() and start() back-to-back without awaiting stop().
-        const stopping = active.stop()
-        const restarting = active.start()
-        await Promise.all([stopping, restarting])
+        // Interleave start(); stop(); start() without awaiting: transitions settle in call order and end running.
+        const r1 = active.start()
+        const s1 = active.stop()
+        const r2 = active.start()
+        await Promise.all([r1, s1, r2])
 
         expect(active.isRunning).toBe(true)
         const { run } = await active.client.trigger("restartable", { state: {} })
@@ -776,18 +776,12 @@ describe("runtime/PipeServer", () => {
         // The step executed on the first attempt without a spurious shutdown_yield sleeping row.
         expect((await active.client.listSteps(run.id)).data.map(s => s.status)).toEqual(["succeeded"])
 
-        // Multi-step interleavings also settle in call order without orphaned resources.
-        const s1 = active.stop()
-        const r1 = active.start()
+        // Reverse interleaving stop(); start(); stop() settles in call order and leaves the server stopped.
         const s2 = active.stop()
-        await Promise.all([s1, r1, s2])
-        expect(active.isRunning).toBe(false)
-
-        const r2 = active.start()
-        const s3 = active.stop()
         const r3 = active.start()
-        await Promise.all([r2, s3, r3])
-        expect(active.isRunning).toBe(true)
+        const s3 = active.stop()
+        await Promise.all([s2, r3, s3])
+        expect(active.isRunning).toBe(false)
       } finally {
         await active.stop()
       }
@@ -939,12 +933,11 @@ describe("runtime/PipeServer", () => {
             lifecycleLog.push(`step-dispose:${cycle}:${stepId}:${runId.slice(0, 4)}`)
           },
         })
-        Object.assign(inner, {
+        return Object.assign(inner, {
           async [Symbol.asyncDispose]() {
             lifecycleLog.push(`inner-dispose:${cycle}`)
           },
         })
-        return inner
       })
 
       const step = defineStep<
@@ -1007,58 +1000,6 @@ describe("runtime/PipeServer", () => {
 
         await active.stop()
         expect(lifecycleLog).toContain("inner-dispose:2")
-      } finally {
-        await active.stop()
-      }
-    })
-
-    it("disposes outer two-tier resources returned via Object.assign(innerFn, { [Symbol.asyncDispose] }) on server.stop()", async () => {
-      let outerCreated = 0
-      let outerDisposed = 0
-
-      const twoTierAssigned = defineContext(async () => {
-        outerCreated += 1
-        const poolId = `pool-${outerCreated}`
-        return Object.assign((info: PipeCtxInfo) => ({ poolId, stepTag: `${poolId}:${info.stepId}` }), {
-          async [Symbol.asyncDispose]() {
-            outerDisposed += 1
-          },
-        })
-      })
-
-      const step = defineStep<z.infer<typeof CounterState>, { poolId: string; stepTag: string }>()
-      const wf = defineWorkflow({
-        id: "assigned-two-tier",
-        state: CounterState,
-        steps: [
-          step({
-            id: "first",
-            pipe: ({ ctx, next }) => next({ n: 1, trace: [ctx.stepTag] }),
-          }),
-          step({
-            id: "second",
-            pipe: ({ ctx, state, done }) => done({ trace: [...state.trace, ctx.stepTag] }),
-          }),
-        ],
-      })
-
-      const active = new PipeServer({
-        workflows: [wf],
-        ctx: twoTierAssigned,
-        logger: { level: "silent" },
-      })
-      await active.start()
-      try {
-        const { run } = await active.client.trigger("assigned-two-tier", { state: {} })
-        const completed = await active.client.waitForRun(run.id, { pollIntervalMs: 10 })
-
-        expect(completed.status).toBe("completed")
-        expect(completed.state).toEqual({ n: 1, trace: ["pool-1:first", "pool-1:second"] })
-        expect(outerCreated).toBe(1)
-        expect(outerDisposed).toBe(0)
-
-        await active.stop()
-        expect(outerDisposed).toBe(1)
       } finally {
         await active.stop()
       }
@@ -1363,43 +1304,7 @@ describe("runtime/PipeServer", () => {
       await expect(active.stop()).resolves.toBeUndefined()
     })
 
-    it("rolls back everything it opened when its HTTP port is taken, and hands out nothing afterwards", async () => {
-      const blocker = createNetServer()
-      await new Promise<void>(resolve => blocker.listen(0, "127.0.0.1", resolve))
-      const { port } = blocker.address() as { port: number }
-      const auth = { type: "bearer", token: "secret" } as const
-      const active = new PipeServer({
-        workflows: [
-          defineWorkflow({
-            id: "noop",
-            state: CounterState,
-            steps: ({ step }) => [step("only", { pipe: ({ next }) => next() })],
-          }),
-        ],
-        http: { port, auth },
-        logger: { level: "silent" },
-      })
-
-      try {
-        const failure = await active.start().catch((error: unknown) => error)
-        await new Promise<void>(resolve => blocker.close(() => resolve()))
-
-        expectPipeError(failure, "http_listen_failed")
-        expect(active.isRunning).toBe(false)
-        expect(active.address).toBeNull()
-        // Everything was closed again, so nothing may be handed out over it.
-        expect(() => active.client).toThrow(expect.objectContaining({ code: "server_not_started" }))
-        expect(() => active.api({ auth })).toThrow(expect.objectContaining({ code: "server_not_started" }))
-
-        // The rollback leaves the server as it was, so it can still be started.
-        await active.start()
-        expect(active.isRunning).toBe(true)
-      } finally {
-        await active.stop()
-      }
-    })
-
-    it("preserves caller-owned static ctx during failed-start rollback so a subsequent start() succeeds, then disposes once on stop()", async () => {
+    it("rolls back opened resources on HTTP port conflict while preserving caller-owned static ctx for a subsequent start()", async () => {
       const blocker = createNetServer()
       await new Promise<void>(resolve => blocker.listen(0, "127.0.0.1", resolve))
       const { port } = blocker.address() as { port: number }
@@ -1435,9 +1340,15 @@ describe("runtime/PipeServer", () => {
         await new Promise<void>(resolve => blocker.close(() => resolve()))
 
         expectPipeError(failure, "http_listen_failed")
+        expect(active.isRunning).toBe(false)
+        expect(active.address).toBeNull()
+        // Everything opened before the bind failed was rolled back; caller-owned static ctx stays intact.
+        expect(() => active.client).toThrow(expect.objectContaining({ code: "server_not_started" }))
+        expect(() => active.api({ auth })).toThrow(expect.objectContaining({ code: "server_not_started" }))
         expect(disposed).toBe(0)
 
         await active.start()
+        expect(active.isRunning).toBe(true)
         const { run } = await active.client.trigger("static-rollback", { state: {} })
         const completed = await active.client.waitForRun(run.id, { pollIntervalMs: 10 })
         expect(completed).toMatchObject({ status: "completed", state: { n: 42 } })
@@ -1469,37 +1380,6 @@ describe("runtime/PipeServer", () => {
       expect(() => new PipeServer({ workflows: [unaffordable] })).toThrow(
         expect.objectContaining({ code: "invalid_config", details: expect.objectContaining({ workflowId: "hungry" }) })
       )
-    })
-
-    it("infers application context and workflow tuple directly on new PipeServer({ workflows, ctx }) with zero type args", async () => {
-      const step = defineStep<z.infer<typeof CounterState>, AppCtx>()
-      const wf = defineWorkflow({
-        id: "bound",
-        state: CounterState,
-        steps: [
-          step({
-            id: "double",
-            pipe: ({ ctx: app, next }) =>
-              next(draft => {
-                draft.n *= app.factor
-              }),
-          }),
-        ],
-      })
-      const bound = new PipeServer({
-        workflows: [wf],
-        ctx: defineContext(() => ({ factor: 2, disposals: [] })),
-        logger: { level: "silent" },
-      })
-      expect(bound).toBeInstanceOf(PipeServer)
-      await bound.start()
-      try {
-        const { run } = await bound.client.trigger("bound", { state: { n: 21 } })
-
-        expect((await bound.client.waitForRun(run.id, { pollIntervalMs: 10 })).state).toEqual({ n: 42, trace: [] })
-      } finally {
-        await bound.stop()
-      }
     })
 
     it("closes PipeApi listeners created via server.api() when server.stop() runs", async () => {

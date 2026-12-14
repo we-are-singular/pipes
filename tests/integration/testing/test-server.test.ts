@@ -21,12 +21,11 @@ function buildWorkflows() {
   const gated = defineWorkflow({
     id: "gated",
     state: State,
+    signals: { approval: z.object({ decision: z.string() }) },
     steps: ({ step }) => [
       step("gate", {
         pipe: ({ waitFor, signalName, signalData, next }) =>
-          signalName === undefined
-            ? waitFor("approval")
-            : next({ decision: (signalData as { decision: string }).decision }),
+          signalName === undefined ? waitFor("approval") : next({ decision: signalData.decision }),
       }),
       step("finish", { pipe: ({ next }) => next() }),
     ],

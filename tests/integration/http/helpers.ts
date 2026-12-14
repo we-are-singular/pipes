@@ -77,14 +77,13 @@ export function workerWorkflows(): readonly AnyWorkflowDefinition[] {
     defineWorkflow({
       id: "gated",
       state: ApiState,
+      signals: { approval: z.object({ decision: z.string() }) },
       steps: ({ step }) => [
         step("gate", {
           output: z.object({ gateOpened: z.boolean() }),
           run: () => ({ gateOpened: true }),
           pipe: ({ waitFor, signalName, signalData, done }) =>
-            signalName === undefined
-              ? waitFor("approval")
-              : done({ decision: (signalData as { decision: string }).decision }),
+            signalName === undefined ? waitFor("approval") : done({ decision: signalData.decision }),
         }),
       ],
     }),
@@ -177,7 +176,7 @@ export function post(body?: unknown, headers: Record<string, string> = {}): Requ
 }
 
 /**
- * Multi-step typed workflow used to verify v0.3 `input`/`output`, `fail()` atomic state patches
+ * Multi-step typed workflow used to verify `input`/`output`, `fail()` atomic state patches
  * with preserved attempt `output`, and `retry({ startAt, input })` semantics.
  */
 export function typedRetryWorkflow(): AnyWorkflowDefinition<any> {
@@ -244,6 +243,7 @@ export function createWaitResumeWorkflow(): {
       note: z.string().default(""),
       resolvedBy: z.string().optional(),
     }),
+    signals: { approve: z.object({ by: z.string() }) },
     steps: ({ step }) => [
       step("review", {
         meta: { stage: "review" },
@@ -258,8 +258,7 @@ export function createWaitResumeWorkflow(): {
           if (signalName === undefined) {
             return waitFor("approve", { patch: { note: `waiting:${output.computed}` } })
           }
-          const payload = signalData as { by: string }
-          return done({ resolvedBy: payload.by, note: `done:${output.computed}` })
+          return done({ resolvedBy: signalData.by, note: `done:${output.computed}` })
         },
       }),
     ],

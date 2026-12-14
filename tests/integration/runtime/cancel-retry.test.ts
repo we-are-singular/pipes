@@ -84,6 +84,8 @@ describe("runtime/cancel and retry", () => {
     const backoffMs = 150
     const flakyStartedAt: number[] = []
     let failTypedStepB = true
+    let failRejectStepB = true
+    let failClaimPay = true
 
     beforeAll(async () => {
       const stubbornWf = defineWorkflow({
@@ -212,6 +214,53 @@ describe("runtime/cancel and retry", () => {
         ],
       })
 
+      const threeStepRejectWf = defineWorkflow({
+        id: "three-step-reject",
+        state: JobState,
+        overlap: "reject",
+        steps: ({ step }) => [
+          step("a", {
+            pipe: ({ next }) =>
+              next(draft => {
+                draft.trace.push("a")
+              }),
+          }),
+          step("b", {
+            run: () => {
+              if (failRejectStepB) throw new NonRetriableError("Payment declined.", { code: "payment_declined" })
+            },
+            pipe: ({ waitFor, signalName, next }) =>
+              signalName === undefined
+                ? waitFor("release")
+                : next(draft => {
+                    draft.trace.push("b")
+                  }),
+          }),
+        ],
+      })
+
+      const claimWf = defineWorkflow({
+        id: "claim-flow",
+        state: z.object({ paid: z.boolean().default(false) }),
+        steps: ({ step }) => [
+          step("screen", {
+            input: z.object({ claimId: z.string().transform(s => s.trim().toLowerCase()) }),
+            output: z.object({ amountCents: z.number() }),
+            run: () => ({ amountCents: 4200 }),
+          }),
+          step("pay", {
+            input: z.object({ amountCents: z.number() }),
+            output: z.object({ receipt: z.string() }),
+            run: ({ input }) => {
+              if (failClaimPay) throw new NonRetriableError("Declined.", { code: "payment_declined" })
+              return { receipt: `rcpt:${input.amountCents}` }
+            },
+            pipe: ({ done }) => done({ paid: true }),
+          }),
+        ],
+        key: ({ input }) => `claim:${input.claimId}`,
+      })
+
       server = await startPipeServer({
         workflows: [
           stubbornWf,
@@ -221,6 +270,8 @@ describe("runtime/cancel and retry", () => {
           mixedWf,
           flakyReviewWf,
           typedRetryWf,
+          threeStepRejectWf,
+          claimWf,
         ],
       })
     })
@@ -517,38 +568,11 @@ describe("runtime/cancel and retry", () => {
         state: { trace: ["a:7", "c:manual"] },
       })
     })
-  })
 
-  it("lets a retried run keep its externalKey under overlap: 'reject' after failure and blocks overlapping triggers while active", async () => {
-    let failing = true
-    const workflow = defineWorkflow({
-      id: "three-step-reject",
-      state: JobState,
-      overlap: "reject",
-      steps: ({ step }) => [
-        step("a", {
-          pipe: ({ next }) =>
-            next(draft => {
-              draft.trace.push("a")
-            }),
-        }),
-        step("b", {
-          run: () => {
-            if (failing) throw new NonRetriableError("Payment declined.", { code: "payment_declined" })
-          },
-          pipe: ({ waitFor, signalName, next }) =>
-            signalName === undefined
-              ? waitFor("release")
-              : next(draft => {
-                  draft.trace.push("b")
-                }),
-        }),
-      ],
-    })
-    await withPipeServer({ workflows: [workflow] }, async server => {
+    it("lets a retried run keep its externalKey under overlap: 'reject' after failure and blocks overlapping triggers while active", async () => {
       const { run } = await server.client.trigger("three-step-reject", { state: {}, externalKey: "order-1" })
-      expect((await server.client.waitForRun(run.id, { pollIntervalMs: 10 })).status).toBe("failed")
-      failing = false
+      expect((await waitDone(run.id)).status).toBe("failed")
+      failRejectStepB = false
 
       // After terminal failure, retry reuses the externalKey and becomes the active run for "order-1".
       const retried = await server.client.retry(run.id)
@@ -565,51 +589,26 @@ describe("runtime/cancel and retry", () => {
       )
 
       await server.client.signal(retried.id, "release", {})
-      expect((await server.client.waitForRun(retried.id, { pollIntervalMs: 10 })).status).toBe("completed")
+      expect((await waitDone(retried.id)).status).toBe("completed")
 
       // Once completed, a fresh run for the same key succeeds.
       const fresh = await server.client.trigger("three-step-reject", { state: {}, externalKey: "order-1" })
       expect(fresh.created).toBe(true)
       await server.client.cancel(fresh.run.id)
     })
-  })
 
-  it("evaluates workflow.key() with entry step input on mid-workflow retry and accepts explicit externalKey on mid-workflow trigger", async () => {
-    let failPay = true
-    const claimWf = defineWorkflow({
-      id: "claim-flow",
-      state: z.object({ paid: z.boolean().default(false) }),
-      steps: ({ step }) => [
-        step("screen", {
-          input: z.object({ claimId: z.string().transform(s => s.trim().toLowerCase()) }),
-          output: z.object({ amountCents: z.number() }),
-          run: () => ({ amountCents: 4200 }),
-        }),
-        step("pay", {
-          input: z.object({ amountCents: z.number() }),
-          output: z.object({ receipt: z.string() }),
-          run: ({ input }) => {
-            if (failPay) throw new NonRetriableError("Declined.", { code: "payment_declined" })
-            return { receipt: `rcpt:${input.amountCents}` }
-          },
-          pipe: ({ done }) => done({ paid: true }),
-        }),
-      ],
-      key: ({ input }) => `claim:${input.claimId}`,
-    })
-
-    await withPipeServer({ workflows: [claimWf] }, async server => {
+    it("evaluates workflow.key() with entry step input on mid-workflow retry and accepts explicit externalKey on mid-workflow trigger", async () => {
       // Entry trigger derives key from steps[0].input, then fails on mid-workflow step "pay".
       const first = await server.client.trigger("claim-flow", { input: { claimId: "  CLM-99 " } })
       expect(first.run.externalKey).toBe("claim:clm-99")
-      const failed = await server.client.waitForRun(first.run.id, { pollIntervalMs: 10 })
+      const failed = await waitDone(first.run.id)
       expect(failed).toMatchObject({ status: "failed", currentStep: "pay" })
 
       // Retrying from step "pay" must pass steps[0]'s recorded input to workflow.key(), not "pay"'s PaymentOrder input.
-      failPay = false
+      failClaimPay = false
       const retried = await server.client.retry(first.run.id)
       expect(retried.externalKey).toBe("claim:clm-99")
-      expect(await server.client.waitForRun(retried.id, { pollIntervalMs: 10 })).toMatchObject({
+      expect(await waitDone(retried.id)).toMatchObject({
         status: "completed",
         output: { receipt: "rcpt:4200" },
         state: { paid: true },
@@ -622,7 +621,7 @@ describe("runtime/cancel and retry", () => {
         externalKey: "claim:mid-direct",
       })
       expect(midTrigger.run.externalKey).toBe("claim:mid-direct")
-      expect(await server.client.waitForRun(midTrigger.run.id, { pollIntervalMs: 10 })).toMatchObject({
+      expect(await waitDone(midTrigger.run.id)).toMatchObject({
         status: "completed",
         output: { receipt: "rcpt:9900" },
       })
