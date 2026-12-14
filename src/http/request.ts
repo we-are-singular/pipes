@@ -69,12 +69,11 @@ export function optionalObject(value: unknown, field: string): Record<string, un
   return value
 }
 
-export function requiredObject(value: unknown, field: string): Record<string, unknown> {
-  const object = optionalObject(value, field)
-  if (object === undefined) {
-    throw fail("invalid_request", `"${field}" is required and must be a JSON object.`, 400, { field })
-  }
-  return object
+/** Parse an optional plain JSON object field, rejecting explicit `null` as a non-object. */
+export function optionalStrictObject(value: unknown, field: string): Record<string, unknown> | undefined {
+  if (value === undefined) return undefined
+  if (!isPlainObject(value)) throw fail("invalid_request", `"${field}" must be a JSON object.`, 400, { field })
+  return value
 }
 
 export function optionalInteger(value: string | undefined, field: string): number | undefined {

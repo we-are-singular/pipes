@@ -9,7 +9,11 @@ import type {
   RunError,
   RunMetrics,
   RunStatus,
+  StepExecutionPhase,
+  StepHistory,
+  StepHistoryEntry,
   StepMetrics,
+  StepRef,
   StepRetryPolicy,
   TransitionRecord,
   WaitInfo,
@@ -22,8 +26,11 @@ type ReducibleWorkflow<TState extends object, TStepIds extends readonly string[]
   WorkflowDefinition<TState, unknown, TStepIds>,
   "id" | "steps" | "maxTransitions" | "defaults"
 > & {
-  readonly stepMap: Readonly<Record<TStepIds[number], StepBaseConfig<TStepIds[number]>>>
+  readonly stepMap: Readonly<Record<TStepIds[number], StepBaseConfig<TStepIds[number]> & { readonly pipe?: unknown }>>
 }
+
+/** Reason a workflow parked on `step.sleep`. */
+export type SleepReason = "next" | "goto" | "retry" | "infra_retry" | "shutdown"
 
 /** Pure deterministic workflow machine snapshot reconstructed strictly from memoized replay outcomes. */
 export interface WorkflowMachineState<
@@ -33,6 +40,20 @@ export interface WorkflowMachineState<
   readonly status: RunStatus
   readonly currentStep: TStepId | null
   readonly state: DeepReadonly<TState>
+  /** Active step input payload passed into the current step (seeded from `run.input`). */
+  readonly activeInput: unknown
+  /** True when `activeInput` was already validated/transformed by the target step's `input` schema. */
+  readonly activeInputValidated: boolean
+  /** Validated `run()` output preserved across `waitFor()` suspend/resume (including chained waits). */
+  readonly parkedOutput: unknown
+  /** Execution phase for the next step execution (`"pipe"` skips `run()` on `waitFor` wakeup). */
+  readonly resumePhase: StepExecutionPhase
+  /** Chronological step execution history reconstructed deterministically from replay outcomes. */
+  readonly history: readonly StepHistoryEntry[]
+  /** Final workflow output captured on completion (last-step `next()` or `done()`), else `null`. */
+  readonly finalOutput: unknown
+  /** True only when the last step returned `next(..., { delayMs > 0 })` and awaits completion after sleep. */
+  readonly pendingCompletion: boolean
   readonly visit: number
   readonly attempt: number
   readonly infraAttempt: number
@@ -57,7 +78,12 @@ export type MachineTransitionEvent<TStepId extends string = string> = Omit<Trans
 export type ReducerNextAction =
   | { readonly kind: "execute_step"; readonly stepKey: string }
   | { readonly kind: "wait_signal"; readonly waitKey: string; readonly signal: string; readonly timeoutMs: number }
-  | { readonly kind: "sleep"; readonly sleepKey: string; readonly durationMs: number }
+  | {
+      readonly kind: "sleep"
+      readonly reason: Exclude<SleepReason, "shutdown">
+      readonly sleepKey: string
+      readonly durationMs: number
+    }
   | { readonly kind: "yield_shutdown"; readonly sleepKey: string; readonly durationMs: number }
   | { readonly kind: "halt" }
 
@@ -88,6 +114,52 @@ export function rollUpRunMetrics(existing: RunMetrics, stepMetrics: StepMetrics 
   }
 }
 
+/** Construct the minimal 2-method read-only `StepHistory` view over a deterministic entry list. */
+export function createStepHistory<TSteps extends readonly StepRef[] = readonly StepRef[]>(
+  entries: readonly StepHistoryEntry[]
+): StepHistory<TSteps> {
+  const snapshot = Object.freeze([...entries])
+
+  const resolveStepId = (step: string | StepRef | undefined): string | undefined => {
+    if (step === undefined) return undefined
+    return typeof step === "string" ? step : step.id
+  }
+
+  const last = (step?: string | StepRef): StepHistoryEntry | undefined => {
+    const id = resolveStepId(step)
+    if (id === undefined) return snapshot.length > 0 ? snapshot[snapshot.length - 1] : undefined
+    for (let i = snapshot.length - 1; i >= 0; i -= 1) {
+      const entry = snapshot[i]!
+      if (entry.stepId === id) return entry
+    }
+    return undefined
+  }
+
+  const all = (step?: string | StepRef): readonly StepHistoryEntry[] => {
+    const id = resolveStepId(step)
+    if (id === undefined) return snapshot
+    return Object.freeze(snapshot.filter(entry => entry.stepId === id))
+  }
+
+  return { last, all } as StepHistory<TSteps>
+}
+
+function findLastStepInput(
+  entries: readonly StepHistoryEntry[],
+  stepId: string
+): { readonly found: boolean; readonly input: unknown } {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i]!
+    if (entry.stepId === stepId) return { found: true, input: entry.input }
+  }
+  return { found: false, input: undefined }
+}
+
+/** Look up the most recent recorded input for `stepId` from the deterministic history ledger. */
+export function lookupLastStepInput(entries: readonly StepHistoryEntry[], stepId: string): unknown {
+  return findLastStepInput(entries, stepId).input
+}
+
 /** Compute deterministic OpenWorkflow step name encoding all loop dimensions. */
 export function buildStepKey(p: {
   readonly stepId: string
@@ -115,16 +187,18 @@ export function buildWaitKey(p: {
   return `wait:${encodeURIComponent(p.stepId)}:v${p.visit}:w${p.waitEpoch}`
 }
 
-/** Compute deterministic sleep key for `sleep()`, `retry(delayMs)`, `infra_retry`, or `shutdown_yield`. */
+/** Compute deterministic sleep key for delayed `next`/`goto`/`retry`, `infra_retry`, or `shutdown_yield`. */
 export function buildSleepKey(p: {
-  readonly reason: "sleep" | "retry" | "infra_retry" | "shutdown"
+  readonly reason: SleepReason
   readonly stepId: string
   readonly visit: number
   readonly attempt: number
+  readonly waitEpoch?: number
   readonly infraAttempt: number
   readonly execEpoch: number
 }): string {
-  return `sleep:${p.reason}:${encodeURIComponent(p.stepId)}:v${p.visit}:a${p.attempt}:i${p.infraAttempt}:e${p.execEpoch}`
+  const waitSeg = p.waitEpoch !== undefined && p.waitEpoch > 0 ? `:w${p.waitEpoch}` : ""
+  return `sleep:${p.reason}:${encodeURIComponent(p.stepId)}:v${p.visit}:a${p.attempt}${waitSeg}:i${p.infraAttempt}:e${p.execEpoch}`
 }
 
 /** Maximum finite timestamp supported by ECMAScript `Date` (`±8.64e15` ms from epoch). */
@@ -142,11 +216,17 @@ export function computeRetryBackoffMs(policy: StepRetryPolicy | undefined, infra
   return Number.isFinite(clamped) ? clamped : DEFAULT_STEP_RETRY_POLICY.maximumIntervalMs
 }
 
-/** Build the initial machine state at run start (optionally starting at `startAt`). */
+export interface CreateInitialMachineStateOptions<TStepId extends string = string> {
+  readonly startAt?: TStepId
+  readonly input?: unknown
+  readonly inputValidated?: boolean
+}
+
+/** Build the initial machine state at run start (optionally starting at `startAt` with primer `input`). */
 export function createInitialMachineState<TState extends object, TStepIds extends readonly string[]>(
   workflow: ReducibleWorkflow<TState, TStepIds>,
   initialState: DeepReadonly<TState>,
-  options: { readonly startAt?: TStepIds[number] } = {}
+  options: CreateInitialMachineStateOptions<TStepIds[number]> = {}
 ): WorkflowMachineState<TState, TStepIds[number]> {
   const startStep = (options.startAt ?? workflow.steps[0]) as TStepIds[number] | undefined
   if (!startStep || !workflow.steps.includes(startStep)) {
@@ -158,6 +238,13 @@ export function createInitialMachineState<TState extends object, TStepIds extend
     status: "running",
     currentStep: startStep,
     state: initialState,
+    activeInput: options.input,
+    activeInputValidated: options.inputValidated ?? false,
+    parkedOutput: undefined,
+    resumePhase: "run",
+    history: Object.freeze([]),
+    finalOutput: null,
+    pendingCompletion: false,
     visit: 1,
     attempt: 1,
     infraAttempt: 1,
@@ -180,6 +267,9 @@ interface HopContext<TState extends object, TStepIds extends readonly string[]> 
   readonly workflow: ReducibleWorkflow<TState, TStepIds>
   readonly machine: WorkflowMachineState<TState, TStepIds[number]>
   readonly state: DeepReadonly<TState>
+  readonly history: readonly StepHistoryEntry[]
+  readonly activeInput: unknown
+  readonly parkedOutput: unknown
   readonly metrics: RunMetrics
   readonly stepKey: string | null
   readonly patches: readonly ImmerPatch[] | null
@@ -194,6 +284,7 @@ const CLEARED_EPHEMERAL = {
   waiting: null,
   waitTimeoutPolicy: null,
   error: null,
+  pendingCompletion: false,
 } as const
 
 /** The engine step name of the step the machine is on. */
@@ -211,6 +302,10 @@ export function stepKeyOf(m: WorkflowMachineState<object, string>): string {
 function nextStepInOrder<TStepId extends string>(steps: readonly TStepId[], current: TStepId): TStepId | null {
   const idx = steps.indexOf(current)
   return idx >= 0 && idx < steps.length - 1 ? (steps[idx + 1] ?? null) : null
+}
+
+function appendHistory(entries: readonly StepHistoryEntry[], entry: StepHistoryEntry): readonly StepHistoryEntry[] {
+  return Object.freeze([...entries, Object.freeze(entry)])
 }
 
 function emit<TState extends object, TStepId extends string>(
@@ -252,7 +347,9 @@ function emit<TState extends object, TStepId extends string>(
 
 function completeRun<TState extends object, TStepIds extends readonly string[]>(
   c: HopContext<TState, TStepIds>,
-  outcome: "next" | "done"
+  outcome: "next" | "done",
+  finalOutput: unknown,
+  note: string | null
 ): ReducerResult<TState, TStepIds[number]> {
   return emit(
     c.machine,
@@ -260,10 +357,22 @@ function completeRun<TState extends object, TStepIds extends readonly string[]>(
       ...CLEARED_EPHEMERAL,
       status: "completed",
       state: c.state,
+      history: c.history,
+      parkedOutput: undefined,
+      resumePhase: "run",
+      finalOutput,
       totalTransitions: c.machine.totalTransitions + 1,
       metrics: c.metrics,
     },
-    { stepKey: c.stepKey, toStep: null, outcome, patches: c.patches, metrics: c.stepMetrics, timestamp: c.timestamp },
+    {
+      stepKey: c.stepKey,
+      toStep: null,
+      outcome,
+      patches: c.patches,
+      note,
+      metrics: c.stepMetrics,
+      timestamp: c.timestamp,
+    },
     { kind: "halt" }
   )
 }
@@ -271,17 +380,29 @@ function completeRun<TState extends object, TStepIds extends readonly string[]>(
 function failRun<TState extends object, TStepIds extends readonly string[]>(
   c: HopContext<TState, TStepIds>,
   error: RunError,
-  outcome: "fail" | "exhausted" | "wait_timeout"
+  outcome: "fail" | "exhausted" | "wait_timeout",
+  opts: { readonly note?: string | null; readonly incrementTransitions?: boolean } = {}
 ): ReducerResult<TState, TStepIds[number]> {
   return emit(
     c.machine,
-    { ...CLEARED_EPHEMERAL, status: "failed", state: c.state, error, metrics: c.metrics },
+    {
+      ...CLEARED_EPHEMERAL,
+      status: "failed",
+      state: c.state,
+      history: c.history,
+      parkedOutput: undefined,
+      resumePhase: "run",
+      finalOutput: null,
+      ...(opts.incrementTransitions ? { totalTransitions: c.machine.totalTransitions + 1 } : {}),
+      error,
+      metrics: c.metrics,
+    },
     {
       stepKey: c.stepKey,
       toStep: c.machine.currentStep,
       outcome,
       patches: c.patches,
-      note: error.message,
+      note: opts.note ?? error.message,
       metrics: c.stepMetrics,
       timestamp: c.timestamp,
     },
@@ -345,12 +466,21 @@ function parkWaiting<TState extends object, TStepIds extends readonly string[]>(
     requestedAt: c.timestamp,
     expiresAt,
   }
+  const sourceStep = c.workflow.stepMap[currentStep]
+  // Only resume into `pipe` if the parked step defines `pipe()`; `run`-only steps hitting `maxVisits`
+  // with `onExhausted: { waitFor }` resume cleanly into `run` when signaled without `{ goto }`.
+  const resumePhase: StepExecutionPhase = typeof sourceStep?.pipe === "function" ? "pipe" : "run"
   return emit(
     c.machine,
     {
       ...CLEARED_EPHEMERAL,
       status: "waiting",
       state: c.state,
+      activeInput: c.activeInput,
+      activeInputValidated: true,
+      parkedOutput: c.parkedOutput,
+      resumePhase,
+      history: c.history,
       waitEpoch: nextWaitEpoch,
       waiting,
       waitTimeoutPolicy: wait.onTimeout,
@@ -427,7 +557,14 @@ function applyExhaustion<TState extends object, TStepIds extends readonly string
     })
   }
   // Policy `{ goto }` disables re-escalation so cycles always terminate deterministically.
-  return enterStep(c, policy.goto, { outcome: "exhausted", note: reason, allowEscalation: false })
+  const replayed = findLastStepInput(c.history, policy.goto)
+  return enterStep(c, policy.goto, {
+    outcome: "exhausted",
+    note: reason,
+    nextInput: replayed.input,
+    nextInputValidated: replayed.found,
+    allowEscalation: false,
+  })
 }
 
 function enterStep<TState extends object, TStepIds extends readonly string[]>(
@@ -436,6 +573,10 @@ function enterStep<TState extends object, TStepIds extends readonly string[]>(
   opts: {
     readonly outcome: TransitionRecord["outcome"]
     readonly note: string | null
+    readonly nextInput: unknown
+    readonly nextInputValidated: boolean
+    readonly delayMs?: number | null
+    readonly sleepReason?: "next" | "goto"
     readonly signalData?: unknown
     readonly signalName?: string | null
     readonly timedOutSignal?: string | null
@@ -472,11 +613,45 @@ function enterStep<TState extends object, TStepIds extends readonly string[]>(
     )
   }
 
+  const delayMs = opts.delayMs ?? null
+  const hasDelay = delayMs !== null && delayMs > 0
+  const action: ReducerNextAction = hasDelay
+    ? {
+        kind: "sleep",
+        reason: opts.sleepReason ?? "next",
+        sleepKey: buildSleepKey({
+          reason: opts.sleepReason ?? "next",
+          stepId: c.machine.currentStep!,
+          visit: c.machine.visit,
+          attempt: c.machine.attempt,
+          waitEpoch: c.machine.waitEpoch,
+          infraAttempt: c.machine.infraAttempt,
+          execEpoch: c.machine.execEpoch,
+        }),
+        durationMs: delayMs,
+      }
+    : {
+        kind: "execute_step",
+        stepKey: buildStepKey({
+          stepId: targetStep,
+          visit: targetVisit,
+          attempt: 1,
+          waitEpoch: 0,
+          infraAttempt: 1,
+          execEpoch: 0,
+        }),
+      }
+
   const nextMachinePatch: Partial<WorkflowMachineState<TState, TStepIds[number]>> = {
     ...CLEARED_EPHEMERAL,
-    status: "running",
+    status: hasDelay ? "sleeping" : "running",
     currentStep: targetStep,
     state: c.state,
+    activeInput: opts.nextInput,
+    activeInputValidated: opts.nextInputValidated,
+    parkedOutput: undefined,
+    resumePhase: "run",
+    history: c.history,
     visit: targetVisit,
     attempt: 1,
     infraAttempt: 1,
@@ -489,14 +664,7 @@ function enterStep<TState extends object, TStepIds extends readonly string[]>(
     timedOutSignal: opts.timedOutSignal ?? null,
     metrics: c.metrics,
   }
-  const nextKey = buildStepKey({
-    stepId: targetStep,
-    visit: targetVisit,
-    attempt: 1,
-    waitEpoch: 0,
-    infraAttempt: 1,
-    execEpoch: 0,
-  })
+
   return emit(
     c.machine,
     nextMachinePatch,
@@ -509,7 +677,7 @@ function enterStep<TState extends object, TStepIds extends readonly string[]>(
       metrics: c.stepMetrics,
       timestamp: c.timestamp,
     },
-    { kind: "execute_step", stepKey: nextKey }
+    action
   )
 }
 
@@ -536,12 +704,21 @@ function resumeCurrentStep<TState extends object, TStepIds extends readonly stri
     infraAttempt: 1,
     execEpoch: 0,
   })
+  const sourceStep = c.workflow.stepMap[stepId]
+  const resumePhase: StepExecutionPhase = typeof sourceStep?.pipe === "function" ? "pipe" : "run"
   return emit(
     c.machine,
     {
       ...CLEARED_EPHEMERAL,
       status: "running",
       state: c.state,
+      // Wait wakeup re-enters `pipe` directly with preserved `activeInput` and `parkedOutput` (never re-runs `run()`),
+      // or falls back to `run` if a `run`-only step parked via `onExhausted: { waitFor }`.
+      activeInput: c.activeInput,
+      activeInputValidated: c.machine.activeInputValidated,
+      parkedOutput: c.parkedOutput,
+      resumePhase,
+      history: c.history,
       attempt: 1,
       infraAttempt: 1,
       execEpoch: 0,
@@ -580,6 +757,7 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
       stepId: currentStep,
       visit: machine.visit,
       attempt: machine.attempt,
+      waitEpoch: machine.waitEpoch,
       infraAttempt: machine.infraAttempt,
       execEpoch,
     })
@@ -591,8 +769,27 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
   }
 
   if (outcome.kind === "aborted") {
+    if (outcome.reason === "cancel") {
+      const nextHistory = appendHistory(machine.history, {
+        ok: false,
+        status: "canceled",
+        stepId: currentStep,
+        visit: machine.visit,
+        attempt: machine.attempt,
+        infraAttempt: machine.infraAttempt,
+        input: "input" in outcome ? outcome.input : machine.activeInput,
+        output: undefined,
+        error: null,
+        metrics: outcome.metrics,
+      })
+      return {
+        machine: { ...machine, status: "canceled", history: nextHistory, metrics },
+        transition: null,
+        action: { kind: "halt" },
+      }
+    }
     return {
-      machine: { ...machine, status: outcome.reason === "cancel" ? "canceled" : machine.status, metrics },
+      machine: { ...machine, metrics },
       transition: null,
       action: { kind: "halt" },
     }
@@ -600,17 +797,30 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
 
   if (outcome.kind === "infra_retry") {
     const infraAttempt = machine.infraAttempt + 1
+    const nextHistory = appendHistory(machine.history, {
+      ok: false,
+      status: "failed",
+      stepId: currentStep,
+      visit: machine.visit,
+      attempt: machine.attempt,
+      infraAttempt: machine.infraAttempt,
+      input: "input" in outcome ? outcome.input : machine.activeInput,
+      output: undefined,
+      error: outcome.error,
+      metrics: outcome.metrics,
+    })
     const sleepKey = buildSleepKey({
       reason: "infra_retry",
       stepId: currentStep,
       visit: machine.visit,
       attempt: machine.attempt,
+      waitEpoch: machine.waitEpoch,
       infraAttempt,
       execEpoch: machine.execEpoch,
     })
     return emit(
       machine,
-      { status: "sleeping", infraAttempt, error: outcome.error, metrics },
+      { status: "sleeping", infraAttempt, history: nextHistory, error: outcome.error, metrics },
       {
         stepKey,
         toStep: currentStep,
@@ -619,15 +829,30 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
         metrics: outcome.metrics,
         timestamp,
       },
-      { kind: "sleep", sleepKey, durationMs: outcome.delayMs }
+      { kind: "sleep", reason: "infra_retry", sleepKey, durationMs: outcome.delayMs }
     )
   }
 
   if (outcome.kind === "failed") {
+    const nextHistory = appendHistory(machine.history, {
+      ok: false,
+      status: "failed",
+      stepId: currentStep,
+      visit: machine.visit,
+      attempt: machine.attempt,
+      infraAttempt: machine.infraAttempt,
+      input: "input" in outcome ? outcome.input : machine.activeInput,
+      output: undefined,
+      error: outcome.error,
+      metrics: outcome.metrics,
+    })
     const baseCtx: HopContext<TState, TStepIds> = {
       workflow,
       machine,
       state: machine.state,
+      history: nextHistory,
+      activeInput: machine.activeInput,
+      parkedOutput: undefined,
       metrics,
       stepKey,
       patches: null,
@@ -637,44 +862,199 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
     return failRun(baseCtx, outcome.error, "fail")
   }
 
-  const c: HopContext<TState, TStepIds> = {
+  // Re-freeze replayed JSON state so resumed runs enforce the same DeepReadonly contract as fresh runs.
+  const frozenState = freeze(outcome.state, true) as DeepReadonly<TState>
+  const { directive } = outcome
+  const stepInput = "input" in outcome ? outcome.input : undefined
+  const stepOutput = "output" in outcome ? outcome.output : undefined
+
+  const makeCtx = (history: readonly StepHistoryEntry[], parkedOutput?: unknown): HopContext<TState, TStepIds> => ({
     workflow,
     machine,
-    // Re-freeze replayed JSON state so resumed runs enforce the same DeepReadonly contract as fresh runs.
-    state: freeze(outcome.state, true) as DeepReadonly<TState>,
+    state: frozenState,
+    history,
+    activeInput: stepInput,
+    parkedOutput,
     metrics,
     stepKey,
     patches: outcome.patches,
     stepMetrics: outcome.metrics,
     timestamp,
-  }
-  const { directive } = outcome
+  })
 
   switch (directive.kind) {
-    case "done":
-      return completeRun(c, "done")
-
-    case "next": {
-      const nextStep = nextStepInOrder(workflow.steps, currentStep)
-      return nextStep ? enterStep(c, nextStep, { outcome: "next", note: null }) : completeRun(c, "next")
+    case "done": {
+      const nextHistory = appendHistory(machine.history, {
+        ok: true,
+        status: "succeeded",
+        stepId: currentStep,
+        visit: machine.visit,
+        attempt: machine.attempt,
+        infraAttempt: machine.infraAttempt,
+        input: stepInput,
+        output: stepOutput,
+        error: null,
+        metrics: outcome.metrics,
+      })
+      const finalOutput = stepOutput === undefined ? null : stepOutput
+      return completeRun(makeCtx(nextHistory), "done", finalOutput, directive.note)
     }
 
-    case "goto":
-      if (!Object.hasOwn(workflow.stepMap, directive.to)) {
-        return failRun(
-          { ...c, state: machine.state, patches: null },
+    case "fail": {
+      const error: RunError = {
+        code: directive.code,
+        message: directive.message,
+        stepId: currentStep,
+        retryable: false,
+      }
+      const nextHistory = appendHistory(machine.history, {
+        ok: false,
+        status: "failed",
+        stepId: currentStep,
+        visit: machine.visit,
+        attempt: machine.attempt,
+        infraAttempt: machine.infraAttempt,
+        input: stepInput,
+        output: undefined,
+        error,
+        metrics: outcome.metrics,
+      })
+      return failRun(makeCtx(nextHistory), error, "fail", {
+        note: directive.note ?? directive.message,
+        incrementTransitions: true,
+      })
+    }
+
+    case "next": {
+      const nextHistory = appendHistory(machine.history, {
+        ok: true,
+        status: "succeeded",
+        stepId: currentStep,
+        visit: machine.visit,
+        attempt: machine.attempt,
+        infraAttempt: machine.infraAttempt,
+        input: stepInput,
+        output: stepOutput,
+        error: null,
+        metrics: outcome.metrics,
+      })
+      const c = makeCtx(nextHistory, stepOutput)
+      const nextStep = nextStepInOrder(workflow.steps, currentStep)
+      const delayMs = directive.delayMs
+      const hasDelay = delayMs !== null && delayMs > 0
+      if (nextStep) {
+        return enterStep(c, nextStep, {
+          outcome: "next",
+          note: directive.note,
+          nextInput: stepOutput,
+          nextInputValidated: false,
+          delayMs: hasDelay ? delayMs : null,
+          sleepReason: "next",
+        })
+      }
+      const finalOutput = stepOutput === undefined ? null : stepOutput
+      if (hasDelay) {
+        const sleepKey = buildSleepKey({
+          reason: "next",
+          stepId: currentStep,
+          visit: machine.visit,
+          attempt: machine.attempt,
+          waitEpoch: machine.waitEpoch,
+          infraAttempt: machine.infraAttempt,
+          execEpoch: machine.execEpoch,
+        })
+        return emit(
+          machine,
           {
-            code: "invalid_directive",
-            message: `goto() targeted unknown step "${directive.to}"`,
-            stepId: currentStep,
-            retryable: false,
+            ...CLEARED_EPHEMERAL,
+            status: "sleeping",
+            state: frozenState,
+            history: nextHistory,
+            parkedOutput: undefined,
+            resumePhase: "run",
+            finalOutput,
+            pendingCompletion: true,
+            totalTransitions: machine.totalTransitions + 1,
+            metrics,
           },
-          "fail"
+          {
+            stepKey,
+            toStep: currentStep,
+            outcome: "sleep",
+            patches: outcome.patches,
+            note: directive.note,
+            metrics: outcome.metrics,
+            timestamp,
+          },
+          { kind: "sleep", reason: "next", sleepKey, durationMs: delayMs }
         )
       }
-      return enterStep(c, directive.to, { outcome: "goto", note: directive.note })
+      return completeRun(c, "next", finalOutput, directive.note)
+    }
+
+    case "goto": {
+      if (!Object.hasOwn(workflow.stepMap, directive.to)) {
+        const error: RunError = {
+          code: "invalid_directive",
+          message: `goto() targeted unknown step "${directive.to}"`,
+          stepId: currentStep,
+          retryable: false,
+        }
+        const nextHistory = appendHistory(machine.history, {
+          ok: false,
+          status: "failed",
+          stepId: currentStep,
+          visit: machine.visit,
+          attempt: machine.attempt,
+          infraAttempt: machine.infraAttempt,
+          input: stepInput,
+          output: undefined,
+          error,
+          metrics: outcome.metrics,
+        })
+        return failRun({ ...makeCtx(nextHistory), state: machine.state, patches: null }, error, "fail")
+      }
+      const nextHistory = appendHistory(machine.history, {
+        ok: true,
+        status: "succeeded",
+        stepId: currentStep,
+        visit: machine.visit,
+        attempt: machine.attempt,
+        infraAttempt: machine.infraAttempt,
+        input: stepInput,
+        output: stepOutput,
+        error: null,
+        metrics: outcome.metrics,
+      })
+      const replayed = directive.hasInput ? null : findLastStepInput(nextHistory, directive.to)
+      const nextInput = directive.hasInput ? directive.input : replayed!.input
+      const nextInputValidated = directive.hasInput ? false : replayed!.found
+      const delayMs = directive.delayMs
+      const hasDelay = delayMs !== null && delayMs > 0
+      return enterStep(makeCtx(nextHistory, stepOutput), directive.to, {
+        outcome: "goto",
+        note: directive.note,
+        nextInput,
+        nextInputValidated,
+        delayMs: hasDelay ? delayMs : null,
+        sleepReason: "goto",
+      })
+    }
 
     case "retry": {
+      const nextHistory = appendHistory(machine.history, {
+        ok: true,
+        status: "succeeded",
+        stepId: currentStep,
+        visit: machine.visit,
+        attempt: machine.attempt,
+        infraAttempt: machine.infraAttempt,
+        input: stepInput,
+        output: stepOutput,
+        error: null,
+        metrics: outcome.metrics,
+      })
+      const c = makeCtx(nextHistory, stepOutput)
       const maxAttempts = workflow.stepMap[currentStep].maxAttempts ?? workflow.defaults.maxAttempts
       const nextAttempt = machine.attempt + 1
       const nextTotal = machine.totalTransitions + 1
@@ -687,16 +1067,20 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
         return applyExhaustion(c, currentStep, "attempts_exhausted", msg, true)
       }
 
+      const nextInput = directive.hasInput ? directive.input : stepInput
+      const nextInputValidated = !directive.hasInput
       const delayMs = directive.delayMs
       const hasDelay = delayMs !== null && delayMs > 0
       const action: ReducerNextAction = hasDelay
         ? {
             kind: "sleep",
+            reason: "retry",
             sleepKey: buildSleepKey({
               reason: "retry",
               stepId: currentStep,
               visit: machine.visit,
               attempt: nextAttempt,
+              waitEpoch: machine.waitEpoch,
               infraAttempt: 1,
               execEpoch: 0,
             }),
@@ -718,7 +1102,12 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
         {
           ...CLEARED_EPHEMERAL,
           status: hasDelay ? "sleeping" : "running",
-          state: c.state,
+          state: frozenState,
+          activeInput: nextInput,
+          activeInputValidated: nextInputValidated,
+          parkedOutput: undefined,
+          resumePhase: "run",
+          history: nextHistory,
           attempt: nextAttempt,
           infraAttempt: 1,
           execEpoch: 0,
@@ -729,17 +1118,29 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
           stepKey,
           toStep: currentStep,
           outcome: "retry",
-          patches: c.patches,
+          patches: outcome.patches,
           note: directive.note,
-          metrics: c.stepMetrics,
+          metrics: outcome.metrics,
           timestamp,
         },
         action
       )
     }
 
-    case "wait":
-      return parkWaiting(c, {
+    case "wait": {
+      const nextHistory = appendHistory(machine.history, {
+        ok: false,
+        status: "waiting",
+        stepId: currentStep,
+        visit: machine.visit,
+        attempt: machine.attempt,
+        infraAttempt: machine.infraAttempt,
+        input: stepInput,
+        output: undefined,
+        error: null,
+        metrics: outcome.metrics,
+      })
+      return parkWaiting(makeCtx(nextHistory, stepOutput), {
         signal: directive.signal,
         meta: directive.meta,
         timeoutMs: directive.timeoutMs,
@@ -747,22 +1148,6 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
         outcome: "wait",
         note: directive.signal,
       })
-
-    case "sleep": {
-      const sleepKey = buildSleepKey({
-        reason: "sleep",
-        stepId: currentStep,
-        visit: machine.visit,
-        attempt: machine.attempt,
-        infraAttempt: machine.infraAttempt,
-        execEpoch: machine.execEpoch,
-      })
-      return emit(
-        machine,
-        { ...CLEARED_EPHEMERAL, status: "sleeping", state: c.state, metrics },
-        { stepKey, toStep: currentStep, outcome: "sleep", patches: c.patches, metrics: c.stepMetrics, timestamp },
-        { kind: "sleep", sleepKey, durationMs: directive.durationMs }
-      )
     }
   }
 }
@@ -786,6 +1171,9 @@ export function reduceSignalReceived<TState extends object, TStepIds extends rea
     machine,
     // Re-freeze replayed signal state so resumed steps see the same DeepReadonly immutability contract.
     state: freeze(signal.nextState, true),
+    history: machine.history,
+    activeInput: machine.activeInput,
+    parkedOutput: machine.parkedOutput,
     metrics: machine.metrics,
     stepKey: machine.waiting?.waitKey ?? null,
     patches: signal.patches,
@@ -795,9 +1183,12 @@ export function reduceSignalReceived<TState extends object, TStepIds extends rea
   const note = signal.note ?? signal.name
   // Route every explicit `goto` (including self-`goto`) through `enterStep` so `stepVisits` and `maxVisits` apply.
   if (signal.goto !== undefined) {
+    const replayed = findLastStepInput(machine.history, signal.goto)
     return enterStep(c, signal.goto, {
       outcome: "signal_received",
       note,
+      nextInput: replayed.input,
+      nextInputValidated: replayed.found,
       signalData: signal.data,
       signalName: signal.name,
     })
@@ -818,6 +1209,9 @@ export function reduceWaitTimeout<TState extends object, TStepIds extends readon
     workflow,
     machine,
     state: machine.state,
+    history: machine.history,
+    activeInput: machine.activeInput,
+    parkedOutput: machine.parkedOutput,
     metrics: machine.metrics,
     stepKey: machine.waiting?.waitKey ?? null,
     patches: null,
@@ -844,35 +1238,44 @@ export function reduceWaitTimeout<TState extends object, TStepIds extends readon
       timedOutSignal: waitSignal,
     })
   }
+  const replayed = findLastStepInput(machine.history, policy.goto)
   return enterStep(c, policy.goto, {
     outcome: "wait_timeout",
     note: `Redirected after timeout waiting for "${waitSignal}"`,
+    nextInput: replayed.input,
+    nextInputValidated: replayed.found,
     timedOutSignal: waitSignal,
   })
 }
 
-/** Resume execution after a `sleep(...)`, `retry(delayMs)`, `infra_retry`, or `shutdown_yield` sleep completes. */
+/** Resume execution after a delayed `next`/`goto`/`retry`, `infra_retry`, or `shutdown_yield` sleep completes. */
 export function reduceSleepCompleted<TState extends object, TStepIds extends readonly string[]>(
-  workflow: ReducibleWorkflow<TState, TStepIds>,
+  _workflow: ReducibleWorkflow<TState, TStepIds>,
   machine: WorkflowMachineState<TState, TStepIds[number]>,
-  reason: "sleep" | "retry" | "infra_retry" | "shutdown",
+  _reason: SleepReason,
   timestamp: string
 ): ReducerResult<TState, TStepIds[number]> {
-  if (reason === "sleep") {
-    const c: HopContext<TState, TStepIds> = {
-      workflow,
+  if (machine.pendingCompletion) {
+    return emit(
       machine,
-      state: machine.state,
-      metrics: machine.metrics,
-      stepKey: null,
-      patches: null,
-      stepMetrics: null,
-      timestamp,
-    }
-    const nextStep = nextStepInOrder(workflow.steps, machine.currentStep!)
-    return nextStep ? enterStep(c, nextStep, { outcome: "next", note: null }) : completeRun(c, "next")
+      {
+        ...CLEARED_EPHEMERAL,
+        status: "completed",
+        pendingCompletion: false,
+      },
+      {
+        stepKey: null,
+        toStep: null,
+        outcome: "next",
+        patches: null,
+        note: null,
+        metrics: null,
+        timestamp,
+      },
+      { kind: "halt" }
+    )
   }
-  // `retry`, `infra_retry`, and `shutdown` resume the same step with already-bumped counters.
+  // Delayed `next`, `goto`, `retry`, `infra_retry`, and `shutdown` resume with already-updated cursor & counters.
   const next: WorkflowMachineState<TState, TStepIds[number]> = { ...machine, status: "running" }
   return { machine: next, transition: null, action: { kind: "execute_step", stepKey: stepKeyOf(next) } }
 }

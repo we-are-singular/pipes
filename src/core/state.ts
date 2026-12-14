@@ -12,8 +12,8 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return proto === Object.prototype || proto === null
 }
 
-function notSerializable(message: string, path: string): NonRetriableError {
-  return new NonRetriableError(message, { code: "state_not_serializable", details: { path } })
+function notSerializable(message: string, path: string, code = "state_not_serializable"): NonRetriableError {
+  return new NonRetriableError(message, { code, details: { path } })
 }
 
 function defineOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
@@ -36,45 +36,51 @@ function hasOwnProtoKey(node: unknown, seen = new Set<object>()): boolean {
 }
 
 /**
- * Recursively verify that a state object can survive JSON/JSONB round-trips without silent
- * coercion, and return a normalized copy stripped of `undefined` object keys.
+ * Recursively verify that an arbitrary JSON value (primitive, array, plain object, or top-level
+ * `undefined` when permitted by void/optional schemas) survives JSON/JSONB round-trips without
+ * silent coercion, returning a normalized copy stripped of `undefined` object keys.
  */
-export function assertJsonSerializable<T extends object>(value: T, rootPath = "$"): T {
+export function assertJsonValueSerializable<T>(value: T, rootPath = "$", errorCode = "state_not_serializable"): T {
+  if (value === undefined) return value
   // Track only the active ancestor stack so aliased non-circular references succeed while real cycles fail.
   const ancestors = new Set<object>()
 
   const walk = (node: unknown, path: string, inArray: boolean): unknown => {
     if (node === null || typeof node === "string" || typeof node === "boolean") return node
     if (typeof node === "number") {
-      if (!Number.isFinite(node)) throw notSerializable(`Non-finite number (${String(node)}) at ${path}`, path)
+      if (!Number.isFinite(node)) {
+        throw notSerializable(`Non-finite number (${String(node)}) at ${path}`, path, errorCode)
+      }
       return node
     }
     if (node === undefined) {
-      if (inArray) throw notSerializable(`Array element at ${path} is undefined`, path)
+      if (inArray) throw notSerializable(`Array element at ${path} is undefined`, path, errorCode)
       return undefined
     }
     if (typeof node !== "object") {
-      throw notSerializable(`Value of type "${typeof node}" is not JSON-serializable at ${path}`, path)
+      throw notSerializable(`Value of type "${typeof node}" is not JSON-serializable at ${path}`, path, errorCode)
     }
 
-    if (ancestors.has(node)) throw notSerializable(`Circular reference detected at ${path}`, path)
+    if (ancestors.has(node)) throw notSerializable(`Circular reference detected at ${path}`, path, errorCode)
     ancestors.add(node)
     try {
       if (Array.isArray(node)) {
         const out = new Array<unknown>(node.length)
         for (let i = 0; i < node.length; i += 1) {
           // Sparse array holes would silently serialize to `null`; reject them like explicit `undefined` items.
-          if (!(i in node)) throw notSerializable(`Array element at ${path}[${i}] is undefined`, `${path}[${i}]`)
+          if (!(i in node)) {
+            throw notSerializable(`Array element at ${path}[${i}] is undefined`, `${path}[${i}]`, errorCode)
+          }
           out[i] = walk(node[i], `${path}[${i}]`, true)
         }
         return out
       }
       if (!isPlainObject(node)) {
         const name = node.constructor?.name || "Object"
-        throw notSerializable(`Instance of "${name}" at ${path} is not JSON-serializable`, path)
+        throw notSerializable(`Instance of "${name}" at ${path} is not JSON-serializable`, path, errorCode)
       }
       if (Object.getOwnPropertySymbols(node).length > 0) {
-        throw notSerializable(`Symbol keys at ${path} are not JSON-serializable`, path)
+        throw notSerializable(`Symbol keys at ${path} are not JSON-serializable`, path, errorCode)
       }
 
       const out: Record<string, unknown> = {}
@@ -89,9 +95,18 @@ export function assertJsonSerializable<T extends object>(value: T, rootPath = "$
     }
   }
 
-  if (!isPlainObject(value))
-    throw notSerializable(`Workflow state at ${rootPath} must be a plain JSON object`, rootPath)
   return walk(value, rootPath, false) as T
+}
+
+/**
+ * Recursively verify that a state object can survive JSON/JSONB round-trips without silent
+ * coercion, and return a normalized copy stripped of `undefined` object keys.
+ */
+export function assertJsonSerializable<T extends object>(value: T, rootPath = "$"): T {
+  if (!isPlainObject(value)) {
+    throw notSerializable(`Workflow state at ${rootPath} must be a plain JSON object`, rootPath)
+  }
+  return assertJsonValueSerializable(value, rootPath, "state_not_serializable")
 }
 
 /** Validate a value against a Standard Schema v1 validator (supports sync and async schemas). */
@@ -187,9 +202,9 @@ export async function applyStatePatch<TState extends object>(params: {
   let candidate: TState
   let immerPatches: ImmerPatch[]
   if (typeof patch === "function") {
+    // Draft recipes mutate in place and return void so structural state-slice steps never replace the root object.
     ;[candidate, immerPatches] = produceWithPatches(currentState as TState, (draft: Draft<TState>) => {
-      const returned = patch(draft)
-      if (returned !== undefined) return returned as Draft<TState>
+      patch(draft)
     })
   } else {
     if (!isPlainObject(patch)) throw notSerializable("Partial state patch must be a plain object", "$")

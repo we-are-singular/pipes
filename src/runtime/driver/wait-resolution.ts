@@ -129,7 +129,19 @@ export function reduceWait(workflow: AnyWorkflow, event: WaitProduced, before: M
     case "timeout":
       return reduceWaitTimeout(workflow, before, event.at)
     case "invalid":
-      return reduceStepOutcome(workflow, before, { kind: "failed", error: event.error, metrics: null }, event.at)
+      return reduceStepOutcome(
+        workflow,
+        before,
+        {
+          kind: "failed",
+          phase: before.resumePhase,
+          ...(before.activeInput !== undefined ? { input: before.activeInput } : {}),
+          ...(before.parkedOutput !== undefined ? { output: before.parkedOutput } : {}),
+          error: event.error,
+          metrics: null,
+        },
+        event.at
+      )
     default:
       return reduceSignalReceived(
         workflow,
@@ -151,7 +163,8 @@ export function reduceWait(workflow: AnyWorkflow, event: WaitProduced, before: M
 export function failedWaitFinalize(
   parkedStepKey: string | null,
   result: Reduced,
-  at: string
+  at: string,
+  parkedOutput?: unknown
 ): StepFinalize | undefined {
   if (result.machine.status !== "failed" || parkedStepKey === null) return undefined
   const error = result.machine.error
@@ -159,7 +172,8 @@ export function failedWaitFinalize(
     stepKey: parkedStepKey,
     status: "failed",
     directive: "wait",
-    output: null,
+    output: parkedOutput === undefined ? null : parkedOutput,
+    outcome: null,
     metrics: null,
     errorCode: error?.code ?? null,
     errorMessage: error?.message ?? null,

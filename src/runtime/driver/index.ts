@@ -102,10 +102,11 @@ export function createRunDriver(workflow: AnyWorkflow, deps: RunDriverDependenci
   ): Promise<RunResult> {
     let machine: Machine = createInitialMachineState(workflow, freeze(run.state, true), {
       startAt: run.startAt ?? undefined,
+      input: run.input,
+      inputValidated: run.inputValidated,
     })
     onStepChange(machine.currentStep)
     let action: ReducerNextAction = { kind: "execute_step", stepKey: stepKeyOf(machine) }
-    let sleepReason: "sleep" | "retry" | "infra_retry" = "sleep"
     /** Step key of the step that last executed: the ledger row a failed wait resolution finalizes. */
     let parkedStepKey: string | null = null
 
@@ -142,7 +143,7 @@ export function createRunDriver(workflow: AnyWorkflow, deps: RunDriverDependenci
               )
               if (status === "applied" && !capture.adopted) {
                 await fireHooks(deps, runId, run, committed, {
-                  event: stepEventOf(runId, stepKey, before),
+                  event: stepEventOf(runId, run, stepKey, before),
                   outcome: event.outcome,
                 })
               }
@@ -152,10 +153,6 @@ export function createRunDriver(workflow: AnyWorkflow, deps: RunDriverDependenci
           machine = reduced.machine
           onStepChange(machine.currentStep)
           action = reduced.action
-          if (action.kind === "sleep") {
-            const outcome = reduced.transition?.outcome
-            sleepReason = outcome === "retry" ? "retry" : outcome === "infra_retry" ? "infra_retry" : "sleep"
-          }
           break
         }
 
@@ -200,7 +197,7 @@ export function createRunDriver(workflow: AnyWorkflow, deps: RunDriverDependenci
               }),
             event => reduceWait(workflow, event, before),
             async (event, result) => {
-              const finalize = failedWaitFinalize(parkedStepKey, result, event.at)
+              const finalize = failedWaitFinalize(parkedStepKey, result, event.at, before.parkedOutput)
               const { reduced: committed, status } = await commitTransition(
                 workflow,
                 deps,
@@ -214,6 +211,8 @@ export function createRunDriver(workflow: AnyWorkflow, deps: RunDriverDependenci
                 if (event.kind === "signal") {
                   await emitHook(deps.hooks, deps.logger, "wait:resolved", {
                     runId,
+                    workflowId: run.workflowId,
+                    externalKey: run.externalKey,
                     signal: event.signalName,
                     data: event.data,
                   })
@@ -221,6 +220,8 @@ export function createRunDriver(workflow: AnyWorkflow, deps: RunDriverDependenci
                 if (event.kind === "timeout") {
                   await emitHook(deps.hooks, deps.logger, "wait:timeout", {
                     runId,
+                    workflowId: run.workflowId,
+                    externalKey: run.externalKey,
                     signal: event.signalName,
                     stepId: before.currentStep!,
                   })
@@ -238,29 +239,29 @@ export function createRunDriver(workflow: AnyWorkflow, deps: RunDriverDependenci
 
         case "sleep": {
           const before = machine
+          const { reason, sleepKey, durationMs } = action
           // Never wrapped in try/catch: the engine parks the run by unwinding this call with a private error.
-          await step.sleep(action.sleepKey, milliseconds(action.durationMs))
-          const reduced: Reduced =
-            sleepReason === "sleep"
-              ? await durable<{ readonly at: string }>(
-                  step,
-                  `${action.sleepKey}:resumed`,
-                  async () => ({ at: now() }),
-                  event => reduceSleepCompleted(workflow, before, "sleep", event.at),
-                  async (event, result) => {
-                    const { reduced: committed, status } = await commitTransition(
-                      workflow,
-                      deps,
-                      runId,
-                      result,
-                      before,
-                      event.at
-                    )
-                    if (status === "applied") await fireHooks(deps, runId, run, committed)
-                    return committed
-                  }
-                )
-              : reduceSleepCompleted(workflow, before, sleepReason, "")
+          await step.sleep(sleepKey, milliseconds(durationMs))
+          const reduced: Reduced = before.pendingCompletion
+            ? await durable<{ readonly at: string }>(
+                step,
+                `${sleepKey}:resumed`,
+                async () => ({ at: now() }),
+                event => reduceSleepCompleted(workflow, before, reason, event.at),
+                async (event, result) => {
+                  const { reduced: committed, status } = await commitTransition(
+                    workflow,
+                    deps,
+                    runId,
+                    result,
+                    before,
+                    event.at
+                  )
+                  if (status === "applied") await fireHooks(deps, runId, run, committed)
+                  return committed
+                }
+              )
+            : reduceSleepCompleted(workflow, before, reason, "")
           machine = reduced.machine
           onStepChange(machine.currentStep)
           action = reduced.action

@@ -1,15 +1,17 @@
 import type { RegisteredAppCtx } from "../core/context.js"
-import type { RunStatus } from "../core/types.js"
+import type { PipeRun, RunStatus } from "../core/types.js"
 import type { AnyWorkflowDefinition } from "../core/workflow.js"
 import type {
+  OptionalTriggerWorkflowIds,
   PipeClient,
   RetryOptionsFor,
   RunForWorkflow,
   SignalOptionsFor,
   SignalPayloadFor,
   SignalReceipt,
+  TriggerCallOptions,
   TriggerOptions,
-  TriggerOptionsFor,
+  TriggerStartAtArg,
   WorkflowIdArg,
 } from "../runtime/client.js"
 import { PIPE_HOOK_NAMES, type PipeHookName, type PipeHooks, type PipeHookRegistry } from "../runtime/hooks.js"
@@ -59,20 +61,12 @@ export type TestServerOptions<
   readonly logger?: PipeLogger
 } & PipeServerCtxRequirement<NoInfer<TAppCtx>>
 
-/** What `trigger` takes besides the state, which it takes on its own. */
-export type TestTriggerOptions<TStepId extends string = string> = Omit<TriggerOptions<unknown, TStepId>, "state">
-
-type TestTriggerStateFor<
-  // oxlint-disable-next-line typescript/no-explicit-any
-  TWorkflows extends readonly AnyWorkflowDefinition<any>[],
-  TId extends WorkflowIdArg<TWorkflows>,
-> = TriggerOptionsFor<TWorkflows, TId>["state"]
-
-type TestTriggerOptionsFor<
-  // oxlint-disable-next-line typescript/no-explicit-any
-  TWorkflows extends readonly AnyWorkflowDefinition<any>[],
-  TId extends WorkflowIdArg<TWorkflows>,
-> = Omit<TriggerOptionsFor<TWorkflows, TId>, "state">
+/** Options accepted by `TestPipeServer.trigger` / `runUntilDone` / `runUntilWaiting`. */
+export type TestTriggerOptions<
+  TState = Record<string, unknown>,
+  TStepId extends string = string,
+  TInput = unknown,
+> = TriggerOptions<TState, TStepId, TInput>
 
 /** How a waiting test is answered: with the delivery it waited for, or with why it never came. */
 type WaiterOutcome = { readonly event: HookEvent } | { readonly error: Error }
@@ -86,7 +80,7 @@ interface HookWaiter {
 
 const DEFAULT_RUN_TIMEOUT_MS = 10_000
 const DEFAULT_HOOK_TIMEOUT_MS = 5_000
-const RUN_POLL_MS = 25
+const RUN_POLL_MS = 10
 
 /**
  * A `PipeServer` on an in-memory database, with the waiting a test would otherwise hand-roll: poll a run
@@ -131,13 +125,57 @@ class TestPipeServer<
   }
 
   /** Start a run and resolve with it in its pending state. */
-  async trigger<TId extends WorkflowIdArg<TWorkflows>>(
+  async trigger<
+    TId extends WorkflowIdArg<TWorkflows>,
+    const TStartAt extends TriggerStartAtArg<TWorkflows, TId> = undefined,
+  >(workflowId: TId, options: TriggerCallOptions<TWorkflows, TId, TStartAt>): Promise<RunForWorkflow<TWorkflows, TId>>
+  async trigger<TId extends OptionalTriggerWorkflowIds<TWorkflows>>(
+    workflowId: TId
+  ): Promise<RunForWorkflow<TWorkflows, TId>>
+  async trigger(workflowId: string, options?: TriggerOptions): Promise<PipeRun> {
+    const client = this.client as unknown as PipeClient
+    const result = options === undefined ? await client.trigger(workflowId) : await client.trigger(workflowId, options)
+    return result.run
+  }
+
+  /** Trigger a run and resolve once it reaches a terminal status (`completed`, `failed`, or `canceled`). */
+  async runUntilDone<
+    TId extends WorkflowIdArg<TWorkflows>,
+    const TStartAt extends TriggerStartAtArg<TWorkflows, TId> = undefined,
+  >(
     workflowId: TId,
-    state: TestTriggerStateFor<TWorkflows, TId>,
-    options?: TestTriggerOptionsFor<TWorkflows, TId>
-  ): Promise<RunForWorkflow<TWorkflows, TId>> {
-    const triggerOpts = { state, ...options } as TriggerOptionsFor<TWorkflows, TId>
-    return (await this.client.trigger(workflowId, triggerOpts)).run
+    options: TriggerCallOptions<TWorkflows, TId, TStartAt>,
+    wait?: WaitOptions
+  ): Promise<RunForWorkflow<TWorkflows, TId>>
+  async runUntilDone<TId extends OptionalTriggerWorkflowIds<TWorkflows>>(
+    workflowId: TId,
+    options?: undefined,
+    wait?: WaitOptions
+  ): Promise<RunForWorkflow<TWorkflows, TId>>
+  async runUntilDone(workflowId: string, options?: TriggerOptions, wait?: WaitOptions): Promise<PipeRun> {
+    const client = this.client as unknown as PipeClient
+    const { run } = options === undefined ? await client.trigger(workflowId) : await client.trigger(workflowId, options)
+    return this.waitForEnd(run.id, wait)
+  }
+
+  /** Trigger a run and resolve once it parks in `"waiting"` status. */
+  async runUntilWaiting<
+    TId extends WorkflowIdArg<TWorkflows>,
+    const TStartAt extends TriggerStartAtArg<TWorkflows, TId> = undefined,
+  >(
+    workflowId: TId,
+    options: TriggerCallOptions<TWorkflows, TId, TStartAt>,
+    wait?: WaitOptions
+  ): Promise<RunForWorkflow<TWorkflows, TId>>
+  async runUntilWaiting<TId extends OptionalTriggerWorkflowIds<TWorkflows>>(
+    workflowId: TId,
+    options?: undefined,
+    wait?: WaitOptions
+  ): Promise<RunForWorkflow<TWorkflows, TId>>
+  async runUntilWaiting(workflowId: string, options?: TriggerOptions, wait?: WaitOptions): Promise<PipeRun> {
+    const client = this.client as unknown as PipeClient
+    const { run } = options === undefined ? await client.trigger(workflowId) : await client.trigger(workflowId, options)
+    return this.waitFor(run.id, "waiting", wait)
   }
 
   /** Send a signal, exactly as `PipeClient.signal` does. */
@@ -191,6 +229,13 @@ class TestPipeServer<
   /** Every delivery of one hook so far, oldest first. */
   hooksOf<K extends PipeHookName>(name: K): readonly HookEvent<K>[] {
     return this.#log.filter((event): event is HookEvent<K> => event.hook === name)
+  }
+
+  /** Every recorded lifecycle hook delivery so far, optionally filtered to one hook name. */
+  recordedHooks(): readonly HookEvent[]
+  recordedHooks<K extends PipeHookName>(name: K): readonly HookEvent<K>[]
+  recordedHooks<K extends PipeHookName>(name?: K): readonly HookEvent[] {
+    return name === undefined ? this.#log : this.hooksOf(name)
   }
 
   /**

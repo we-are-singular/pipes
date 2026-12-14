@@ -5,8 +5,9 @@ import { PipeError } from "./errors.js"
 export const PIPE_CONTEXT_BRAND = Symbol.for("pipes/context")
 
 /**
- * Augment via `declare module "@we-are-singular/pipes" { interface PipeRegister { ctx: InferContext<typeof ctx> } }`
- * so `defineStep`, `defineWorkflow`, and `PipeServer` infer application context project-wide without repeating generics.
+ * Augment via `declare module "@we-are-singular/pipes" { interface PipeRegister { ctx: InferContext<typeof ctx>; meta?: WorkflowMeta; stepMeta?: StepMeta } }`
+ * so `defineStep`, `defineWorkflow`, `PipeServer`, and `PipeClient` infer application context and
+ * metadata shapes project-wide without repeating generics.
  */
 // oxlint-disable-next-line typescript/no-empty-interface
 export interface PipeRegister {}
@@ -18,6 +19,24 @@ export interface PipeRegister {}
 export type RegisteredAppCtx = PipeRegister extends { readonly ctx: infer TCtx extends object }
   ? TCtx
   : Record<string, never>
+
+/** Project-wide workflow metadata resolved from `PipeRegister`, defaulting to `Readonly<Record<string, unknown>>`. */
+export type RegisteredWorkflowMeta = PipeRegister extends { readonly meta?: infer TMeta }
+  ? "meta" extends keyof PipeRegister
+    ? Exclude<TMeta, undefined> extends object
+      ? Exclude<TMeta, undefined>
+      : Readonly<Record<string, unknown>>
+    : Readonly<Record<string, unknown>>
+  : Readonly<Record<string, unknown>>
+
+/** Project-wide step metadata resolved from `PipeRegister`, defaulting to `Readonly<Record<string, unknown>>`. */
+export type RegisteredStepMeta = PipeRegister extends { readonly stepMeta?: infer TStepMeta }
+  ? "stepMeta" extends keyof PipeRegister
+    ? Exclude<TStepMeta, undefined> extends object
+      ? Exclude<TStepMeta, undefined>
+      : Readonly<Record<string, unknown>>
+    : Readonly<Record<string, unknown>>
+  : Readonly<Record<string, unknown>>
 
 export interface PipeCtxInfo {
   readonly runId: string

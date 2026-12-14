@@ -31,7 +31,9 @@ export function attemptStatusOf(outcome: DurableStepOutcome): StepFinalize["stat
   switch (outcome.kind) {
     case "directive":
       if (outcome.directive.kind === "wait") return "waiting"
-      return outcome.directive.kind === "sleep" ? "sleeping" : "succeeded"
+      if (outcome.directive.kind === "fail") return "failed"
+      // Cursor-movement and completion directives (including `delayMs > 0`) record `"succeeded"` so `history.last()` sees `{ ok: true, output }`.
+      return "succeeded"
     case "shutdown_yield":
       return "sleeping"
     case "aborted":
@@ -45,9 +47,13 @@ export function attemptErrorOf(outcome: DurableStepOutcome): {
   errorCode: string | null
   errorMessage: string | null
 } {
-  return outcome.kind === "infra_retry" || outcome.kind === "failed"
-    ? { errorCode: outcome.error.code, errorMessage: outcome.error.message }
-    : { errorCode: null, errorMessage: null }
+  if (outcome.kind === "infra_retry" || outcome.kind === "failed") {
+    return { errorCode: outcome.error.code, errorMessage: outcome.error.message }
+  }
+  if (outcome.kind === "directive" && outcome.directive.kind === "fail") {
+    return { errorCode: outcome.directive.code, errorMessage: outcome.directive.message }
+  }
+  return { errorCode: null, errorMessage: null }
 }
 
 /** Build the step ledger finalization record for a completed step execution event. */
@@ -57,7 +63,8 @@ export function finalizeOfStep(stepKey: string, event: StepProduced): StepFinali
     stepKey,
     status: attemptStatusOf(outcome),
     directive: outcome.kind === "directive" ? outcome.directive.kind : null,
-    output: outcome,
+    output: "output" in outcome ? (outcome.output ?? null) : null,
+    outcome,
     metrics: outcome.metrics,
     ...attemptErrorOf(outcome),
     finishedAt: event.at,
@@ -78,16 +85,26 @@ export async function executeStep(params: {
   const { workflow, deps, runId, run, stepKey, before, capture, now } = params
   const definition = workflow.stepMap[before.currentStep!]!
   // Draining: no user code starts. The reducer parks the run and the next claim resumes at execEpoch + 1.
-  if (deps.isShuttingDown()) return { at: now(), outcome: { kind: "shutdown_yield", metrics: null } }
+  if (deps.isShuttingDown()) {
+    return {
+      at: now(),
+      outcome: {
+        kind: "shutdown_yield",
+        phase: before.resumePhase,
+        ...(before.activeInput !== undefined ? { input: before.activeInput } : {}),
+        metrics: null,
+      },
+    }
+  }
 
   // Crash recovery: a previous incarnation of this step key committed an outcome, but the engine
-  // never memoized it. Reuse that outcome rather than running side-effecting user code again.
-  const prior = await retryStoreOp(deps.logger, runId, "getStepAttempt", () =>
-    deps.store.getStepAttempt(runId, stepKey)
+  // never memoized it. Reuse the internal `pipes_step_attempts.outcome` rather than running side-effecting user code again.
+  const prior = await retryStoreOp(deps.logger, runId, "getStepOutcome", () =>
+    deps.store.getStepOutcome(runId, stepKey)
   )
-  if (prior && prior.status !== "running") {
+  if (prior && prior.status !== "running" && prior.outcome !== null) {
     capture.adopted = true
-    return { at: prior.finishedAt ?? now(), outcome: prior.output as DurableStepOutcome }
+    return { at: prior.finishedAt ?? now(), outcome: prior.outcome }
   }
 
   // Register before `beginStep` so cancels arriving during the store write are observed immediately.
@@ -95,7 +112,17 @@ export async function executeStep(params: {
   const earlyAbort = (): StepProduced | null => {
     if (!runSignal.aborted) return null
     const reason = deps.aborts.reason(runId)
-    if (reason === "shutdown") return { at: now(), outcome: { kind: "shutdown_yield", metrics: null } }
+    if (reason === "shutdown") {
+      return {
+        at: now(),
+        outcome: {
+          kind: "shutdown_yield",
+          phase: before.resumePhase,
+          ...(before.activeInput !== undefined ? { input: before.activeInput } : {}),
+          metrics: null,
+        },
+      }
+    }
     if (reason === "lease_lost") return { at: now(), outcome: { kind: "aborted", reason: "lease_lost", metrics: null } }
     return { at: now(), outcome: ABANDONED }
   }
@@ -111,6 +138,7 @@ export async function executeStep(params: {
       attempt: before.attempt,
       infraAttempt: before.infraAttempt,
       waitEpoch: before.waitEpoch,
+      input: before.activeInput,
       expectedSeq: before.transitionSeq,
       stepVisits: before.stepVisits,
       startedAt,
@@ -124,7 +152,7 @@ export async function executeStep(params: {
   if (before.transitionSeq === 0) {
     await emitHook(deps.hooks, deps.logger, "workflow:start", runEventOfMachine(runId, run, before))
   }
-  await emitHook(deps.hooks, deps.logger, "step:before", stepEventOf(runId, stepKey, before))
+  await emitHook(deps.hooks, deps.logger, "step:before", stepEventOf(runId, run, stepKey, before))
 
   const stepLogger = createStepLogger(deps.logger, {
     workflowId: workflow.id,
@@ -171,6 +199,9 @@ export async function executeStep(params: {
           infraAttempt: before.infraAttempt,
           abortReason: abortReason(),
           metrics: null,
+          phase: before.resumePhase,
+          input: before.activeInput,
+          output: before.resumePhase === "pipe" ? before.parkedOutput : undefined,
         })
       }
     }
@@ -184,6 +215,7 @@ export async function executeStep(params: {
       logger: stepLogger,
       signal,
       getAbortReason: abortReason,
+      inputAlreadyValidated: before.activeInputValidated,
     })
     return { at: now(), outcome }
   } finally {

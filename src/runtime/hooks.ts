@@ -22,6 +22,8 @@ export function runEventOf(record: RunRecord): RunEvent {
     status: record.status,
     currentStep: record.currentStep,
     state: record.state,
+    input: record.input,
+    output: record.output,
     waiting: record.waiting,
     error: record.error,
     metrics: record.metrics,
@@ -33,18 +35,49 @@ export function runEventOf(record: RunRecord): RunEvent {
 
 /**
  * A transition about to be committed. Shaped like a `TransitionRecord` minus its database id, which is
- * assigned by the store after the hook has run.
+ * assigned by the store after the hook has run, plus workflow routing metadata.
  */
-export type TransitionEvent = Omit<TransitionRecord, "id">
+export type TransitionEvent = Omit<TransitionRecord, "id"> & {
+  readonly workflowId: string
+  readonly externalKey: string | null
+}
 
 /** Identifies one step attempt. */
 export interface StepEvent {
   readonly runId: string
+  readonly workflowId: string
+  readonly externalKey: string | null
   readonly stepId: string
   readonly stepKey: string
   readonly visit: number
   readonly attempt: number
   readonly infraAttempt: number
+}
+
+/** Payload emitted when a run parks on `waitFor(...)`. */
+export interface WaitParkedEvent {
+  readonly runId: string
+  readonly workflowId: string
+  readonly externalKey: string | null
+  readonly waiting: WaitInfo
+}
+
+/** Payload emitted when a parked wait resolves with a signal. */
+export interface WaitResolvedEvent {
+  readonly runId: string
+  readonly workflowId: string
+  readonly externalKey: string | null
+  readonly signal: string
+  readonly data: unknown
+}
+
+/** Payload emitted when a parked wait times out. */
+export interface WaitTimeoutEvent {
+  readonly runId: string
+  readonly workflowId: string
+  readonly externalKey: string | null
+  readonly signal: string
+  readonly stepId: string
 }
 
 /**
@@ -76,9 +109,9 @@ export interface PipeHooks {
   "step:after": HookHandler<[event: StepEvent & { readonly outcome: DurableStepOutcome }]>
   "step:error": HookHandler<[event: StepEvent & { readonly error: RunError }]>
   "step:transition": HookHandler<[event: TransitionEvent]>
-  "wait:parked": HookHandler<[event: { readonly runId: string; readonly waiting: WaitInfo }]>
-  "wait:resolved": HookHandler<[event: { readonly runId: string; readonly signal: string; readonly data: unknown }]>
-  "wait:timeout": HookHandler<[event: { readonly runId: string; readonly signal: string; readonly stepId: string }]>
+  "wait:parked": HookHandler<[event: WaitParkedEvent]>
+  "wait:resolved": HookHandler<[event: WaitResolvedEvent]>
+  "wait:timeout": HookHandler<[event: WaitTimeoutEvent]>
 }
 
 export type PipeHookName = HookKeys<PipeHooks>

@@ -1,6 +1,6 @@
-import type { RunError, RunStatus, StepAttemptRecord, TransitionRecord } from "../../core/types.js"
+import type { DurableStepOutcome, RunError, RunStatus, StepAttemptRecord, TransitionRecord } from "../../core/types.js"
 import type { KeysetRow } from "../pagination.js"
-import type { RunRecord, SignalEnvelope, SignalStatus } from "../store.js"
+import type { RunRecord, SignalEnvelope, SignalStatus, StepOutcomeRecord } from "../store.js"
 import type { StoreDialect } from "./schema.js"
 
 /** How a store dialect returns JSON columns: raw JSON text (SQLite) or already-parsed values (PostgreSQL `jsonb`). */
@@ -11,12 +11,15 @@ export type RawTimestamp = string | Date
 
 /** Canonical `SELECT` column list for `pipes_runs` (excludes internal-only `namespace_id` and `idempotency_key`). */
 export const RUN_COLUMNS = `"run_id", "workflow_id", "workflow_version", "external_key", "retried_from_run_id",
-  "entity_key", "idempotency_hash", "status", "current_step", "state", "waiting", "error", "metrics",
+  "entity_key", "idempotency_hash", "status", "current_step", "state", "input", "output", "waiting", "error", "metrics",
   "step_visits", "total_transitions", "transition_seq", "created_at", "updated_at", "started_at", "finished_at"`
 
-/** Canonical `SELECT` column list for `pipes_step_attempts`. */
+/** Canonical `SELECT` column list for `pipes_step_attempts` (excludes internal crash-adoption `outcome`). */
 export const STEP_COLUMNS = `"id", "run_id", "step_id", "step_key", "visit", "attempt", "infra_attempt", "wait_epoch",
-  "status", "directive", "output", "metrics", "error_code", "error_message", "started_at", "finished_at", "created_at"`
+  "status", "directive", "input", "output", "metrics", "error_code", "error_message", "started_at", "finished_at", "created_at"`
+
+/** Internal `SELECT` column list for crash-recovery adoption of `pipes_step_attempts.outcome`. */
+export const STEP_OUTCOME_COLUMNS = `"status", "outcome", "finished_at"`
 
 /** Canonical `SELECT` and `INSERT` column list for `pipes_transitions` (after `"namespace_id"`). */
 export const TRANSITION_COLUMNS = `"id", "run_id", "seq", "step_key", "from_step", "to_step", "from_status", "to_status",
@@ -37,6 +40,8 @@ export interface RawRunRow {
   readonly status: RunStatus
   readonly current_step: string | null
   readonly state: unknown
+  readonly input: unknown
+  readonly output: unknown
   readonly waiting: unknown
   readonly error: unknown
   readonly metrics: unknown
@@ -60,6 +65,7 @@ export interface RawStepRow {
   readonly wait_epoch: number
   readonly status: StepAttemptRecord["status"]
   readonly directive: StepAttemptRecord["directive"]
+  readonly input: unknown
   readonly output: unknown
   readonly metrics: unknown
   readonly error_code: string | null
@@ -67,6 +73,12 @@ export interface RawStepRow {
   readonly started_at: RawTimestamp
   readonly finished_at: RawTimestamp | null
   readonly created_at: RawTimestamp
+}
+
+export interface RawStepOutcomeRow {
+  readonly status: StepAttemptRecord["status"]
+  readonly outcome: unknown
+  readonly finished_at: RawTimestamp | null
 }
 
 export interface RawTransitionRow {
@@ -128,6 +140,8 @@ export function mapRun(raw: RawRunRow, json: JsonEncoding): RunRecord {
     status: raw.status,
     currentStep: raw.current_step,
     state: asJsonValue(raw.state, json) as Record<string, unknown>,
+    input: asJsonValue(raw.input, json),
+    output: asJsonValue(raw.output, json),
     waiting: asJsonValue(raw.waiting, json) as RunRecord["waiting"],
     error: asJsonValue(raw.error, json) as RunError | null,
     metrics: asJsonValue(raw.metrics, json) as RunRecord["metrics"],
@@ -153,11 +167,20 @@ export function mapStep(raw: RawStepRow, json: JsonEncoding): StepAttemptRecord 
     waitEpoch: raw.wait_epoch,
     status: raw.status,
     directive: raw.directive,
+    input: asJsonValue(raw.input, json),
     output: asJsonValue(raw.output, json),
     metrics: asJsonValue(raw.metrics, json) as StepAttemptRecord["metrics"],
     errorCode: raw.error_code,
     errorMessage: raw.error_message,
     startedAt: asIsoString(raw.started_at),
+    finishedAt: asIsoString(raw.finished_at),
+  }
+}
+
+export function mapStepOutcome(raw: RawStepOutcomeRow, json: JsonEncoding): StepOutcomeRecord {
+  return {
+    status: raw.status,
+    outcome: asJsonValue(raw.outcome, json) as DurableStepOutcome | null,
     finishedAt: asIsoString(raw.finished_at),
   }
 }

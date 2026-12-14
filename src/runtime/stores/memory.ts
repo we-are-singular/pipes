@@ -1,11 +1,12 @@
 import { createEmptyRunMetrics } from "../../core/reducer.js"
-import type { PipeRun, RunError, StepAttemptRecord, TransitionRecord } from "../../core/types.js"
+import type { DurableStepOutcome, PipeRun, RunError, StepAttemptRecord, TransitionRecord } from "../../core/types.js"
 import { DEFAULT_NAMESPACE } from "../database.js"
 import { createId } from "../id.js"
 import { isAfterKeyset, isBeforeKeyset, type Page, type PageRequest } from "../pagination.js"
 import {
   duplicateExternalKey,
   emptyRunCounts,
+  externalKeyConflict,
   isTerminalRun,
   runFinished,
   runNotFound,
@@ -15,6 +16,7 @@ import {
   type CreateRunOptions,
   type EnqueueSignalResult,
   type EntityLockGrant,
+  type LastStepInputResult,
   type ListRunsFilter,
   type NewRun,
   type NewSignal,
@@ -24,7 +26,9 @@ import {
   type SignalEnvelope,
   type SignalStatus,
   type StepFinalize,
+  type StepOutcomeRecord,
   type StepStart,
+  type UniqueExternalKeyMode,
   type WorkflowRunCounts,
 } from "../store.js"
 import {
@@ -40,7 +44,10 @@ type Mutable<T> = { -readonly [K in keyof T]: T[K] }
 
 type StoredRun = Mutable<RunRecord>
 
-type StoredStep = Mutable<StepAttemptRecord> & { readonly createdAt: string }
+type StoredStep = Mutable<StepAttemptRecord> & {
+  outcome: DurableStepOutcome | null
+  readonly createdAt: string
+}
 
 interface StoredSignal {
   readonly id: string
@@ -67,11 +74,16 @@ interface StoredLock {
 
 export interface MemoryPipeStoreOptions {
   readonly namespace?: string
-  readonly uniqueExternalKey?: boolean
+  readonly uniqueExternalKey?: UniqueExternalKeyMode
 }
 
 function clone<T>(value: T): T {
   return structuredClone(value)
+}
+
+function toStepAttemptRecord(step: StoredStep): StepAttemptRecord {
+  const { createdAt: _createdAt, outcome: _outcome, ...record } = step
+  return clone(record)
 }
 
 function compareOldestFirst(a: { readonly createdAt: string; readonly id: string }, b: typeof a): number {
@@ -99,7 +111,7 @@ function toEnvelope(signal: StoredSignal): SignalEnvelope {
  */
 export class MemoryPipeStore implements PipeStore {
   readonly namespace: string
-  readonly #uniqueExternalKey: boolean
+  readonly #uniqueExternalKey: UniqueExternalKeyMode
   readonly #runs = new Map<string, StoredRun>()
   readonly #idempotencyKeys = new Map<string, string | null>()
   readonly #steps = new Map<string, StoredStep[]>()
@@ -127,12 +139,23 @@ export class MemoryPipeStore implements PipeStore {
       if (existingByKey) return clone(existingByKey)
     }
     if (
-      this.#uniqueExternalKey &&
+      this.#uniqueExternalKey === true &&
       run.externalKey !== null &&
       run.retriedFromRunId === null &&
-      [...this.#runs.values()].some(r => r.workflowId === run.workflowId && r.externalKey === run.externalKey)
+      [...this.#runs.values()].some(
+        r => r.workflowId === run.workflowId && r.externalKey === run.externalKey && r.retriedFromRunId === null
+      )
     ) {
       duplicateExternalKey(run)
+    }
+    if (
+      this.#uniqueExternalKey === "active" &&
+      run.externalKey !== null &&
+      [...this.#runs.values()].some(
+        r => r.workflowId === run.workflowId && r.externalKey === run.externalKey && !isTerminalRun(r.status)
+      )
+    ) {
+      externalKeyConflict(run)
     }
 
     const record: StoredRun = {
@@ -146,6 +169,8 @@ export class MemoryPipeStore implements PipeStore {
       status: "pending",
       currentStep: run.startStep,
       state: clone(run.state),
+      input: run.input === undefined ? null : clone(run.input),
+      output: null,
       waiting: null,
       error: null,
       metrics: createEmptyRunMetrics(),
@@ -232,6 +257,7 @@ export class MemoryPipeStore implements PipeStore {
     const run = this.#runs.get(runId)
     if (!run || isTerminalRun(run.status) || run.transitionSeq > start.expectedSeq) return false
 
+    const stepInput = start.input === undefined ? null : clone(start.input)
     const rows = this.#steps.get(runId)!
     const existing = rows.find(s => s.stepKey === start.stepKey)
     if (existing) {
@@ -242,7 +268,9 @@ export class MemoryPipeStore implements PipeStore {
       existing.waitEpoch = start.waitEpoch
       existing.status = "running"
       existing.directive = null
+      existing.input = stepInput
       existing.output = null
+      existing.outcome = null
       existing.metrics = null
       existing.errorCode = null
       existing.errorMessage = null
@@ -260,7 +288,9 @@ export class MemoryPipeStore implements PipeStore {
         waitEpoch: start.waitEpoch,
         status: "running",
         directive: null,
+        input: stepInput,
         output: null,
+        outcome: null,
         metrics: null,
         errorCode: null,
         errorMessage: null,
@@ -296,12 +326,19 @@ export class MemoryPipeStore implements PipeStore {
       totalTransitions: params.run.totalTransitions,
       stepVisits: clone(params.run.stepVisits),
     }
+    const finalOutput =
+      params.run.status === "completed" ? (params.finalOutput === undefined ? null : clone(params.finalOutput)) : null
     const finalize = params.finalize
-      ? { ...params.finalize, output: clone(params.finalize.output), metrics: clone(params.finalize.metrics) }
+      ? {
+          ...params.finalize,
+          output: params.finalize.output === undefined ? null : clone(params.finalize.output),
+          outcome: params.finalize.outcome === undefined ? null : clone(params.finalize.outcome),
+          metrics: clone(params.finalize.metrics),
+        }
       : undefined
 
     this.#transitions.get(params.runId)!.push(transition)
-    this.#applyProjection(run, projection, params.updatedAt, params.finishedAt)
+    this.#applyProjection(run, projection, finalOutput, params.updatedAt, params.finishedAt)
     run.transitionSeq = params.seq
     if (finalize) this.#finalizeStep(params.runId, finalize)
     if (isTerminalRun(params.run.status)) {
@@ -316,7 +353,8 @@ export class MemoryPipeStore implements PipeStore {
     if (!run || isTerminalRun(run.status) || run.transitionSeq > expectedSeq) return false
     const clonedFinalize: StepFinalize = {
       ...finalize,
-      output: clone(finalize.output),
+      output: finalize.output === undefined ? null : clone(finalize.output),
+      outcome: finalize.outcome === undefined ? null : clone(finalize.outcome),
       metrics: clone(finalize.metrics),
     }
     this.#finalizeStep(runId, clonedFinalize)
@@ -368,7 +406,21 @@ export class MemoryPipeStore implements PipeStore {
 
   async getStepAttempt(runId: string, stepKey: string): Promise<StepAttemptRecord | null> {
     const step = (this.#steps.get(runId) ?? []).find(s => s.stepKey === stepKey)
-    return step ? clone(step) : null
+    return step ? toStepAttemptRecord(step) : null
+  }
+
+  async getStepOutcome(runId: string, stepKey: string): Promise<StepOutcomeRecord | null> {
+    const step = (this.#steps.get(runId) ?? []).find(s => s.stepKey === stepKey)
+    if (!step) return null
+    return { status: step.status, outcome: clone(step.outcome), finishedAt: step.finishedAt }
+  }
+
+  async getLastStepInput(runId: string, stepId: string): Promise<LastStepInputResult> {
+    const latest = (this.#steps.get(runId) ?? [])
+      .filter(s => s.stepId === stepId)
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt) || b.id.localeCompare(a.id))[0]
+    if (!latest) return { found: false, input: undefined }
+    return { found: true, input: clone(latest.input) }
   }
 
   async listSteps(runId: string, params?: PageRequest): Promise<Page<StepAttemptRecord>> {
@@ -376,7 +428,7 @@ export class MemoryPipeStore implements PipeStore {
     const rows = (this.#steps.get(runId) ?? [])
       .filter(s => cursor === null || isAfterKeyset(s, cursor))
       .sort(compareOldestFirst)
-    return buildKeysetPage(rows, limit, row => row, clone)
+    return buildKeysetPage(rows, limit, row => row, toStepAttemptRecord)
   }
 
   async listHistory(runId: string, params?: PageRequest): Promise<Page<TransitionRecord>> {
@@ -560,10 +612,17 @@ export class MemoryPipeStore implements PipeStore {
     )
   }
 
-  #applyProjection(run: StoredRun, projection: RunProjection, updatedAt: string, finishedAt: string | null): void {
+  #applyProjection(
+    run: StoredRun,
+    projection: RunProjection,
+    finalOutput: unknown,
+    updatedAt: string,
+    finishedAt: string | null
+  ): void {
     run.status = projection.status
     run.currentStep = projection.currentStep
     run.state = projection.state
+    run.output = projection.status === "completed" ? finalOutput : null
     run.waiting = projection.waiting
     run.error = projection.error
     run.metrics = projection.metrics
@@ -578,7 +637,8 @@ export class MemoryPipeStore implements PipeStore {
     if (!step) return
     step.status = finalize.status
     step.directive = finalize.directive
-    step.output = finalize.output
+    step.output = finalize.output === undefined ? null : finalize.output
+    step.outcome = finalize.outcome ?? null
     step.metrics = finalize.metrics
     step.errorCode = finalize.errorCode
     step.errorMessage = finalize.errorMessage

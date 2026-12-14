@@ -5,7 +5,7 @@ import type { Notice } from "postgres"
 import { PipeError } from "../../core/errors.js"
 import { controlChannel } from "../control-bus.js"
 import type { ResolvedDatabaseConfig } from "../database.js"
-import type { PipeStore } from "../store.js"
+import type { PipeStore, UniqueExternalKeyMode } from "../store.js"
 import { MemoryPipeStore } from "../stores/memory.js"
 import { SqlitePipeStore } from "../stores/sqlite.js"
 
@@ -15,7 +15,7 @@ const POOL_END_TIMEOUT_SECONDS = 5
 const FAILED_OPEN_END_TIMEOUT_SECONDS = 0
 
 export interface PipeConnectionOptions {
-  readonly uniqueExternalKey: boolean
+  readonly uniqueExternalKey: UniqueExternalKeyMode
   readonly logger: LoggerClass
 }
 

@@ -7,6 +7,7 @@ import type { Page, PageRequest } from "../pagination.js"
 import {
   ACTIVE_RUN_STATUSES_SQL,
   duplicateExternalKey,
+  externalKeyConflict,
   isTerminalRun,
   toPipeRun,
   type CommitResult,
@@ -14,6 +15,7 @@ import {
   type CreateRunOptions,
   type EnqueueSignalResult,
   type EntityLockGrant,
+  type LastStepInputResult,
   type ListRunsFilter,
   type NewRun,
   type NewSignal,
@@ -22,28 +24,43 @@ import {
   type RunRecord,
   type SignalEnvelope,
   type StepFinalize,
+  type StepOutcomeRecord,
   type StepStart,
+  type UniqueExternalKeyMode,
   type WorkflowRunCounts,
 } from "../store.js"
 import {
   RUN_COLUMNS,
   SIGNAL_COLUMNS,
   STEP_COLUMNS,
+  STEP_OUTCOME_COLUMNS,
   TRANSITION_COLUMNS,
+  asJsonValue,
   mapRun,
   mapSignal,
   mapStep,
+  mapStepOutcome,
   mapTransition,
   runCursor,
   stepCursor,
   type RawRunRow,
   type RawSignalRow,
+  type RawStepOutcomeRow,
   type RawStepRow,
   type RawTransitionRow,
 } from "./mapping.js"
-import { MIGRATIONS_TABLE, createUniqueExternalKeySql, pipesMigrations, type StoreDialect } from "./schema.js"
+import {
+  MIGRATIONS_TABLE,
+  UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX,
+  UNIQUE_EXTERNAL_KEY_INDEX,
+  createUniqueActiveExternalKeySql,
+  createUniqueExternalKeySql,
+  pipesMigrations,
+  type StoreDialect,
+} from "./schema.js"
 import {
   ANY_SEQUENCE,
+  activeExternalKeyIndexConflict,
   aggregateRunStatusCounts,
   buildKeysetPage,
   buildSeqPage,
@@ -85,7 +102,7 @@ function stringify(value: unknown): string | null {
 
 export interface SqlitePipeStoreOptions {
   readonly namespace?: string
-  readonly uniqueExternalKey?: boolean
+  readonly uniqueExternalKey?: UniqueExternalKeyMode
 }
 
 /**
@@ -94,7 +111,7 @@ export interface SqlitePipeStoreOptions {
  */
 export class SqlitePipeStore implements PipeStore {
   readonly namespace: string
-  readonly #uniqueExternalKey: boolean
+  readonly #uniqueExternalKey: UniqueExternalKeyMode
   readonly #db: DatabaseSync
   readonly #statements = new Map<string, StatementSync>()
 
@@ -118,12 +135,19 @@ export class SqlitePipeStore implements PipeStore {
         for (const sql of statements) this.#db.exec(sql)
         this.#execute(`INSERT INTO "${MIGRATIONS_TABLE}" ("version") VALUES (?)`, version)
       })
-      // Additive only: enabling uniqueExternalKey creates the index, while default false never drops an existing one.
-      if (this.#uniqueExternalKey) {
+      // Additive only: enabling uniqueExternalKey creates the requested index, while default false never drops existing indexes.
+      if (this.#uniqueExternalKey === true) {
         try {
           this.#db.exec(createUniqueExternalKeySql(DIALECT))
         } catch (error) {
           if (classifyUniqueViolation(error) === "run_external_key") duplicateExternalKeyIndexConflict()
+          throw error
+        }
+      } else if (this.#uniqueExternalKey === "active") {
+        try {
+          this.#db.exec(createUniqueActiveExternalKeySql(DIALECT))
+        } catch (error) {
+          if (classifyUniqueViolation(error) === "run_external_key") activeExternalKeyIndexConflict()
           throw error
         }
       }
@@ -157,7 +181,7 @@ export class SqlitePipeStore implements PipeStore {
 
         this.#execute(
           `INSERT INTO "pipes_runs" ("namespace_id", "idempotency_key", ${RUN_COLUMNS})
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, ?, ?, 0, 0, ?, ?, NULL, NULL)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, NULL, NULL, ?, ?, 0, 0, ?, ?, NULL, NULL)`,
           this.namespace,
           run.idempotencyKey,
           run.runId,
@@ -169,6 +193,7 @@ export class SqlitePipeStore implements PipeStore {
           run.idempotencyHash ?? null,
           run.startStep,
           stringify(run.state),
+          stringify(run.input),
           stringify(createEmptyRunMetrics()),
           stringify({ [run.startStep]: 1 }),
           options.createdAt,
@@ -187,7 +212,7 @@ export class SqlitePipeStore implements PipeStore {
         return mapRun(this.#firstRow<RawRunRow>(SELECT_RUN, this.namespace, run.runId)!, JSON_ENCODING)
       })
     } catch (error) {
-      if (classifyUniqueViolation(error) === "run_external_key") duplicateExternalKey(run)
+      if (classifyUniqueViolation(error) === "run_external_key") this.#throwExternalKeyViolation(run)
       throw error
     }
   }
@@ -249,13 +274,13 @@ export class SqlitePipeStore implements PipeStore {
       // finished (crash), in which case its ledger row is reset; `id` and `created_at` are kept.
       this.#execute(
         `INSERT INTO "pipes_step_attempts" ("namespace_id", "run_id", "step_key", "id", "step_id", "visit", "attempt",
-          "infra_attempt", "wait_epoch", "status", "started_at", "created_at")
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)
+          "infra_attempt", "wait_epoch", "status", "input", "started_at", "created_at")
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)
          ON CONFLICT ("namespace_id", "run_id", "step_key") DO UPDATE SET
           "step_id" = excluded."step_id", "visit" = excluded."visit", "attempt" = excluded."attempt",
           "infra_attempt" = excluded."infra_attempt", "wait_epoch" = excluded."wait_epoch", "status" = 'running',
-          "directive" = NULL, "output" = NULL, "metrics" = NULL, "error_code" = NULL, "error_message" = NULL,
-          "started_at" = excluded."started_at", "finished_at" = NULL`,
+          "directive" = NULL, "input" = excluded."input", "output" = NULL, "outcome" = NULL, "metrics" = NULL,
+          "error_code" = NULL, "error_message" = NULL, "started_at" = excluded."started_at", "finished_at" = NULL`,
         this.namespace,
         runId,
         start.stepKey,
@@ -265,6 +290,7 @@ export class SqlitePipeStore implements PipeStore {
         start.attempt,
         start.infraAttempt,
         start.waitEpoch,
+        stringify(start.input),
         start.startedAt,
         start.startedAt
       )
@@ -308,7 +334,9 @@ export class SqlitePipeStore implements PipeStore {
         stringify(t.metrics),
         t.createdAt
       )
-      this.#project(params.runId, params.seq, params.run, params.updatedAt, params.finishedAt)
+      const finalOutput =
+        params.run.status === "completed" ? (params.finalOutput === undefined ? null : params.finalOutput) : null
+      this.#project(params.runId, params.seq, params.run, finalOutput, params.updatedAt, params.finishedAt)
       if (params.finalize) this.#finalize(params.runId, params.finalize)
       if (isTerminalRun(params.run.status)) this.#terminate(params.runId)
       return "applied"
@@ -396,6 +424,30 @@ export class SqlitePipeStore implements PipeStore {
       stepKey
     )
     return row ? mapStep(row, JSON_ENCODING) : null
+  }
+
+  async getStepOutcome(runId: string, stepKey: string): Promise<StepOutcomeRecord | null> {
+    const row = this.#firstRow<RawStepOutcomeRow>(
+      `SELECT ${STEP_OUTCOME_COLUMNS} FROM "pipes_step_attempts"
+       WHERE "namespace_id" = ? AND "run_id" = ? AND "step_key" = ?`,
+      this.namespace,
+      runId,
+      stepKey
+    )
+    return row ? mapStepOutcome(row, JSON_ENCODING) : null
+  }
+
+  async getLastStepInput(runId: string, stepId: string): Promise<LastStepInputResult> {
+    const row = this.#firstRow<{ readonly input: unknown }>(
+      `SELECT "input" FROM "pipes_step_attempts"
+       WHERE "namespace_id" = ? AND "run_id" = ? AND "step_id" = ?
+       ORDER BY "started_at" DESC, "id" DESC LIMIT 1`,
+      this.namespace,
+      runId,
+      stepId
+    )
+    if (!row) return { found: false, input: undefined }
+    return { found: true, input: asJsonValue(row.input, JSON_ENCODING) }
   }
 
   async listSteps(runId: string, params?: PageRequest): Promise<Page<StepAttemptRecord>> {
@@ -680,14 +732,22 @@ export class SqlitePipeStore implements PipeStore {
     return evaluateFence(run, expectedSeq)
   }
 
-  #project(runId: string, seq: number, projection: RunProjection, updatedAt: string, finishedAt: string | null): void {
+  #project(
+    runId: string,
+    seq: number,
+    projection: RunProjection,
+    finalOutput: unknown,
+    updatedAt: string,
+    finishedAt: string | null
+  ): void {
     this.#execute(
-      `UPDATE "pipes_runs" SET "status" = ?, "current_step" = ?, "state" = ?, "waiting" = ?, "error" = ?,
+      `UPDATE "pipes_runs" SET "status" = ?, "current_step" = ?, "state" = ?, "output" = ?, "waiting" = ?, "error" = ?,
         "metrics" = ?, "step_visits" = ?, "total_transitions" = ?, "transition_seq" = ?, "updated_at" = ?, "finished_at" = ?
        WHERE "namespace_id" = ? AND "run_id" = ?`,
       projection.status,
       projection.currentStep,
       stringify(projection.state),
+      projection.status === "completed" ? stringify(finalOutput) : null,
       stringify(projection.waiting),
       stringify(projection.error),
       stringify(projection.metrics),
@@ -703,11 +763,13 @@ export class SqlitePipeStore implements PipeStore {
 
   #finalize(runId: string, finalize: StepFinalize): void {
     this.#execute(
-      `UPDATE "pipes_step_attempts" SET "status" = ?, "directive" = ?, "output" = ?, "metrics" = ?, "error_code" = ?,
-        "error_message" = ?, "finished_at" = ? WHERE "namespace_id" = ? AND "run_id" = ? AND "step_key" = ?`,
+      `UPDATE "pipes_step_attempts" SET "status" = ?, "directive" = ?, "output" = ?, "outcome" = ?, "metrics" = ?,
+        "error_code" = ?, "error_message" = ?, "finished_at" = ?
+       WHERE "namespace_id" = ? AND "run_id" = ? AND "step_key" = ?`,
       finalize.status,
       finalize.directive,
       stringify(finalize.output),
+      stringify(finalize.outcome),
       stringify(finalize.metrics),
       finalize.errorCode,
       finalize.errorMessage,
@@ -716,6 +778,23 @@ export class SqlitePipeStore implements PipeStore {
       runId,
       finalize.stepKey
     )
+  }
+
+  /** Map SQLite's column-only unique error on `pipes_runs.external_key` to the active vs global conflict code. */
+  #throwExternalKeyViolation(run: NewRun): never {
+    if (this.#uniqueExternalKey === "active") externalKeyConflict(run)
+    if (this.#uniqueExternalKey === true) duplicateExternalKey(run)
+    // When opened with default `false` against a database carrying a previously created additive index,
+    // inspect which index is installed so conflict codes match PostgreSQL.
+    const indexes = this.#allRows<{ readonly name: string }>(
+      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'index' AND "tbl_name" = 'pipes_runs' AND "name" IN (?, ?)`,
+      UNIQUE_EXTERNAL_KEY_INDEX,
+      UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX
+    ).map(row => row.name)
+    if (indexes.includes(UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX) && !indexes.includes(UNIQUE_EXTERNAL_KEY_INDEX)) {
+      externalKeyConflict(run)
+    }
+    duplicateExternalKey(run)
   }
 
   /** Terminal bookkeeping: expire buffered signals and drop the entity lock in the same transaction. */

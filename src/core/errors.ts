@@ -1,6 +1,39 @@
 /** Cross-bundle brand identifying a NonRetriableError even across duplicate module instances. */
 const NON_RETRIABLE_BRAND = Symbol.for("pipes/non-retriable")
 
+/**
+ * Well-known error codes emitted by `pipes` core, runtime, and HTTP layers (extensible with custom codes).
+ *
+ * Notable domain/API codes:
+ * - `definition_error`: invalid step or workflow definition
+ * - `invalid_directive`: invalid directive return value, delayMs, timeoutMs, or target step
+ * - `step_input_missing`: required step input was `undefined` (HTTP `400` or terminal step failure)
+ * - `step_input_invalid`: step input failed schema validation or JSON serializability (HTTP `400` or terminal step failure)
+ * - `step_output_invalid`: step output failed schema validation or JSON serializability
+ * - `step_failed`: default code for `fail(message)` directives
+ * - `external_key_conflict`: overlapping or duplicate `externalKey` under `uniqueExternalKey` (HTTP `409`)
+ * - `idempotency_conflict`: reused idempotency key with a different payload (HTTP `409`)
+ */
+export type PipeErrorCode =
+  | "definition_error"
+  | "invalid_directive"
+  | "state_validation_failed"
+  | "state_not_serializable"
+  | "step_input_missing"
+  | "step_input_invalid"
+  | "step_output_invalid"
+  | "step_failed"
+  | "step_timeout"
+  | "uncaught_error"
+  | "non_retriable"
+  | "attempts_exhausted"
+  | "cycle_limit_exceeded"
+  | "wait_timeout"
+  | "external_key_conflict"
+  | "idempotency_conflict"
+  | "invalid_run_input"
+  | (string & {})
+
 /** Base error class for domain, definition, and API errors thrown by `pipes`. */
 export class PipeError extends Error {
   readonly code: string
@@ -10,7 +43,7 @@ export class PipeError extends Error {
   constructor(
     message: string,
     options: {
-      readonly code: string
+      readonly code: PipeErrorCode
       readonly status?: number
       readonly details?: unknown
       readonly cause?: unknown
@@ -34,12 +67,18 @@ export class NonRetriableError extends PipeError {
   constructor(
     message: string,
     options: {
-      readonly code?: string
+      readonly code?: PipeErrorCode
+      readonly status?: number
       readonly details?: unknown
       readonly cause?: unknown
     } = {}
   ) {
-    super(message, { code: options.code ?? "non_retriable", details: options.details, cause: options.cause })
+    super(message, {
+      code: options.code ?? "non_retriable",
+      status: options.status,
+      details: options.details,
+      cause: options.cause,
+    })
   }
 }
 

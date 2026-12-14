@@ -198,7 +198,7 @@ export function buildHttpPipeClient<TSource = readonly AnyWorkflowDefinition<any
       return (await getWorkflow(workflowId)).counts
     },
 
-    async trigger(workflowId, trigger: TriggerOptions): Promise<TriggerResult> {
+    async trigger(workflowId: string, trigger: TriggerOptions = {}): Promise<TriggerResult> {
       const { idempotencyKey = null, ...body } = trigger
       const {
         status,

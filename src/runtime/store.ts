@@ -2,6 +2,7 @@ import type { MachineTransitionEvent } from "../core/reducer.js"
 import {
   ACTIVE_RUN_STATUSES,
   TERMINAL_RUN_STATUSES,
+  type DurableStepOutcome,
   type PipeRun,
   type RunError,
   type RunStatus,
@@ -33,11 +34,23 @@ export function isRunStatus(value: unknown): value is RunStatus {
   return typeof value === "string" && RUN_STATUSES.includes(value as RunStatus)
 }
 
-/** The three failures every store reports the same way. */
+/** Policy controlling `(workflowId, externalKey)` uniqueness enforcement. */
+export type UniqueExternalKeyMode = boolean | "active"
+
+/** The failures every store reports the same way. */
 export function duplicateExternalKey(run: NewRun): never {
   throw fail(
     "duplicate_external_key",
     `A run with externalKey "${run.externalKey}" already exists for workflow "${run.workflowId}".`,
+    409,
+    { workflowId: run.workflowId, externalKey: run.externalKey }
+  )
+}
+
+export function externalKeyConflict(run: NewRun): never {
+  throw fail(
+    "external_key_conflict",
+    `An active run with externalKey "${run.externalKey}" already exists for workflow "${run.workflowId}".`,
     409,
     { workflowId: run.workflowId, externalKey: run.externalKey }
   )
@@ -91,6 +104,8 @@ export interface NewRun {
   readonly startStep: string
   /** Validated, JSON-serializable initial state. */
   readonly state: Record<string, unknown>
+  /** Optional validated workflow primer input (stored as `null` when omitted or `undefined`). */
+  readonly input?: unknown
 }
 
 export interface CreateRunOptions {
@@ -120,6 +135,8 @@ export interface StepStart {
   readonly attempt: number
   readonly infraAttempt: number
   readonly waitEpoch: number
+  /** Clean JSON input payload passed into this step attempt (stored as `null` when omitted or `undefined`). */
+  readonly input?: unknown
   /** Last transition the driver has reduced; refuses to write over a newer projection. */
   readonly expectedSeq: number
   readonly stepVisits: Readonly<Record<string, number>>
@@ -131,11 +148,27 @@ export interface StepFinalize {
   readonly stepKey: string
   readonly status: Exclude<StepAttemptRecord["status"], "running">
   readonly directive: StepAttemptRecord["directive"]
+  /** Clean JSON user output produced by `step.run()` (never raw `DurableStepOutcome`), or `null`. */
   readonly output: unknown
+  /** Internal `DurableStepOutcome` persisted for crash-recovery adoption, or `null`. */
+  readonly outcome?: DurableStepOutcome | null
   readonly metrics: StepMetrics | null
   readonly errorCode: string | null
   readonly errorMessage: string | null
   readonly finishedAt: string
+}
+
+/** Internal step attempt outcome fetched during crash recovery (never exposed on `StepAttemptRecord`). */
+export interface StepOutcomeRecord {
+  readonly status: StepAttemptRecord["status"]
+  readonly outcome: DurableStepOutcome | null
+  readonly finishedAt: string | null
+}
+
+/** Result of looking up the latest persisted step input for `(runId, stepId)`. */
+export interface LastStepInputResult {
+  readonly found: boolean
+  readonly input: unknown
 }
 
 export type CommitResult = "applied" | "duplicate" | "rejected"
@@ -145,6 +178,8 @@ export interface CommitTransitionParams {
   readonly seq: number
   readonly transition: MachineTransitionEvent
   readonly run: RunProjection
+  /** Final workflow output persisted to `pipes_runs.output` when `run.status === "completed"`. */
+  readonly finalOutput?: unknown
   readonly updatedAt: string
   readonly finishedAt: string | null
   /** Overwrites the ledger row of a step that already started (e.g. a parked step failing on wait timeout). */
@@ -212,7 +247,8 @@ export interface PipeStore {
    * earlier call made under the same `idempotencyKey`. The caller tells a replay from a creation by
    * comparing the id it asked for with the id it got back.
    *
-   * Throws `duplicate_external_key` when `uniqueExternalKey` is enabled and the key is taken.
+   * Throws `duplicate_external_key` under `uniqueExternalKey: true`, or `external_key_conflict` under
+   * `uniqueExternalKey: "active"`, when the key is taken.
    */
   createRun(run: NewRun, options: CreateRunOptions): Promise<RunRecord>
   getRun(runId: string): Promise<RunRecord | null>
@@ -237,6 +273,10 @@ export interface PipeStore {
   cancelRun(runId: string, at: string): Promise<RunRecord>
 
   getStepAttempt(runId: string, stepKey: string): Promise<StepAttemptRecord | null>
+  /** Internal crash-recovery lookup returning persisted `pipes_step_attempts.outcome` without exposing it on `StepAttemptRecord`. */
+  getStepOutcome(runId: string, stepKey: string): Promise<StepOutcomeRecord | null>
+  /** Return the latest persisted attempt's `input` for `(runId, stepId)`, ordered by `started_at DESC, id DESC`. */
+  getLastStepInput(runId: string, stepId: string): Promise<LastStepInputResult>
   listSteps(runId: string, params?: PageRequest): Promise<Page<StepAttemptRecord>>
   listHistory(runId: string, params?: PageRequest): Promise<Page<TransitionRecord>>
 

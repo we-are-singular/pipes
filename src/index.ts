@@ -8,25 +8,34 @@ export {
   type PipeCtxInfo,
   type PipeRegister,
   type RegisteredAppCtx,
+  type RegisteredStepMeta,
+  type RegisteredWorkflowMeta,
 } from "./core/context.js"
 export {
   DEFAULT_WAIT_TIMEOUT_MS,
   isPipeDirective,
+  type DoneDirective,
+  type FailDirective,
+  type GotoDirective,
+  type NextDirective,
+  type RetryDirective,
   type StepDirective,
   type StepDirectiveKind,
   type StepHelpers,
+  type WaitDirective,
 } from "./core/directives.js"
-export { NonRetriableError, PipeError, isNonRetriableError } from "./core/errors.js"
+export { NonRetriableError, PipeError, isNonRetriableError, type PipeErrorCode } from "./core/errors.js"
 export {
   DEFAULT_STEP_RETRY_POLICY,
   defineStep,
+  type AnyStepDefinition,
   type BoundStateStep,
-  type DecidedStepConfig,
-  type DirectStepConfig,
-  type SchemaDecidedStepConfig,
+  type PipeOnlyStepConfig,
+  type RunStepConfig,
+  type SchemaRunStepConfig,
   type StepBaseConfig,
-  type StepDecideContext,
   type StepDefinition,
+  type StepPipeContext,
   type StepRunContext,
 } from "./core/step.js"
 export type {
@@ -37,9 +46,14 @@ export type {
   RunMetrics,
   RunStatus,
   SignalSchemas,
+  SliceStatePatch,
   StatePatch,
   StepAttemptRecord,
+  StepExecutionPhase,
+  StepHistory,
+  StepHistoryEntry,
   StepMetrics,
+  StepRef,
   StepRetryPolicy,
   StepSpan,
   TransitionRecord,
@@ -50,8 +64,8 @@ export type {
   WorkflowGraphNode,
 } from "./core/types.js"
 export {
-  DEFAULT_MAX_ATTEMPTS,
   DEFAULT_MAX_TRANSITIONS,
+  DEFAULT_MAX_ATTEMPTS,
   DEFAULT_MAX_VISITS,
   defineWorkflow,
   type AnyWorkflowDefinition,
@@ -59,7 +73,10 @@ export {
   type WorkflowDefinition,
   type WorkflowInlineHelpers,
   type WorkflowInlineStep,
+  type WorkflowInputOf,
   type WorkflowOptions,
+  type WorkflowOutputOf,
+  type WorkflowStepInputOf,
 } from "./core/workflow.js"
 
 // Durable Runtime & Client
@@ -70,6 +87,8 @@ export {
   type InferRetryOptions,
   type InferSignalOptions,
   type InferSignalPayload,
+  type InferWorkflowInput,
+  type InferWorkflowOutput,
   type InferWorkflowState,
   type InferWorkflowStateInput,
   type ListRunsFilterFor,
@@ -98,6 +117,9 @@ export type {
   RunEvent,
   StepEvent,
   TransitionEvent,
+  WaitParkedEvent,
+  WaitResolvedEvent,
+  WaitTimeoutEvent,
 } from "./runtime/hooks.js"
 export type { Page, PageRequest } from "./runtime/pagination.js"
 export type { PipeLogger } from "./runtime/logger.js"
@@ -107,7 +129,7 @@ export {
   type PipeServerCtxValue,
   type PipeServerOptions,
 } from "./runtime/server.js"
-export type { ListRunsFilter, WorkflowRunCounts } from "./runtime/store.js"
+export type { ListRunsFilter, UniqueExternalKeyMode, WorkflowRunCounts } from "./runtime/store.js"
 
 // HTTP Control Plane
 export type { BearerAuth, PipeApiAuthOptions, PipeAuth, VerifyAuth } from "./http/auth.js"

@@ -7,6 +7,7 @@ import type { Page, PageRequest } from "../pagination.js"
 import {
   ACTIVE_RUN_STATUSES_SQL,
   duplicateExternalKey,
+  externalKeyConflict,
   isTerminalRun,
   toPipeRun,
   type CommitResult,
@@ -14,6 +15,7 @@ import {
   type CreateRunOptions,
   type EnqueueSignalResult,
   type EntityLockGrant,
+  type LastStepInputResult,
   type ListRunsFilter,
   type NewRun,
   type NewSignal,
@@ -22,34 +24,43 @@ import {
   type RunRecord,
   type SignalEnvelope,
   type StepFinalize,
+  type StepOutcomeRecord,
   type StepStart,
+  type UniqueExternalKeyMode,
   type WorkflowRunCounts,
 } from "../store.js"
 import {
   RUN_COLUMNS,
   SIGNAL_COLUMNS,
   STEP_COLUMNS,
+  STEP_OUTCOME_COLUMNS,
   TRANSITION_COLUMNS,
+  asJsonValue,
   mapRun,
   mapSignal,
   mapStep,
+  mapStepOutcome,
   mapTransition,
   runCursor,
   stepCursor,
   type RawRunRow,
   type RawSignalRow,
+  type RawStepOutcomeRow,
   type RawStepRow,
   type RawTransitionRow,
 } from "./mapping.js"
 import {
   MIGRATIONS_TABLE,
+  UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX,
   UNIQUE_EXTERNAL_KEY_INDEX,
+  createUniqueActiveExternalKeySql,
   createUniqueExternalKeySql,
   pipesMigrations,
   type StoreDialect,
 } from "./schema.js"
 import {
   ANY_SEQUENCE,
+  activeExternalKeyIndexConflict,
   aggregateRunStatusCounts,
   buildKeysetPage,
   buildSeqPage,
@@ -94,7 +105,7 @@ function jsonbOrNull(q: Q, value: unknown): postgres.Parameter | null {
 export interface PostgresPipeStoreOptions {
   readonly schema?: string
   readonly namespace?: string
-  readonly uniqueExternalKey?: boolean
+  readonly uniqueExternalKey?: UniqueExternalKeyMode
 }
 
 /**
@@ -107,7 +118,7 @@ export interface PostgresPipeStoreOptions {
 export class PostgresPipeStore implements PipeStore {
   readonly namespace: string
   readonly #sql: Sql
-  readonly #uniqueExternalKey: boolean
+  readonly #uniqueExternalKey: UniqueExternalKeyMode
   readonly #dialect: StoreDialect
   readonly #schema: string | null
   readonly #runs: string
@@ -164,14 +175,24 @@ export class PostgresPipeStore implements PipeStore {
         await tx`INSERT INTO ${tx.unsafe(this.#migrations)} ("version") VALUES (${version})`
       }
 
-      // Additive only: enabling uniqueExternalKey creates the index, while default false never drops an existing one.
-      if (this.#uniqueExternalKey) {
+      // Additive only: enabling uniqueExternalKey creates the requested index, while default false never drops existing indexes.
+      if (this.#uniqueExternalKey === true) {
         const [index] = await tx`SELECT to_regclass(${qualified(schema, UNIQUE_EXTERNAL_KEY_INDEX)}) AS "name"`
         if (index?.name === null) {
           try {
             await tx.unsafe(createUniqueExternalKeySql(this.#dialect))
           } catch (error) {
             if (classifyUniqueViolation(error) === "run_external_key") duplicateExternalKeyIndexConflict()
+            throw error
+          }
+        }
+      } else if (this.#uniqueExternalKey === "active") {
+        const [index] = await tx`SELECT to_regclass(${qualified(schema, UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX)}) AS "name"`
+        if (index?.name === null) {
+          try {
+            await tx.unsafe(createUniqueActiveExternalKeySql(this.#dialect))
+          } catch (error) {
+            if (classifyUniqueViolation(error) === "run_active_external_key") activeExternalKeyIndexConflict()
             throw error
           }
         }
@@ -200,8 +221,9 @@ export class PostgresPipeStore implements PipeStore {
           VALUES (
             ${this.namespace}, ${run.idempotencyKey}, ${run.runId}, ${run.workflowId}, ${run.workflowVersion},
             ${run.externalKey}, ${run.retriedFromRunId}, ${run.entityKey}, ${run.idempotencyHash ?? null}, 'pending',
-            ${run.startStep}, ${tx.json(run.state)}, NULL, NULL, ${tx.json(createEmptyRunMetrics())},
-            ${tx.json({ [run.startStep]: 1 })}, 0, 0, ${options.createdAt}, ${options.createdAt}, NULL, NULL
+            ${run.startStep}, ${tx.json(run.state)}, ${jsonbOrNull(tx, run.input)}, NULL, NULL, NULL,
+            ${tx.json(createEmptyRunMetrics())}, ${tx.json({ [run.startStep]: 1 })}, 0, 0, ${options.createdAt},
+            ${options.createdAt}, NULL, NULL
           )`
         await tx`INSERT INTO ${tx.unsafe(this.#transitions)} ("namespace_id", ${tx.unsafe(TRANSITION_COLUMNS)})
           VALUES (
@@ -214,6 +236,7 @@ export class PostgresPipeStore implements PipeStore {
     } catch (error) {
       const violation = classifyUniqueViolation(error)
       if (violation === "run_external_key") duplicateExternalKey(run)
+      if (violation === "run_active_external_key") externalKeyConflict(run)
       // This very run was projected by an earlier attempt of the same call: answer with it.
       if (violation === "run_pkey") return mapRun(await this.#requireRun(this.#sql, run.runId), JSON_ENCODING)
       if (violation === "run_idempotency") {
@@ -278,16 +301,17 @@ export class PostgresPipeStore implements PipeStore {
       // finished (crash), in which case its ledger row is reset; `id` and `created_at` are kept.
       await tx`INSERT INTO ${tx.unsafe(this.#steps)} (
         "namespace_id", "run_id", "step_key", "id", "step_id", "visit", "attempt", "infra_attempt", "wait_epoch",
-        "status", "started_at", "created_at"
+        "status", "input", "started_at", "created_at"
       ) VALUES (
         ${this.namespace}, ${runId}, ${start.stepKey}, ${createId()}, ${start.stepId}, ${start.visit},
-        ${start.attempt}, ${start.infraAttempt}, ${start.waitEpoch}, 'running', ${start.startedAt}, ${start.startedAt}
+        ${start.attempt}, ${start.infraAttempt}, ${start.waitEpoch}, 'running', ${jsonbOrNull(tx, start.input)},
+        ${start.startedAt}, ${start.startedAt}
       )
       ON CONFLICT ("namespace_id", "run_id", "step_key") DO UPDATE SET
         "step_id" = excluded."step_id", "visit" = excluded."visit", "attempt" = excluded."attempt",
         "infra_attempt" = excluded."infra_attempt", "wait_epoch" = excluded."wait_epoch", "status" = 'running',
-        "directive" = NULL, "output" = NULL, "metrics" = NULL, "error_code" = NULL, "error_message" = NULL,
-        "started_at" = excluded."started_at", "finished_at" = NULL`
+        "directive" = NULL, "input" = excluded."input", "output" = NULL, "outcome" = NULL, "metrics" = NULL,
+        "error_code" = NULL, "error_message" = NULL, "started_at" = excluded."started_at", "finished_at" = NULL`
       await tx`UPDATE ${tx.unsafe(this.#runs)} SET "status" = 'running', "current_step" = ${start.stepId},
         "step_visits" = ${tx.json(start.stepVisits)}, "waiting" = NULL,
         "started_at" = COALESCE("started_at", ${start.startedAt}), "updated_at" = ${start.startedAt}
@@ -308,7 +332,9 @@ export class PostgresPipeStore implements PipeStore {
           ${t.fromStatus}, ${t.toStatus}, ${t.outcome}, ${t.visit}, ${t.attempt}, ${jsonbOrNull(tx, t.patches)},
           ${t.note}, ${jsonbOrNull(tx, t.metrics)}, ${t.createdAt}
         )`
-      await this.#project(tx, params.runId, params.seq, params.run, params.updatedAt, params.finishedAt)
+      const finalOutput =
+        params.run.status === "completed" ? (params.finalOutput === undefined ? null : params.finalOutput) : null
+      await this.#project(tx, params.runId, params.seq, params.run, finalOutput, params.updatedAt, params.finishedAt)
       if (params.finalize) await this.#finalize(tx, params.runId, params.finalize)
       if (isTerminalRun(params.run.status)) await this.#terminate(tx, params.runId)
       return "applied"
@@ -364,6 +390,25 @@ export class PostgresPipeStore implements PipeStore {
       WHERE "namespace_id" = ${this.namespace} AND "run_id" = ${runId} AND "step_key" = ${stepKey}`
     )
     return rows[0] ? mapStep(rows[0], JSON_ENCODING) : null
+  }
+
+  async getStepOutcome(runId: string, stepKey: string): Promise<StepOutcomeRecord | null> {
+    const rows = typed<RawStepOutcomeRow>(
+      await this.#sql`SELECT ${this.#sql.unsafe(STEP_OUTCOME_COLUMNS)}
+      FROM ${this.#sql.unsafe(this.#steps)}
+      WHERE "namespace_id" = ${this.namespace} AND "run_id" = ${runId} AND "step_key" = ${stepKey}`
+    )
+    return rows[0] ? mapStepOutcome(rows[0], JSON_ENCODING) : null
+  }
+
+  async getLastStepInput(runId: string, stepId: string): Promise<LastStepInputResult> {
+    const rows = typed<{ readonly input: unknown }>(
+      await this.#sql`SELECT "input" FROM ${this.#sql.unsafe(this.#steps)}
+      WHERE "namespace_id" = ${this.namespace} AND "run_id" = ${runId} AND "step_id" = ${stepId}
+      ORDER BY "started_at" DESC, "id" DESC LIMIT 1`
+    )
+    if (!rows[0]) return { found: false, input: undefined }
+    return { found: true, input: asJsonValue(rows[0].input, JSON_ENCODING) }
   }
 
   async listSteps(runId: string, params?: PageRequest): Promise<Page<StepAttemptRecord>> {
@@ -726,11 +771,14 @@ export class PostgresPipeStore implements PipeStore {
     runId: string,
     seq: number,
     projection: RunProjection,
+    finalOutput: unknown,
     updatedAt: string,
     finishedAt: string | null
   ): Promise<void> {
     await q`UPDATE ${q.unsafe(this.#runs)} SET "status" = ${projection.status}, "current_step" = ${projection.currentStep},
-      "state" = ${q.json(projection.state)}, "waiting" = ${jsonbOrNull(q, projection.waiting)},
+      "state" = ${q.json(projection.state)},
+      "output" = ${projection.status === "completed" ? jsonbOrNull(q, finalOutput) : null},
+      "waiting" = ${jsonbOrNull(q, projection.waiting)},
       "error" = ${jsonbOrNull(q, projection.error)}, "metrics" = ${q.json(projection.metrics)},
       "step_visits" = ${q.json(projection.stepVisits)}, "total_transitions" = ${projection.totalTransitions},
       "transition_seq" = ${seq}, "updated_at" = ${updatedAt}, "finished_at" = ${finishedAt}
@@ -739,7 +787,8 @@ export class PostgresPipeStore implements PipeStore {
 
   async #finalize(q: Tx, runId: string, finalize: StepFinalize): Promise<void> {
     await q`UPDATE ${q.unsafe(this.#steps)} SET "status" = ${finalize.status}, "directive" = ${finalize.directive},
-      "output" = ${jsonbOrNull(q, finalize.output)}, "metrics" = ${jsonbOrNull(q, finalize.metrics)},
+      "output" = ${jsonbOrNull(q, finalize.output)}, "outcome" = ${jsonbOrNull(q, finalize.outcome)},
+      "metrics" = ${jsonbOrNull(q, finalize.metrics)},
       "error_code" = ${finalize.errorCode}, "error_message" = ${finalize.errorMessage},
       "finished_at" = ${finalize.finishedAt}
       WHERE "namespace_id" = ${this.namespace} AND "run_id" = ${runId} AND "step_key" = ${finalize.stepKey}`

@@ -8,10 +8,10 @@ import {
   assertJsonContentType,
   idempotencyKey,
   optionalObject,
+  optionalStrictObject,
   optionalString,
   pagination,
   readJsonObject,
-  requiredObject,
   requiredString,
   runFilter,
 } from "./request.js"
@@ -83,8 +83,10 @@ export function createPipeRouter({ client, logger, maxBodyBytes, ready }: PipeRo
   app.get("/workflows/:workflowId", async c => ok(await client.getWorkflow(c.req.param("workflowId"))))
   app.post("/workflows/:workflowId/runs", async c => {
     const body = await readJsonObject(c.req.raw)
+    const state = optionalStrictObject(body.state, "state")
     const { run, created } = await client.trigger(c.req.param("workflowId"), {
-      state: requiredObject(body.state, "state"),
+      ...(state !== undefined ? { state } : {}),
+      ...(Object.hasOwn(body, "input") ? { input: body.input } : {}),
       externalKey: optionalString(body.externalKey, "externalKey") ?? null,
       startAt: optionalString(body.startAt, "startAt") ?? null,
       idempotencyKey: idempotencyKey(c, body),
@@ -114,6 +116,7 @@ export function createPipeRouter({ client, logger, maxBodyBytes, ready }: PipeRo
     const run = await client.retry(c.req.param("runId"), {
       startAt,
       patch: optionalObject(body.patch, "patch"),
+      ...(Object.hasOwn(body, "input") ? { input: body.input } : {}),
       note: optionalString(body.note, "note"),
     })
     return ok(run, 201)

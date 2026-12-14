@@ -19,6 +19,10 @@ export interface RunInput {
   readonly retriedFromRunId: string | null
   /** Validated initial state. */
   readonly state: Record<string, unknown>
+  /** Optional validated primer input passed at trigger/retry time. */
+  readonly input?: unknown
+  /** True when `input` was already validated against the entry step's schema (avoids double-transforming). */
+  readonly inputValidated?: boolean
   /** Step to start at, or `null` for the first step. */
   readonly startAt: string | null
 }
@@ -108,13 +112,17 @@ export function runEventOfMachine(runId: string, run: RunInput, current: Machine
     externalKey: run.externalKey,
     retriedFromRunId: run.retriedFromRunId,
     ...projectionOf(current),
+    input: run.input === undefined ? null : run.input,
+    output: current.status === "completed" ? (current.finalOutput === undefined ? null : current.finalOutput) : null,
     transitionSeq: current.transitionSeq,
   }
 }
 
-export function stepEventOf(runId: string, stepKey: string, current: Machine): StepEvent {
+export function stepEventOf(runId: string, run: RunInput, stepKey: string, current: Machine): StepEvent {
   return {
     runId,
+    workflowId: run.workflowId,
+    externalKey: run.externalKey,
     stepId: current.currentStep!,
     stepKey,
     visit: current.visit,
@@ -186,17 +194,36 @@ export async function fireHooks(
   attempt?: { readonly event: StepEvent; readonly outcome: DurableStepOutcome }
 ): Promise<void> {
   const { transition, machine: next } = reduced
-  if (transition) await emitHook(deps.hooks, deps.logger, "step:transition", { ...transition, runId })
+  if (transition) {
+    await emitHook(deps.hooks, deps.logger, "step:transition", {
+      ...transition,
+      runId,
+      workflowId: run.workflowId,
+      externalKey: run.externalKey,
+    })
+  }
   if (attempt) {
     const { event, outcome } = attempt
     if (outcome.kind === "directive") {
-      if (outcome.directive.kind === "wait" && next.waiting) {
-        await emitHook(deps.hooks, deps.logger, "wait:parked", { runId, waiting: next.waiting })
+      if (next.status === "waiting" && next.waiting) {
+        await emitHook(deps.hooks, deps.logger, "wait:parked", {
+          runId,
+          workflowId: run.workflowId,
+          externalKey: run.externalKey,
+          waiting: next.waiting,
+        })
       }
       await emitHook(deps.hooks, deps.logger, "step:after", { ...event, outcome })
     } else if (outcome.kind === "infra_retry" || outcome.kind === "failed") {
       await emitHook(deps.hooks, deps.logger, "step:error", { ...event, error: outcome.error })
     }
+  } else if (next.status === "waiting" && next.waiting) {
+    await emitHook(deps.hooks, deps.logger, "wait:parked", {
+      runId,
+      workflowId: run.workflowId,
+      externalKey: run.externalKey,
+      waiting: next.waiting,
+    })
   }
   if (next.status === "completed") {
     await emitHook(deps.hooks, deps.logger, "workflow:complete", runEventOfMachine(runId, run, next))
@@ -222,6 +249,7 @@ export async function commitTransition(
       seq: transition.seq,
       transition,
       run: projectionOf(next),
+      ...(next.status === "completed" ? { finalOutput: next.finalOutput === undefined ? null : next.finalOutput } : {}),
       updatedAt: at,
       finishedAt: isTerminalRun(next.status) ? at : null,
       ...(finalize ? { finalize } : {}),

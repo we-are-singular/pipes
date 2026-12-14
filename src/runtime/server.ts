@@ -24,7 +24,7 @@ import {
 import { fail } from "./errors.js"
 import { createPipeHooks, emitHook, runEventOf, type PipeHookRegistry, type PipeHooks } from "./hooks.js"
 import { flushLogger, resolveLogger, toEngineLogger, type PipeLogger } from "./logger.js"
-import { signalAddress, type RunRecord } from "./store.js"
+import { signalAddress, type RunRecord, type UniqueExternalKeyMode } from "./store.js"
 
 export type { AnyWorkflowDefinition }
 
@@ -45,11 +45,13 @@ export interface PipeServerBaseOptions<
   readonly workflows: TWorkflows & readonly WorkflowCtxCarrier<TAppCtx>[]
   readonly database?: DatabaseConfig
   /**
-   * Refuse a second run with the same `(workflowId, externalKey)` while one exists. Retried runs are
-   * exempt: they continue the original instead of competing with it. Backed by a unique index, so it is
-   * enforced across nodes. Default: `false`.
+   * Policy for `(workflowId, externalKey)` uniqueness:
+   * - `false` (default): allow multiple runs with the same external key.
+   * - `true`: refuse any second non-retry run with the same `(workflowId, externalKey)` (`409 duplicate_external_key`).
+   * - `"active"`: refuse overlapping active runs (`pending`, `running`, `waiting`, `sleeping`) with `409 external_key_conflict`,
+   *   while allowing a new run once prior runs are terminal.
    */
-  readonly uniqueExternalKey?: boolean
+  readonly uniqueExternalKey?: UniqueExternalKeyMode
   /** Application context definition (`defineContext(...)`) or raw static/factory/two-tier `ctx`. */
   readonly ctx?: ResolvedServerCtxValue<NoInfer<TAppCtx>>
   readonly logger?: PipeLogger
