@@ -202,9 +202,14 @@ export async function applyStatePatch<TState extends object>(params: {
   let candidate: TState
   let immerPatches: ImmerPatch[]
   if (typeof patch === "function") {
-    // Draft recipes mutate in place and return void so structural state-slice steps never replace the root object.
+    // Draft recipes must mutate in place and return undefined so structural state-slice steps never replace the root object.
     ;[candidate, immerPatches] = produceWithPatches(currentState as TState, (draft: Draft<TState>) => {
-      patch(draft)
+      const returned: unknown = patch(draft)
+      if (returned !== undefined) {
+        throw new NonRetriableError("StatePatch draft functions must mutate the draft in place and return undefined", {
+          code: "state_validation_failed",
+        })
+      }
     })
   } else {
     if (!isPlainObject(patch)) throw notSerializable("Partial state patch must be a plain object", "$")

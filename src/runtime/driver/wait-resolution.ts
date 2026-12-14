@@ -162,17 +162,20 @@ export function reduceWait(workflow: AnyWorkflow, event: WaitProduced, before: M
 /** Finalize the waiting step attempt as failed when a wait times out or receives an invalid signal. */
 export function failedWaitFinalize(
   parkedStepKey: string | null,
+  before: Machine,
   result: Reduced,
-  at: string,
-  parkedOutput?: unknown
+  at: string
 ): StepFinalize | undefined {
   if (result.machine.status !== "failed" || parkedStepKey === null) return undefined
+  // An escalation wait parked by a `maxVisits` transition out of `before.currentStep` belongs to
+  // `before.waiting.stepId`; preserve the source step's already-succeeded attempt row intact.
+  if (before.waiting && before.waiting.stepId !== before.currentStep) return undefined
   const error = result.machine.error
   return {
     stepKey: parkedStepKey,
     status: "failed",
     directive: "wait",
-    output: parkedOutput === undefined ? null : parkedOutput,
+    output: before.parkedOutput === undefined ? null : before.parkedOutput,
     outcome: null,
     metrics: null,
     errorCode: error?.code ?? null,

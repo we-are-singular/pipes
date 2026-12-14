@@ -402,13 +402,21 @@ export class PostgresPipeStore implements PipeStore {
   }
 
   async getLastStepInput(runId: string, stepId: string): Promise<LastStepInputResult> {
-    const rows = typed<{ readonly input: unknown }>(
-      await this.#sql`SELECT "input" FROM ${this.#sql.unsafe(this.#steps)}
+    const rows = typed<{
+      readonly input: unknown
+      readonly outcome: unknown
+      readonly error_code: string | null
+    }>(
+      await this.#sql`SELECT "input", "outcome", "error_code" FROM ${this.#sql.unsafe(this.#steps)}
       WHERE "namespace_id" = ${this.namespace} AND "run_id" = ${runId} AND "step_id" = ${stepId}
       ORDER BY "started_at" DESC, "id" DESC LIMIT 1`
     )
-    if (!rows[0]) return { found: false, input: undefined }
-    return { found: true, input: asJsonValue(rows[0].input, JSON_ENCODING) }
+    if (!rows[0]) return { found: false, input: undefined, validated: false }
+    const validated =
+      rows[0].outcome !== null &&
+      rows[0].error_code !== "step_input_invalid" &&
+      rows[0].error_code !== "step_input_missing"
+    return { found: true, input: asJsonValue(rows[0].input, JSON_ENCODING), validated }
   }
 
   async listSteps(runId: string, params?: PageRequest): Promise<Page<StepAttemptRecord>> {
@@ -786,7 +794,9 @@ export class PostgresPipeStore implements PipeStore {
   }
 
   async #finalize(q: Tx, runId: string, finalize: StepFinalize): Promise<void> {
+    const inputClause = Object.hasOwn(finalize, "input") ? q`"input" = ${jsonbOrNull(q, finalize.input)},` : q``
     await q`UPDATE ${q.unsafe(this.#steps)} SET "status" = ${finalize.status}, "directive" = ${finalize.directive},
+      ${inputClause}
       "output" = ${jsonbOrNull(q, finalize.output)}, "outcome" = ${jsonbOrNull(q, finalize.outcome)},
       "metrics" = ${jsonbOrNull(q, finalize.metrics)},
       "error_code" = ${finalize.errorCode}, "error_message" = ${finalize.errorMessage},

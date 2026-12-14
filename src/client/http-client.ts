@@ -135,7 +135,9 @@ export function buildHttpPipeClient<TSource = readonly AnyWorkflowDefinition<any
       }
     }
     if (params.body !== undefined) headers.set("Content-Type", "application/json")
-    if (params.idempotencyKey) headers.set("Idempotency-Key", params.idempotencyKey)
+    if (params.idempotencyKey !== undefined && params.idempotencyKey !== null) {
+      headers.set("Idempotency-Key", params.idempotencyKey)
+    }
     const query = new URLSearchParams()
     for (const [key, value] of Object.entries(params.query ?? {})) {
       if (value !== undefined && value !== null) query.set(key, String(value))
@@ -199,13 +201,15 @@ export function buildHttpPipeClient<TSource = readonly AnyWorkflowDefinition<any
     },
 
     async trigger(workflowId: string, trigger: TriggerOptions = {}): Promise<TriggerResult> {
-      const { idempotencyKey = null, ...body } = trigger
+      const { idempotencyKey = null, ...rest } = trigger
+      const hasStringKey = typeof idempotencyKey === "string"
+      const body = idempotencyKey !== null && !hasStringKey ? { ...rest, idempotencyKey } : rest
       const {
         status,
         body: { data: run },
       } = await request<{ data: PipeRun }>("POST", `/workflows/${segment(workflowId)}/runs`, {
         body,
-        idempotencyKey,
+        idempotencyKey: hasStringKey ? idempotencyKey : null,
       })
       // A replayed idempotency key brings back the original run and is deliberately not a `201`.
       return { run, created: status === 201 }
@@ -227,6 +231,7 @@ export function buildHttpPipeClient<TSource = readonly AnyWorkflowDefinition<any
 
     async signal(runId, name, payload, signalOptions: SignalOptions = {}) {
       const { idempotencyKey = null, patch, goto, note } = signalOptions
+      const hasStringKey = typeof idempotencyKey === "string"
       const { body } = await request<{ data: SignalReceipt }>("POST", `/runs/${segment(runId)}/signal`, {
         body: {
           signal: name,
@@ -234,8 +239,9 @@ export function buildHttpPipeClient<TSource = readonly AnyWorkflowDefinition<any
           ...(patch !== undefined ? { patch } : {}),
           ...(goto !== undefined ? { goto } : {}),
           ...(note !== undefined ? { note } : {}),
+          ...(idempotencyKey !== null && !hasStringKey ? { idempotencyKey } : {}),
         },
-        idempotencyKey,
+        idempotencyKey: hasStringKey ? idempotencyKey : null,
       })
       return body.data
     },

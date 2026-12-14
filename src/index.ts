@@ -74,6 +74,7 @@ export {
   type WorkflowInlineHelpers,
   type WorkflowInlineStep,
   type WorkflowInputOf,
+  type WorkflowInputOutputOf,
   type WorkflowOptions,
   type WorkflowOutputOf,
   type WorkflowStepInputOf,

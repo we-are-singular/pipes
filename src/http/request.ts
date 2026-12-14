@@ -91,7 +91,10 @@ export function pagination(c: Context): { limit?: number; cursor?: string } {
 
 /** The `Idempotency-Key` header, with a body field of the same meaning as the fallback. */
 export function idempotencyKey(c: Context, body: Record<string, unknown>): string | null {
-  return c.req.header("Idempotency-Key") || optionalString(body.idempotencyKey, "idempotencyKey") || null
+  const header = c.req.header("Idempotency-Key")
+  if (header !== undefined) return header
+  const fromBody = optionalString(body.idempotencyKey, "idempotencyKey")
+  return fromBody === undefined ? null : fromBody
 }
 
 function queryString(value: string | undefined): string | undefined {

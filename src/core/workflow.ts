@@ -34,6 +34,7 @@ import {
 import type {
   DeepReadonly,
   ExhaustedPolicy,
+  PIPE_STEP_INPUT_BRAND,
   PIPE_STEP_OUTPUT_BRAND,
   PIPE_STEP_RAW_INPUT_BRAND,
   SignalSchemas,
@@ -50,8 +51,10 @@ export const DEFAULT_MAX_VISITS = 5
 declare const PIPE_WORKFLOW_CTX_BRAND: unique symbol
 /** Type-only phantom brand carrying step-scoped `signals` maps so `PipeClient.signal` and `InferSignalPayload` type them. */
 declare const PIPE_WORKFLOW_STEP_SIGNALS_BRAND: unique symbol
-/** Type-only phantom brand carrying the workflow's entry input type (`steps[0].input`). */
+/** Type-only phantom brand carrying the workflow's entry input type (`steps[0].input` raw input). */
 export const PIPE_WORKFLOW_INPUT_BRAND = Symbol.for("pipes/workflow-input")
+/** Type-only phantom brand carrying the workflow's validated entry input type (`steps[0].input` output). */
+declare const PIPE_WORKFLOW_INPUT_OUTPUT_BRAND: unique symbol
 /** Type-only phantom brand carrying the workflow's completion output type (last step / `done()` union). */
 export const PIPE_WORKFLOW_OUTPUT_BRAND = Symbol.for("pipes/workflow-output")
 /** Type-only phantom brand carrying per-step raw input types keyed by step ID (for `startAt` typing). */
@@ -83,10 +86,12 @@ export interface WorkflowDefinition<
   TInput = unknown,
   TOutput = unknown,
   TStepInputs extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
+  TInputOut = TInput,
 > {
   readonly [PIPE_WORKFLOW_CTX_BRAND]?: (ctx: WorkflowCtxBrandInput<TAppCtx>) => void
   readonly [PIPE_WORKFLOW_STEP_SIGNALS_BRAND]?: readonly [TStepSignals]
   readonly [PIPE_WORKFLOW_INPUT_BRAND]?: readonly [TInput]
+  readonly [PIPE_WORKFLOW_INPUT_OUTPUT_BRAND]?: readonly [TInputOut]
   readonly [PIPE_WORKFLOW_OUTPUT_BRAND]?: readonly [TOutput]
   readonly [PIPE_WORKFLOW_STEP_INPUTS_BRAND]?: readonly [TStepInputs]
   readonly id: TId
@@ -109,13 +114,20 @@ export interface WorkflowDefinition<
 // oxlint-disable-next-line typescript/no-explicit-any
 export type AnyWorkflowDefinition<TAppCtx = any> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  | WorkflowDefinition<any, TAppCtx, any, string, any, any, any, any, any, any>
+  | WorkflowDefinition<any, TAppCtx, any, string, any, any, any, any, any, any, any>
   // oxlint-disable-next-line typescript/no-explicit-any
-  | WorkflowDefinition<any, Record<string, never>, any, string, any, any, any, any, any, any>
+  | WorkflowDefinition<any, Record<string, never>, any, string, any, any, any, any, any, any, any>
 
 /** Extract the workflow entry input type (`steps[0].input` raw input) from a `WorkflowDefinition`. */
 export type WorkflowInputOf<TWf> = TWf extends { readonly [PIPE_WORKFLOW_INPUT_BRAND]?: readonly [unknown] }
   ? NonNullable<TWf[typeof PIPE_WORKFLOW_INPUT_BRAND]>[0]
+  : unknown
+
+/** Extract the workflow entry validated input type (`steps[0].input` output) from a `WorkflowDefinition`. */
+export type WorkflowInputOutputOf<TWf> = TWf extends {
+  readonly [PIPE_WORKFLOW_INPUT_OUTPUT_BRAND]?: readonly [unknown]
+}
+  ? NonNullable<TWf[typeof PIPE_WORKFLOW_INPUT_OUTPUT_BRAND]>[0]
   : unknown
 
 /** Extract the workflow completion output type from a `WorkflowDefinition`. */
@@ -287,6 +299,10 @@ type StepRawInputOf<TStep> = TStep extends { readonly [PIPE_STEP_RAW_INPUT_BRAND
   ? NonNullable<TStep[typeof PIPE_STEP_RAW_INPUT_BRAND]>[0]
   : void
 
+type StepInputOutputOf<TStep> = TStep extends { readonly [PIPE_STEP_INPUT_BRAND]?: readonly [unknown] }
+  ? NonNullable<TStep[typeof PIPE_STEP_INPUT_BRAND]>[0]
+  : void
+
 type StepOutputOf<TStep> = TStep extends { readonly [PIPE_STEP_OUTPUT_BRAND]?: readonly [unknown] }
   ? NonNullable<TStep[typeof PIPE_STEP_OUTPUT_BRAND]>[0]
   : unknown
@@ -342,6 +358,10 @@ type LastElement<T extends readonly unknown[]> = T extends readonly [...unknown[
 type InferStepsWorkflowInput<TSteps extends readonly unknown[]> = [FirstElement<TSteps>] extends [never]
   ? unknown
   : StepRawInputOf<FirstElement<TSteps>>
+
+type InferStepsWorkflowInputOutput<TSteps extends readonly unknown[]> = [FirstElement<TSteps>] extends [never]
+  ? unknown
+  : StepInputOutputOf<FirstElement<TSteps>>
 
 type StepDoneOutputs<TSteps extends readonly unknown[]> = TSteps[number] extends infer S
   ? S extends unknown
@@ -577,7 +597,8 @@ export function defineWorkflow<
   CollectStepSignals<TSteps>,
   InferStepsWorkflowInput<TSteps>,
   InferStepsWorkflowOutput<TSteps>,
-  InferStepInputsMap<TSteps>
+  InferStepInputsMap<TSteps>,
+  InferStepsWorkflowInputOutput<TSteps>
 > {
   if (!options.id || !ID_RE.test(options.id)) throw defError(`Invalid workflow id "${options.id}".`)
   const version = (options.version ?? "1").trim()

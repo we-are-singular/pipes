@@ -284,25 +284,24 @@ describe("core/state", () => {
     )
   })
 
-  it("ignores draft recipe return values in applyStatePatch so slice recipes cannot replace root state", async () => {
+  it("rejects draft recipes that return a value instead of mutating in place", async () => {
     const initial = await validateInitialState(ArticleState, { id: "a1", headline: "Keep me" })
-    const replacementRecipe = ((draft: { headline?: string }) => {
+    const pureReturnRecipe = (() => ({ clobber: true })) as unknown as (draft: { headline?: string }) => undefined
+    const mixedRecipe = ((draft: { headline?: string }) => {
       draft.headline = "Updated"
       return { id: "clobbered", tags: [], approved: true }
     }) as unknown as (draft: { headline?: string }) => undefined
 
-    const applied = await applyStatePatch({
-      currentState: initial,
-      patch: replacementRecipe,
-      schema: ArticleState,
-    })
-
-    expect(applied.state).toEqual({
-      id: "a1",
-      headline: "Updated",
-      tags: [],
-      approved: false,
-    })
-    expect(applyPatches(initial, applied.patches)).toEqual(applied.state)
+    for (const recipe of [pureReturnRecipe, mixedRecipe]) {
+      await expect(
+        applyStatePatch({
+          currentState: initial,
+          patch: recipe,
+          schema: ArticleState,
+        })
+      ).rejects.toSatisfy(
+        err => err instanceof NonRetriableError && err.code === "state_validation_failed" && isNonRetriableError(err)
+      )
+    }
   })
 })

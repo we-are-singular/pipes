@@ -499,4 +499,90 @@ describe("SqlitePipeStore", () => {
       await activeMode.close()
     }
   })
+
+  it("disambiguates active vs terminal conflicts when both uniqueExternalKey indexes coexist", async () => {
+    const path = newDatabaseFile()
+
+    // First open with global uniqueness (`true`), creating UNIQUE_EXTERNAL_KEY_INDEX, and seed one active + one terminal run.
+    const globalStore = new SqlitePipeStore(path, { namespace: "default", uniqueExternalKey: true })
+    await globalStore.migrate()
+    await globalStore.createRun(
+      {
+        runId: "active-run",
+        workflowId: "wf",
+        workflowVersion: "1",
+        externalKey: "key-active",
+        retriedFromRunId: null,
+        entityKey: null,
+        idempotencyKey: null,
+        startStep: "a",
+        state: {},
+      },
+      { createdAt: "2026-01-01T00:00:00.000Z", note: null }
+    )
+    await globalStore.createRun(
+      {
+        runId: "terminal-run",
+        workflowId: "wf",
+        workflowVersion: "1",
+        externalKey: "key-terminal",
+        retriedFromRunId: null,
+        entityKey: null,
+        idempotencyKey: null,
+        startStep: "a",
+        state: {},
+      },
+      { createdAt: "2026-01-01T00:00:01.000Z", note: null }
+    )
+    await globalStore.cancelRun("terminal-run", "2026-01-01T00:00:02.000Z")
+    await globalStore.close()
+
+    // Reopen with `"active"`, adding UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX while UNIQUE_EXTERNAL_KEY_INDEX remains installed.
+    const activeStore = new SqlitePipeStore(path, { namespace: "default", uniqueExternalKey: "active" })
+    await activeStore.migrate()
+    try {
+      // Overlapping the active run reports `409 external_key_conflict`.
+      await expect(
+        activeStore.createRun(
+          {
+            runId: "active-collision",
+            workflowId: "wf",
+            workflowVersion: "1",
+            externalKey: "key-active",
+            retriedFromRunId: null,
+            entityKey: null,
+            idempotencyKey: null,
+            startStep: "a",
+            state: {},
+          },
+          { createdAt: "2026-01-01T00:00:03.000Z", note: null }
+        )
+      ).rejects.toSatisfy(
+        (error: unknown) => error instanceof PipeError && error.code === "external_key_conflict" && error.status === 409
+      )
+
+      // Overlapping the canceled (terminal) run reports `409 duplicate_external_key`.
+      await expect(
+        activeStore.createRun(
+          {
+            runId: "terminal-collision",
+            workflowId: "wf",
+            workflowVersion: "1",
+            externalKey: "key-terminal",
+            retriedFromRunId: null,
+            entityKey: null,
+            idempotencyKey: null,
+            startStep: "a",
+            state: {},
+          },
+          { createdAt: "2026-01-01T00:00:04.000Z", note: null }
+        )
+      ).rejects.toSatisfy(
+        (error: unknown) =>
+          error instanceof PipeError && error.code === "duplicate_external_key" && error.status === 409
+      )
+    } finally {
+      await activeStore.close()
+    }
+  })
 })

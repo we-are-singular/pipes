@@ -776,8 +776,24 @@ describe("http/PipeApi", () => {
         state: z.object({ tenantId: z.string().min(1) }),
         steps: ({ step }) => [step("only", { run: () => ({ ok: true }) })],
       })
+      const nullableInputWorkflow = defineWorkflow({
+        id: "nullable-input",
+        state: z.object({ ok: z.boolean().default(true) }),
+        steps: ({ step }) => [
+          step("echo", {
+            input: z.string().nullable().optional(),
+            run: ({ input }) => ({ received: input === undefined ? "omitted" : input }),
+          }),
+        ],
+      })
       extendedWorker = await startPipeServer({
-        workflows: [...workerWorkflows(), stagedWorkflow, typedRetryWorkflow(), strictStateWorkflow],
+        workflows: [
+          ...workerWorkflows(),
+          stagedWorkflow,
+          typedRetryWorkflow(),
+          strictStateWorkflow,
+          nullableInputWorkflow,
+        ],
       })
     })
 
@@ -923,6 +939,40 @@ describe("http/PipeApi", () => {
       )
       expect(diffInput.status).toBe(409)
       expect(diffInput.body.error.code).toBe("idempotency_conflict")
+
+      // Empty Idempotency-Key header or body string is rejected with 400 invalid_request (never coerced to null).
+      const emptyHeaderKey = await trigger(api, "tally", {}, { "Idempotency-Key": "" })
+      expect(emptyHeaderKey.status).toBe(400)
+      expect(emptyHeaderKey.body.error.code).toBe("invalid_request")
+      const emptyBodyKey = await trigger(api, "tally", { idempotencyKey: "" })
+      expect(emptyBodyKey.status).toBe(400)
+      expect(emptyBodyKey.body.error.code).toBe("invalid_request")
+
+      // Explicit `input: null` on a schema-less entry step is rejected with 400 step_input_invalid.
+      const nullOnSchemaLess = await trigger(api, "tally", { input: null })
+      expect(nullOnSchemaLess.status).toBe(400)
+      expect(nullOnSchemaLess.body.error.code).toBe("step_input_invalid")
+
+      // Omitted `input` vs explicit `input: null` under the same Idempotency-Key conflicts with 409.
+      const omitted = await trigger(api, "nullable-input", {}, { "Idempotency-Key": "null-vs-omitted" })
+      expect(omitted.status).toBe(201)
+      const explicitNull = await trigger(
+        api,
+        "nullable-input",
+        { input: null },
+        { "Idempotency-Key": "null-vs-omitted" }
+      )
+      expect(explicitNull.status).toBe(409)
+      expect(explicitNull.body.error.code).toBe("idempotency_conflict")
+
+      // Malformed retry patch (`[]`, `null`) returns 400 invalid_request.
+      const failedRun = await trigger(api, "failing", {})
+      await waitForRun(api, failedRun.body.data.id, terminal)
+      for (const badPatch of [[], null]) {
+        const res = await api.request(`/v1/runs/${failedRun.body.data.id}/retry`, post({ patch: badPatch }, bearer()))
+        expect(res.status, JSON.stringify(badPatch)).toBe(400)
+        expect((await json(res)).error.code, JSON.stringify(badPatch)).toBe("invalid_request")
+      }
     })
 
     it("exposes fail() atomic patch, clean attempt outputs, and retry input replay/override over HTTP", async () => {

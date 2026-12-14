@@ -73,6 +73,20 @@ function stagedFailingWorkflow(): AnyWorkflowDefinition<any> {
   })
 }
 
+/** Workflow accepting either omitted (`undefined`) or explicit `null` input to verify idempotency distinction. */
+function nullableInputWorkflow(): AnyWorkflowDefinition<any> {
+  return defineWorkflow({
+    id: "nullable-input",
+    state: z.object({ tag: z.string().default("none") }),
+    steps: ({ step }) => [
+      step("echo", {
+        input: z.string().nullable().optional(),
+        run: ({ input }) => ({ received: input === undefined ? "omitted" : input === null ? "null" : input }),
+      }),
+    ],
+  })
+}
+
 /**
  * Everything a `PipeClient` must do, stated once and run against every transport: in process, over the
  * Node adapter, Fastify, Express, and Hono. A client is a client, wherever the worker is.
@@ -90,6 +104,7 @@ export function defineClientParitySuite(harness: ClientHarness): void {
         typedRetryWorkflow(),
         waitResume.workflow,
         delayedDirectivesWorkflow(),
+        nullableInputWorkflow(),
       ])
     })
 
@@ -111,6 +126,7 @@ export function defineClientParitySuite(harness: ClientHarness): void {
         ["typed-retry", ["prepare", "charge", "ship"]],
         ["wait-resume", ["review"]],
         ["delayed-flow", ["retryStep", "hopStep", "skippedStep", "finishStep"]],
+        ["nullable-input", ["echo"]],
       ])
       expect(listed[0]?.meta).toEqual({ category: "math", owner: "billing" })
       expect(listed[0]?.graph.steps.map(step => [step.id, step.meta])).toEqual([
@@ -255,6 +271,43 @@ export function defineClientParitySuite(harness: ClientHarness): void {
       const emptyStep = await rejection(client.trigger("tally", { state: {}, startAt: "" }))
       expect(emptyStep).toMatchObject({ name: "PipeError", code: "invalid_request", status: 400 })
 
+      // Transport parity on malformed state, empty keys, schema-less input, and omitted vs null input idempotency.
+      expect(await rejection(client.trigger("tally", { state: null as never }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
+      expect(await rejection(client.trigger("tally", { state: [] as never }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
+      expect(await rejection(client.trigger("tally", { idempotencyKey: "" }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
+      expect(await rejection(client.trigger("tally", { externalKey: "" }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
+      expect(await rejection(client.trigger("tally", { input: null }))).toMatchObject({
+        name: "PipeError",
+        code: "step_input_invalid",
+        status: 400,
+      })
+      const omittedInput = await client.trigger("nullable-input", { idempotencyKey: "omitted-vs-null" })
+      expect(omittedInput.created).toBe(true)
+      expect(
+        await rejection(client.trigger("nullable-input", { input: null, idempotencyKey: "omitted-vs-null" }))
+      ).toMatchObject({
+        name: "PipeError",
+        code: "idempotency_conflict",
+        status: 409,
+      })
+      await waitDone(omittedInput.run.id)
+
       // The run the first call created is the one that executes.
       const done = await waitDone(first.run.id)
       expect(done).toMatchObject({
@@ -375,6 +428,11 @@ export function defineClientParitySuite(harness: ClientHarness): void {
         code: "invalid_request",
         status: 400,
       })
+      expect(await rejection(client.signal(pending.id, "approval", {}, { idempotencyKey: "" }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
       await client.cancel(pending.id)
     })
 
@@ -437,6 +495,16 @@ export function defineClientParitySuite(harness: ClientHarness): void {
       expect(await rejection(client.retry(failed.id, { patch: { n: "many" } }))).toMatchObject({
         name: "PipeError",
         code: "state_validation_failed",
+        status: 400,
+      })
+      expect(await rejection(client.retry(failed.id, { patch: [] as never }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
+      expect(await rejection(client.retry(failed.id, { patch: null as never }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
         status: 400,
       })
       expect(await rejection(client.retry("missing"))).toMatchObject({

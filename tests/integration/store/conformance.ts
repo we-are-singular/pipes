@@ -423,13 +423,22 @@ export function defineStoreConformanceSuite(harness: StoreHarness): void {
         })
       })
 
-      it("looks up the latest persisted input per (runId, stepId) via getLastStepInput, including explicit null", async () => {
+      it("looks up the latest persisted input per (runId, stepId) via getLastStepInput, including explicit null, validated flag, and finalized input updates", async () => {
         const run = await store.createRun(newRun(), { createdAt: createdAt(1), note: null })
 
-        // Never-run step (and missing run) report `{ found: false, input: undefined }`.
-        expect(await store.getLastStepInput(run.id, "a")).toEqual({ found: false, input: undefined })
-        expect(await store.getLastStepInput("missing-run", "a")).toEqual({ found: false, input: undefined })
+        // Never-run step (and missing run) report `{ found: false, input: undefined, validated: false }`.
+        expect(await store.getLastStepInput(run.id, "a")).toEqual({
+          found: false,
+          input: undefined,
+          validated: false,
+        })
+        expect(await store.getLastStepInput("missing-run", "a")).toEqual({
+          found: false,
+          input: undefined,
+          validated: false,
+        })
 
+        // Running (unfinalized) step has `outcome === null`, so `validated` is `false`.
         await store.beginStep(run.id, {
           ...stepStart("step:a:v1:a1:w0:i1:e0", 0),
           stepId: "a",
@@ -437,28 +446,93 @@ export function defineStoreConformanceSuite(harness: StoreHarness): void {
           input: { version: 1 },
           startedAt: createdAt(2),
         })
-        expect(await store.getLastStepInput(run.id, "a")).toEqual({ found: true, input: { version: 1 } })
-        expect(await store.getLastStepInput(run.id, "b")).toEqual({ found: false, input: undefined })
+        expect(await store.getLastStepInput(run.id, "a")).toEqual({
+          found: true,
+          input: { version: 1 },
+          validated: false,
+        })
+        expect(await store.getLastStepInput(run.id, "b")).toEqual({
+          found: false,
+          input: undefined,
+          validated: false,
+        })
 
-        // A second attempt of the same step supersedes the earlier input.
+        // Finalizing with `input` and a non-null `outcome` updates `pipes_step_attempts.input` and marks `validated: true`.
+        const validatedOutcome: DurableStepOutcome = {
+          kind: "directive",
+          phase: "run",
+          directive: { kind: "next", delayMs: null, note: null },
+          input: { version: 100 },
+          state: { n: 1 },
+          patches: [{ op: "replace", path: ["n"], value: 1 }],
+          metrics: null,
+        }
+        await store.commitTransition(
+          commit(
+            run.id,
+            1,
+            projection({ status: "running", currentStep: "a", state: { n: 1 } }),
+            finalized("step:a:v1:a1:w0:i1:e0", "succeeded", {
+              input: { version: 100 },
+              outcome: validatedOutcome,
+            })
+          )
+        )
+        expect(await store.getStepAttempt(run.id, "step:a:v1:a1:w0:i1:e0")).toMatchObject({
+          input: { version: 100 },
+        })
+        expect(await store.getLastStepInput(run.id, "a")).toEqual({
+          found: true,
+          input: { version: 100 },
+          validated: true,
+        })
+
+        // An input-validation failure (`step_input_invalid` / `step_input_missing`) keeps `validated: false`.
         await store.beginStep(run.id, {
-          ...stepStart("step:a:v2:a1:w0:i1:e0", 0),
+          ...stepStart("step:a:v2:a1:w0:i1:e0", 1),
           stepId: "a",
           visit: 2,
-          input: { version: 2 },
+          input: { version: "bad" },
           startedAt: createdAt(3),
         })
-        expect(await store.getLastStepInput(run.id, "a")).toEqual({ found: true, input: { version: 2 } })
+        await store.commitTransition(
+          commit(
+            run.id,
+            2,
+            projection({ status: "running", currentStep: "a", state: { n: 2 } }),
+            finalized("step:a:v2:a1:w0:i1:e0", "failed", {
+              directive: null,
+              output: null,
+              outcome: {
+                kind: "failed",
+                phase: "run",
+                error: { code: "step_input_invalid", message: "bad input", stepId: "a", retryable: false },
+                metrics: null,
+              },
+              errorCode: "step_input_invalid",
+              errorMessage: "bad input",
+            })
+          )
+        )
+        expect(await store.getLastStepInput(run.id, "a")).toEqual({
+          found: true,
+          input: { version: "bad" },
+          validated: false,
+        })
 
-        // An explicit `null` input on the latest attempt is returned as `{ found: true, input: null }`.
+        // An explicit `null` input on the latest attempt is returned as `{ found: true, input: null, validated: false }`.
         await store.beginStep(run.id, {
-          ...stepStart("step:a:v3:a1:w0:i1:e0", 0),
+          ...stepStart("step:a:v3:a1:w0:i1:e0", 2),
           stepId: "a",
           visit: 3,
           input: null,
           startedAt: createdAt(4),
         })
-        expect(await store.getLastStepInput(run.id, "a")).toEqual({ found: true, input: null })
+        expect(await store.getLastStepInput(run.id, "a")).toEqual({
+          found: true,
+          input: null,
+          validated: false,
+        })
       })
 
       it("flips a run to running when a step starts and records a running ledger row", async () => {

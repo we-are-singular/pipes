@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
 import { defineStep, defineWorkflow, type PipeClient, type PipeServer } from "../../../src/index.js"
@@ -820,6 +821,98 @@ describe("runtime/signals", () => {
 
         expect(status).toBe("expired")
         expect((await active.client.getRun(runId)).status).toBe("waiting")
+      } finally {
+        await active.stop()
+      }
+    })
+
+    it("attributes onExhausted waitFor timeouts to the exhausted step and preserves the source step attempt", async () => {
+      const database = tempSqliteFile()
+      const exhaustedWf = defineWorkflow({
+        id: "exhausted-wait-timeout",
+        state: ReviewState,
+        steps: ({ step }) => [
+          step("a", {
+            run: () => ({ fromA: true }),
+            pipe: ({ next }) =>
+              next(draft => {
+                draft.trace.push("a")
+              }),
+          }),
+          step("b", {
+            maxVisits: 1,
+            onExhausted: { waitFor: "ops_help" },
+            pipe: ({ goto }) =>
+              goto("a", {
+                patch: draft => {
+                  draft.trace.push("b")
+                },
+              }),
+          }),
+        ],
+      })
+      const workflows = [exhaustedWf]
+
+      let active: PipeServer<any, any> = await startPipeServer({ database, workflows })
+      let runId: string
+      try {
+        runId = (await active.client.trigger("exhausted-wait-timeout", { state: {} })).run.id
+        const parked = await untilWaiting(active.client, runId)
+        expect(parked).toMatchObject({
+          status: "waiting",
+          currentStep: "a",
+          waiting: { signal: "ops_help", stepId: "b" },
+        })
+      } finally {
+        await active.stop()
+      }
+
+      // Backdate OpenWorkflow's signal-wait timeout so the restarted worker resolves the wait as timed out immediately.
+      const db = new DatabaseSync(database)
+      try {
+        const past = "2020-01-01T00:00:00.000Z"
+        const waitRow = db
+          .prepare(`SELECT "id", "context" FROM "step_attempts" WHERE "workflow_run_id" = ? AND "kind" = 'signal-wait'`)
+          .get(runId) as { id: string; context: string }
+        const ctx = JSON.parse(waitRow.context) as Record<string, unknown>
+        ctx.timeoutAt = past
+        db.prepare(`UPDATE "step_attempts" SET "context" = ? WHERE "id" = ?`).run(JSON.stringify(ctx), waitRow.id)
+        db.prepare(`UPDATE "workflow_runs" SET "available_at" = ? WHERE "id" = ?`).run(past, runId)
+      } finally {
+        db.close()
+      }
+
+      const timeoutEvents: { signal: string; stepId: string }[] = []
+      active = await startPipeServer({
+        database,
+        workflows,
+        hooks: {
+          "wait:timeout": event => {
+            timeoutEvents.push({ signal: event.signal, stepId: event.stepId })
+          },
+        },
+      })
+      try {
+        const failed = await active.client.waitForRun(runId, { pollIntervalMs: 10 })
+        expect(failed).toMatchObject({
+          status: "failed",
+          waiting: null,
+          error: {
+            code: "wait_timeout",
+            message: 'Timed out waiting for signal "ops_help" at step "b"',
+            stepId: "b",
+            retryable: false,
+          },
+        })
+        expect(timeoutEvents).toEqual([{ signal: "ops_help", stepId: "b" }])
+
+        // The source step's (`a` v2) already-succeeded attempt row must remain intact, not overwritten as failed/wait.
+        const steps = (await active.client.listSteps(runId)).data
+        expect(steps.map(s => [s.stepId, s.visit, s.status, s.directive, s.errorCode, s.output])).toEqual([
+          ["a", 1, "succeeded", "next", null, { fromA: true }],
+          ["b", 1, "succeeded", "goto", null, null],
+          ["a", 2, "succeeded", "next", null, { fromA: true }],
+        ])
       } finally {
         await active.stop()
       }

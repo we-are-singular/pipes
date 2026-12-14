@@ -63,6 +63,7 @@ export function finalizeOfStep(stepKey: string, event: StepProduced): StepFinali
     stepKey,
     status: attemptStatusOf(outcome),
     directive: outcome.kind === "directive" ? outcome.directive.kind : null,
+    ...("input" in outcome && outcome.input !== undefined ? { input: outcome.input } : {}),
     output: "output" in outcome ? (outcome.output ?? null) : null,
     outcome,
     metrics: outcome.metrics,

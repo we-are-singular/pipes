@@ -115,7 +115,7 @@ export function createPipeRouter({ client, logger, maxBodyBytes, ready }: PipeRo
     const startAt = body.startAt === null ? null : optionalString(body.startAt, "startAt")
     const run = await client.retry(c.req.param("runId"), {
       startAt,
-      patch: optionalObject(body.patch, "patch"),
+      patch: optionalStrictObject(body.patch, "patch"),
       ...(Object.hasOwn(body, "input") ? { input: body.input } : {}),
       note: optionalString(body.note, "note"),
     })

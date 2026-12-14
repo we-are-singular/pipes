@@ -197,7 +197,7 @@ export function createRunDriver(workflow: AnyWorkflow, deps: RunDriverDependenci
               }),
             event => reduceWait(workflow, event, before),
             async (event, result) => {
-              const finalize = failedWaitFinalize(parkedStepKey, result, event.at, before.parkedOutput)
+              const finalize = failedWaitFinalize(parkedStepKey, before, result, event.at)
               const { reduced: committed, status } = await commitTransition(
                 workflow,
                 deps,
@@ -223,7 +223,7 @@ export function createRunDriver(workflow: AnyWorkflow, deps: RunDriverDependenci
                     workflowId: run.workflowId,
                     externalKey: run.externalKey,
                     signal: event.signalName,
-                    stepId: before.currentStep!,
+                    stepId: before.waiting?.stepId ?? before.currentStep!,
                   })
                 }
                 await fireHooks(deps, runId, run, committed)

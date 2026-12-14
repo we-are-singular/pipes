@@ -1,7 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
-import { defineWorkflow, NonRetriableError, PipeError, type PipeServer, type RunEvent } from "../../../src/index.js"
-import { deferred, expectPipeError, startPipeServer, waitForStatus, withPipeServer } from "./helpers.js"
+import {
+  defineWorkflow,
+  NonRetriableError,
+  PipeClient,
+  PipeError,
+  type PipeServer,
+  type RunEvent,
+} from "../../../src/index.js"
+import { deferred, expectPipeError, startPipeServer, tempSqliteFile, waitForStatus, withPipeServer } from "./helpers.js"
 
 vi.setConfig({ testTimeout: 30_000 })
 
@@ -533,6 +540,89 @@ describe("runtime/cancel and retry", () => {
         "duplicate_external_key",
         409
       )
+    })
+  })
+
+  it("never double-transforms non-idempotent same-shape input schemas across fail->retry, pending-cancel->retry, and mid-workflow steps", async () => {
+    let failStepA = true
+    let failStepB = true
+    const observedA: number[] = []
+    const observedB: number[] = []
+    const transformWf = defineWorkflow({
+      id: "same-shape-transform",
+      state: JobState,
+      steps: ({ step }) => [
+        step("scale-a", {
+          input: z.number().transform(n => n * 100),
+          output: z.number(),
+          run: ({ input }) => {
+            observedA.push(input)
+            if (failStepA) throw new NonRetriableError("Fail scale-a", { code: "scale_a_failed" })
+            return input / 100
+          },
+        }),
+        step("scale-b", {
+          input: z.number().transform(n => n * 100),
+          output: z.number(),
+          run: ({ input }) => {
+            observedB.push(input)
+            if (failStepB) throw new NonRetriableError("Fail scale-b", { code: "scale_b_failed" })
+            return input
+          },
+        }),
+      ],
+    })
+
+    // 1) trigger(5) -> pending-cancel -> retry() (using PipeClient.open with no worker so run stays pending)
+    const dbPath = tempSqliteFile()
+    const directClient = await PipeClient.open({
+      workflows: [transformWf],
+      database: { sqlite: dbPath },
+      logger: { level: "silent" },
+    })
+    let pendingRetriedId: string
+    try {
+      const { run: pending } = await directClient.trigger("same-shape-transform", { input: 5 })
+      expect(pending.input).toBe(500)
+      await directClient.cancel(pending.id)
+      const pendingRetried = await directClient.retry(pending.id)
+      expect(pendingRetried.input).toBe(500)
+      pendingRetriedId = pendingRetried.id
+    } finally {
+      await directClient.close()
+    }
+
+    await withPipeServer({ workflows: [transformWf], database: { sqlite: dbPath } }, async server => {
+      // The pending-canceled retry runs scale-a with 500 (never 50000) and fails scale-a.
+      const firstFailed = await server.client.waitForRun(pendingRetriedId, { pollIntervalMs: 10 })
+      expect(firstFailed.status).toBe("failed")
+      expect(observedA).toEqual([500])
+      expect((await server.client.listSteps(pendingRetriedId)).data[0]?.input).toBe(500)
+
+      // 2) trigger(5) -> fail at scale-a -> retry() -> scale-a receives 500 (never 50000),
+      //    then scale-b receives 5 -> transforms once to 500, fails, and listSteps records 500!
+      failStepA = false
+      const retriedA = await server.client.retry(pendingRetriedId)
+      expect(retriedA.input).toBe(500)
+      const failedAtB = await server.client.waitForRun(retriedA.id, { pollIntervalMs: 10 })
+      expect(failedAtB).toMatchObject({ status: "failed", currentStep: "scale-b" })
+      expect(observedA).toEqual([500, 500])
+      expect(observedB).toEqual([500])
+
+      // Both scale-a AND mid-workflow scale-b record their validated/transformed input (500) in listSteps().
+      const stepsAtB = (await server.client.listSteps(retriedA.id)).data
+      expect(stepsAtB.map(s => [s.stepId, s.input])).toEqual([
+        ["scale-a", 500],
+        ["scale-b", 500],
+      ])
+
+      // 3) retry() from failed mid-workflow scale-b -> receives 500 (never 50000)!
+      failStepB = false
+      const retriedB = await server.client.retry(retriedA.id)
+      expect(retriedB.input).toBe(500)
+      const completed = await server.client.waitForRun(retriedB.id, { pollIntervalMs: 10 })
+      expect(completed).toMatchObject({ status: "completed", input: 500, output: 500 })
+      expect(observedB).toEqual([500, 500])
     })
   })
 })

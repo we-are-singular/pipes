@@ -148,6 +148,8 @@ export interface StepFinalize {
   readonly stepKey: string
   readonly status: Exclude<StepAttemptRecord["status"], "running">
   readonly directive: StepAttemptRecord["directive"]
+  /** Optional validated/transformed input to persist onto `pipes_step_attempts.input` upon finalization. */
+  readonly input?: unknown
   /** Clean JSON user output produced by `step.run()` (never raw `DurableStepOutcome`), or `null`. */
   readonly output: unknown
   /** Internal `DurableStepOutcome` persisted for crash-recovery adoption, or `null`. */
@@ -169,6 +171,8 @@ export interface StepOutcomeRecord {
 export interface LastStepInputResult {
   readonly found: boolean
   readonly input: unknown
+  /** True when the latest attempt row persisted a validated outcome (not an input validation failure). */
+  readonly validated: boolean
 }
 
 export type CommitResult = "applied" | "duplicate" | "rejected"

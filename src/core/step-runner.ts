@@ -22,7 +22,7 @@ export type StepAbortReason = "cancel" | "timeout" | "shutdown" | "lease_lost"
 
 export interface ExecuteStepParams<TState extends object, TAppCtx, TStepIds extends readonly string[]> {
   // oxlint-disable-next-line typescript/no-explicit-any
-  readonly workflow: WorkflowDefinition<TState, TAppCtx, TStepIds, string, any, any, any, any, any, any>
+  readonly workflow: WorkflowDefinition<TState, TAppCtx, TStepIds, string, any, any, any, any, any, any, any>
   readonly step: AnyStepDefinition<TAppCtx, TStepIds[number]>
   readonly machine: WorkflowMachineState<TState, TStepIds[number]>
   readonly runId: string

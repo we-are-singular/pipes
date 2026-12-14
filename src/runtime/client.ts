@@ -19,6 +19,7 @@ import type {
   InferWorkflowOutput as CoreInferWorkflowOutput,
   WorkflowDefinition,
   WorkflowInputOf,
+  WorkflowInputOutputOf,
   WorkflowStepInputOf,
 } from "../core/workflow.js"
 import { openControlBus } from "./control-bus.js"
@@ -185,15 +186,18 @@ type RunOfSingleWorkflow<TWf> =
     any,
     // oxlint-disable-next-line typescript/no-explicit-any
     any,
-    infer TInput,
+    // oxlint-disable-next-line typescript/no-explicit-any
+    any,
     infer TOutput,
+    // oxlint-disable-next-line typescript/no-explicit-any
+    any,
     // oxlint-disable-next-line typescript/no-explicit-any
     any
   >
     ? PipeRun<
         IsAny<TStateOut> extends true ? Record<string, unknown> : TStateOut,
         TStepIds extends readonly string[] ? TStepIds[number] : string,
-        NormalizeRunPayload<TInput>,
+        NormalizeRunPayload<WorkflowInputOutputOf<TWf>>,
         NormalizeRunPayload<TOutput>
       >
     : PipeRun<Record<string, unknown>, string>
@@ -212,7 +216,7 @@ export type RunForWorkflow<
 
 type StateInOfWorkflow<TWf> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<any, any, any, any, infer TStateIn, any, any, any, any, any>
+  TWf extends WorkflowDefinition<any, any, any, any, infer TStateIn, any, any, any, any, any, any>
     ? IsAny<TStateIn> extends true
       ? Record<string, unknown>
       : TStateIn
@@ -309,7 +313,7 @@ export type OptionalTriggerWorkflowIds<
 
 type StepIdsOfWorkflow<TWf> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<any, any, infer TStepIds, any, any, any, any, any, any, any>
+  TWf extends WorkflowDefinition<any, any, infer TStepIds, any, any, any, any, any, any, any, any>
     ? IsAny<TStepIds> extends true
       ? string
       : TStepIds extends readonly string[]
@@ -319,7 +323,7 @@ type StepIdsOfWorkflow<TWf> =
 
 type StateOutOfWorkflow<TWf> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<infer TStateOut, any, any, any, any, any, any, any, any, any>
+  TWf extends WorkflowDefinition<infer TStateOut, any, any, any, any, any, any, any, any, any, any>
     ? IsAny<TStateOut> extends true
       ? Record<string, unknown>
       : TStateOut
@@ -360,7 +364,7 @@ type SignalSchemaFromMap<TMap, TSignal extends string> =
 
 type SignalSchemaForInWorkflow<TWf, TSignal extends string> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<any, any, any, any, any, infer TSignals, infer TStepSignals, any, any, any>
+  TWf extends WorkflowDefinition<any, any, any, any, any, infer TSignals, infer TStepSignals, any, any, any, any>
     ? SignalSchemaFromMap<TSignals, TSignal> | SignalSchemaFromMap<TStepSignals, TSignal>
     : never
 
@@ -621,10 +625,20 @@ function canonicalJson(value: unknown): string {
 function triggerFingerprint(payload: {
   readonly state: Record<string, unknown>
   readonly input: unknown
+  readonly inputProvided: boolean
   readonly startAt: string
   readonly externalKey: string | null
 }): string {
   return createHash("sha256").update(canonicalJson(payload)).digest("hex")
+}
+
+/** Validate an optional non-empty string key (`idempotencyKey` / `externalKey`), returning `null` when omitted or `null`. */
+function normalizeOptionalKey(value: unknown, field: "idempotencyKey" | "externalKey"): string | null {
+  if (value === undefined || value === null) return null
+  if (typeof value !== "string" || value.length === 0) {
+    throw fail("invalid_request", `"${field}" must be a non-empty string.`, 400, { field })
+  }
+  return value
 }
 
 /** Validate and normalize a step's incoming primer input eagerly (`400 step_input_missing` / `step_input_invalid`). */
@@ -652,65 +666,65 @@ async function validateStepInput(
       validatedInput !== undefined
         ? assertJsonValueSerializable(validatedInput, "$.input", "step_input_invalid")
         : undefined
+  } else if (rawInput !== undefined) {
+    throw fail("step_input_invalid", `Step "${step.id}" does not accept input.`, 400)
   } else {
-    resolved = rawInput
+    resolved = undefined
   }
   return resolved === undefined ? undefined : JSON.parse(JSON.stringify(resolved))
 }
 
 /**
- * Resolve a previously persisted input for `retry()` when the caller did not supply an explicit override.
+ * Resolve an already-validated step input read back from storage (`pipes_runs.input` or a finalized
+ * `pipes_step_attempts.input`) without re-running `step.input` on non-null values.
  *
- * Persisted inputs may be either already-transformed `TOutput` (from eager `trigger()` validation or a
- * prior retry) or raw `TInput` recorded by `beginStep` on a mid-workflow step (`step1.output -> step2.input`).
- * SQL stores both explicit `null` and omitted (`undefined`) inputs as `NULL`. We try validating against
- * `step.input` first so raw `TInput` transforms cleanly; if `step.input` rejects a stored value from an
- * attempt that already passed input validation (e.g. `z.string().transform(s => ({ raw: s }))`), we pass
- * it through directly with `inputValidated: true` to avoid double-transforming.
+ * Non-null values pass through directly so non-idempotent same-shape transforms
+ * (e.g. `z.number().transform(n => n * 100)`) are never applied twice. Because SQL stores both
+ * `undefined` and explicit `null` as `NULL`, `null` only disambiguates `void`, `.nullable()`,
+ * `.optional()`, and schemas that transformed a raw input into `null`.
  */
-async function resolveReplayedStepInput(
+async function resolveValidatedStoredInput(
+  step: { readonly id: string; readonly input?: StandardSchemaV1 },
+  storedInput: unknown
+): Promise<unknown> {
+  if (!step.input || storedInput === undefined) return undefined
+  if (storedInput !== null) {
+    const normalized = assertJsonValueSerializable(storedInput, "$.input", "step_input_invalid")
+    return JSON.parse(JSON.stringify(normalized))
+  }
+  const nullCheck = await step.input["~standard"].validate(null)
+  if (!nullCheck.issues) return null
+  const undefCheck = await step.input["~standard"].validate(undefined)
+  if (!undefCheck.issues) return undefined
+  // Transforming schema whose validated output was `null` (e.g. `z.string().transform(() => null)`).
+  return null
+}
+
+/**
+ * Resolve an unvalidated stored input (`last.found && !last.validated`) by validating it once.
+ *
+ * Covers attempts that failed input validation (`step_input_invalid` / `step_input_missing`) as well
+ * as mid-workflow attempts interrupted before finalization (`outcome === null`).
+ */
+async function resolveUnvalidatedStoredInput(
   step: { readonly id: string; readonly input?: StandardSchemaV1 },
   storedInput: unknown,
   sourceInputErrorCode: "step_input_missing" | "step_input_invalid" | null
 ): Promise<unknown> {
-  if (sourceInputErrorCode !== null) {
-    const raw = storedInput === null && sourceInputErrorCode === "step_input_missing" ? undefined : storedInput
-    return validated(() => validateStepInput(step, raw))
+  if (!step.input) return undefined
+  if (storedInput === null) {
+    if (sourceInputErrorCode === "step_input_missing") {
+      return validateStepInput(step, undefined)
+    }
+    if (sourceInputErrorCode === "step_input_invalid") {
+      return validateStepInput(step, null)
+    }
+    // Interrupted mid-workflow row where SQL `NULL` could represent either `null` or `undefined`.
+    const nullCheck = await step.input["~standard"].validate(null)
+    if (!nullCheck.issues) return validateStepInput(step, null)
+    return validateStepInput(step, undefined)
   }
-  if (!step.input) return storedInput === null ? undefined : storedInput
-  return validated(async () => {
-    if (storedInput === null) {
-      const nullCheck = await step.input!["~standard"].validate(null)
-      if (!nullCheck.issues) {
-        const normalized =
-          nullCheck.value !== undefined
-            ? assertJsonValueSerializable(nullCheck.value, "$.input", "step_input_invalid")
-            : undefined
-        return normalized === undefined ? undefined : JSON.parse(JSON.stringify(normalized))
-      }
-      const undefCheck = await step.input!["~standard"].validate(undefined)
-      if (!undefCheck.issues) {
-        const normalized =
-          undefCheck.value !== undefined
-            ? assertJsonValueSerializable(undefCheck.value, "$.input", "step_input_invalid")
-            : undefined
-        return normalized === undefined ? undefined : JSON.parse(JSON.stringify(normalized))
-      }
-      // Transforming schema whose validated output was `null` (e.g. `z.string().transform(() => null)`).
-      return null
-    }
-    const check = await step.input!["~standard"].validate(storedInput)
-    if (!check.issues) {
-      const normalized =
-        check.value !== undefined
-          ? assertJsonValueSerializable(check.value, "$.input", "step_input_invalid")
-          : undefined
-      return normalized === undefined ? undefined : JSON.parse(JSON.stringify(normalized))
-    }
-    // Non-null stored value from a prior validated entry whose schema transformed `TInput -> TOutput`.
-    const normalized = assertJsonValueSerializable(storedInput, "$.input", "step_input_invalid")
-    return JSON.parse(JSON.stringify(normalized))
-  })
+  return validateStepInput(step, storedInput)
 }
 
 /** Two signals under one idempotency key count as the same delivery only when every part matches. */
@@ -809,7 +823,12 @@ class RunService implements PipeClient {
 
   async trigger(workflowId: string, options: TriggerOptions = {}): Promise<TriggerResult> {
     const spec = this.#spec(workflowId)
-    const { state, input: rawInput, externalKey = null, startAt = null, idempotencyKey = null } = options
+    const { state, input: rawInput, startAt = null } = options
+    if (state !== undefined && !isPlainObject(state)) {
+      throw fail("invalid_request", '"state" must be a JSON object.', 400, { field: "state" })
+    }
+    const externalKey = normalizeOptionalKey(options.externalKey, "externalKey")
+    const idempotencyKey = normalizeOptionalKey(options.idempotencyKey, "idempotencyKey")
     const startStep = resolveStartStep(spec, startAt)
     const entryStep = spec.stepMap[startStep]
     if (!entryStep) {
@@ -824,12 +843,19 @@ class RunService implements PipeClient {
       )
     }
     const initialState = await validated(() => validateInitialState(spec.state, state === undefined ? {} : state))
+    const inputProvided = Object.hasOwn(options, "input") && options.input !== undefined
     const normalizedInput = await validated(() => validateStepInput(entryStep, rawInput))
     // The engine persists and replays this input as JSON, so it is built as JSON from the start.
     const normalizedState = JSON.parse(JSON.stringify(initialState)) as Record<string, unknown>
     const idempotencyHash =
       idempotencyKey !== null
-        ? triggerFingerprint({ state: normalizedState, input: normalizedInput, startAt: startStep, externalKey })
+        ? triggerFingerprint({
+            state: normalizedState,
+            input: normalizedInput,
+            inputProvided,
+            startAt: startStep,
+            externalKey,
+          })
         : null
 
     if (idempotencyKey !== null) {
@@ -979,7 +1005,8 @@ class RunService implements PipeClient {
     if (typeof name !== "string" || name.trim() === "") {
       throw fail("invalid_request", "Signal name must be a non-empty string.", 400, { runId })
     }
-    const { patch = null, goto = null, note = null, idempotencyKey = null } = options
+    const { patch = null, goto = null, note = null } = options
+    const idempotencyKey = normalizeOptionalKey(options.idempotencyKey, "idempotencyKey")
     if (patch !== null && !isPlainObject(patch)) {
       throw fail("invalid_request", "Signal patch must be a plain object.", 400, { runId, signal: name })
     }
@@ -1108,15 +1135,19 @@ class RunService implements PipeClient {
         }
       )
     }
+    if (options.patch !== undefined && !isPlainObject(options.patch) && typeof options.patch !== "function") {
+      throw fail("invalid_request", '"patch" must be a JSON object.', 400, { field: "patch" })
+    }
     // The state the source run stopped on, optionally corrected, is the new run's initial state. Both
     // are handed on as JSON: the store copies them and the engine serializes them.
-    const initialState = options.patch
-      ? (
-          await validated(() =>
-            applyStatePatch({ currentState: source.state, patch: options.patch, schema: spec.state })
-          )
-        ).state
-      : source.state
+    const initialState =
+      options.patch !== undefined
+        ? (
+            await validated(() =>
+              applyStatePatch({ currentState: source.state, patch: options.patch, schema: spec.state })
+            )
+          ).state
+        : source.state
     let normalizedInput: unknown
     if (Object.hasOwn(options, "input")) {
       normalizedInput = await validated(() => validateStepInput(targetStep, options.input))
@@ -1127,11 +1158,15 @@ class RunService implements PipeClient {
         (source.error.code === "step_input_missing" || source.error.code === "step_input_invalid")
           ? source.error.code
           : null
-      if (last.found) {
-        normalizedInput = await resolveReplayedStepInput(targetStep, last.input, sourceInputErrorCode)
+      if (last.found && last.validated) {
+        normalizedInput = await validated(() => resolveValidatedStoredInput(targetStep, last.input))
       } else if (source.transitionSeq === 0 && source.currentStep === startStep) {
-        // Pending-canceled run that never began `startStep`: reuse the primer input validated at trigger time.
-        normalizedInput = await resolveReplayedStepInput(targetStep, source.input, sourceInputErrorCode)
+        // Pending-canceled (or canceled on entry before any transition): `source.input` was already validated at trigger/retry time.
+        normalizedInput = await validated(() => resolveValidatedStoredInput(targetStep, source.input))
+      } else if (last.found) {
+        normalizedInput = await validated(() =>
+          resolveUnvalidatedStoredInput(targetStep, last.input, sourceInputErrorCode)
+        )
       } else {
         normalizedInput = await validated(() => validateStepInput(targetStep, undefined))
       }

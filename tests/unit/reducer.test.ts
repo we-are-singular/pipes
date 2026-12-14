@@ -856,6 +856,16 @@ describe("core/reducer", () => {
     expect(escalated.machine.waiting?.stepId).toBe("b")
     expect(escalated.machine.waiting?.meta).toMatchObject({ team: "ops", exhausted: true })
 
+    // Timing out an exhaustion wait attributes the timeout error to the escalated step ("b").
+    const timedOutEscalation = reduceWaitTimeout(wfWait, escalated.machine, TS)
+    expect(timedOutEscalation.machine.status).toBe("failed")
+    expect(timedOutEscalation.machine.error).toMatchObject({
+      code: "wait_timeout",
+      stepId: "b",
+      message: 'Timed out waiting for signal "help" at step "b"',
+      retryable: false,
+    })
+
     // Conversely, if a has waitFor escalation and b has "fail", b's "fail" policy applies with stepId "b".
     const wfFail = defineWorkflow({
       id: "visits",

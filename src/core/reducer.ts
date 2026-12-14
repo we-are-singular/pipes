@@ -269,6 +269,7 @@ interface HopContext<TState extends object, TStepIds extends readonly string[]> 
   readonly state: DeepReadonly<TState>
   readonly history: readonly StepHistoryEntry[]
   readonly activeInput: unknown
+  readonly activeInputValidated: boolean
   readonly parkedOutput: unknown
   readonly metrics: RunMetrics
   readonly stepKey: string | null
@@ -420,6 +421,7 @@ function parkWaiting<TState extends object, TStepIds extends readonly string[]>(
     readonly onTimeout: WaitTimeoutPolicy<TStepIds[number]>
     readonly outcome: "wait" | "exhausted"
     readonly note: string
+    readonly activeInputValidated: boolean
   }
 ): ReducerResult<TState, TStepIds[number]> {
   const currentStep = c.machine.currentStep!
@@ -477,7 +479,7 @@ function parkWaiting<TState extends object, TStepIds extends readonly string[]>(
       status: "waiting",
       state: c.state,
       activeInput: c.activeInput,
-      activeInputValidated: true,
+      activeInputValidated: wait.activeInputValidated,
       parkedOutput: c.parkedOutput,
       resumePhase,
       history: c.history,
@@ -554,6 +556,7 @@ function applyExhaustion<TState extends object, TStepIds extends readonly string
       onTimeout: "fail",
       outcome: "exhausted",
       note: reason,
+      activeInputValidated: c.activeInputValidated,
     })
   }
   // Policy `{ goto }` disables re-escalation so cycles always terminate deterministically.
@@ -852,6 +855,7 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
       state: machine.state,
       history: nextHistory,
       activeInput: machine.activeInput,
+      activeInputValidated: machine.activeInputValidated,
       parkedOutput: undefined,
       metrics,
       stepKey,
@@ -874,6 +878,7 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
     state: frozenState,
     history,
     activeInput: stepInput,
+    activeInputValidated: true,
     parkedOutput,
     metrics,
     stepKey,
@@ -1147,6 +1152,7 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
         onTimeout: directive.onTimeout,
         outcome: "wait",
         note: directive.signal,
+        activeInputValidated: true,
       })
     }
   }
@@ -1173,6 +1179,7 @@ export function reduceSignalReceived<TState extends object, TStepIds extends rea
     state: freeze(signal.nextState, true),
     history: machine.history,
     activeInput: machine.activeInput,
+    activeInputValidated: machine.activeInputValidated,
     parkedOutput: machine.parkedOutput,
     metrics: machine.metrics,
     stepKey: machine.waiting?.waitKey ?? null,
@@ -1202,7 +1209,7 @@ export function reduceWaitTimeout<TState extends object, TStepIds extends readon
   machine: WorkflowMachineState<TState, TStepIds[number]>,
   timestamp: string
 ): ReducerResult<TState, TStepIds[number]> {
-  const stepId = machine.currentStep!
+  const stepId = machine.waiting?.stepId ?? machine.currentStep!
   const policy = machine.waitTimeoutPolicy ?? "fail"
   const waitSignal = machine.waiting?.signal ?? "unknown"
   const c: HopContext<TState, TStepIds> = {
@@ -1211,6 +1218,7 @@ export function reduceWaitTimeout<TState extends object, TStepIds extends readon
     state: machine.state,
     history: machine.history,
     activeInput: machine.activeInput,
+    activeInputValidated: machine.activeInputValidated,
     parkedOutput: machine.parkedOutput,
     metrics: machine.metrics,
     stepKey: machine.waiting?.waitKey ?? null,

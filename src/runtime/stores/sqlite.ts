@@ -438,16 +438,22 @@ export class SqlitePipeStore implements PipeStore {
   }
 
   async getLastStepInput(runId: string, stepId: string): Promise<LastStepInputResult> {
-    const row = this.#firstRow<{ readonly input: unknown }>(
-      `SELECT "input" FROM "pipes_step_attempts"
+    const row = this.#firstRow<{
+      readonly input: unknown
+      readonly outcome: unknown
+      readonly error_code: string | null
+    }>(
+      `SELECT "input", "outcome", "error_code" FROM "pipes_step_attempts"
        WHERE "namespace_id" = ? AND "run_id" = ? AND "step_id" = ?
        ORDER BY "started_at" DESC, "id" DESC LIMIT 1`,
       this.namespace,
       runId,
       stepId
     )
-    if (!row) return { found: false, input: undefined }
-    return { found: true, input: asJsonValue(row.input, JSON_ENCODING) }
+    if (!row) return { found: false, input: undefined, validated: false }
+    const validated =
+      row.outcome !== null && row.error_code !== "step_input_invalid" && row.error_code !== "step_input_missing"
+    return { found: true, input: asJsonValue(row.input, JSON_ENCODING), validated }
   }
 
   async listSteps(runId: string, params?: PageRequest): Promise<Page<StepAttemptRecord>> {
@@ -762,6 +768,26 @@ export class SqlitePipeStore implements PipeStore {
   }
 
   #finalize(runId: string, finalize: StepFinalize): void {
+    if (Object.hasOwn(finalize, "input")) {
+      this.#execute(
+        `UPDATE "pipes_step_attempts" SET "status" = ?, "directive" = ?, "input" = ?, "output" = ?, "outcome" = ?,
+          "metrics" = ?, "error_code" = ?, "error_message" = ?, "finished_at" = ?
+         WHERE "namespace_id" = ? AND "run_id" = ? AND "step_key" = ?`,
+        finalize.status,
+        finalize.directive,
+        stringify(finalize.input),
+        stringify(finalize.output),
+        stringify(finalize.outcome),
+        stringify(finalize.metrics),
+        finalize.errorCode,
+        finalize.errorMessage,
+        finalize.finishedAt,
+        this.namespace,
+        runId,
+        finalize.stepKey
+      )
+      return
+    }
     this.#execute(
       `UPDATE "pipes_step_attempts" SET "status" = ?, "directive" = ?, "output" = ?, "outcome" = ?, "metrics" = ?,
         "error_code" = ?, "error_message" = ?, "finished_at" = ?
@@ -782,18 +808,34 @@ export class SqlitePipeStore implements PipeStore {
 
   /** Map SQLite's column-only unique error on `pipes_runs.external_key` to the active vs global conflict code. */
   #throwExternalKeyViolation(run: NewRun): never {
-    if (this.#uniqueExternalKey === "active") externalKeyConflict(run)
-    if (this.#uniqueExternalKey === true) duplicateExternalKey(run)
-    // When opened with default `false` against a database carrying a previously created additive index,
-    // inspect which index is installed so conflict codes match PostgreSQL.
     const indexes = this.#allRows<{ readonly name: string }>(
       `SELECT "name" FROM "sqlite_master" WHERE "type" = 'index' AND "tbl_name" = 'pipes_runs' AND "name" IN (?, ?)`,
       UNIQUE_EXTERNAL_KEY_INDEX,
       UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX
     ).map(row => row.name)
-    if (indexes.includes(UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX) && !indexes.includes(UNIQUE_EXTERNAL_KEY_INDEX)) {
-      externalKeyConflict(run)
+    const hasGlobal = indexes.includes(UNIQUE_EXTERNAL_KEY_INDEX)
+    const hasActive = indexes.includes(UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX)
+
+    if (hasGlobal && hasActive) {
+      // Both additive indexes exist: query whether an active run conflicts to distinguish active vs historical collisions.
+      const activeConflict =
+        run.externalKey !== null
+          ? this.#firstRow<{ readonly one: number }>(
+              `SELECT 1 AS "one" FROM "pipes_runs"
+               WHERE "namespace_id" = ? AND "workflow_id" = ? AND "external_key" = ?
+                 AND "status" IN ${ACTIVE_RUN_STATUSES_SQL}
+               LIMIT 1`,
+              this.namespace,
+              run.workflowId,
+              run.externalKey
+            )
+          : undefined
+      if (activeConflict) externalKeyConflict(run)
+      duplicateExternalKey(run)
     }
+    if (hasActive) externalKeyConflict(run)
+    if (hasGlobal) duplicateExternalKey(run)
+    if (this.#uniqueExternalKey === "active") externalKeyConflict(run)
     duplicateExternalKey(run)
   }
 

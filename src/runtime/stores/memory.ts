@@ -331,6 +331,9 @@ export class MemoryPipeStore implements PipeStore {
     const finalize = params.finalize
       ? {
           ...params.finalize,
+          ...(Object.hasOwn(params.finalize, "input")
+            ? { input: params.finalize.input === undefined ? null : clone(params.finalize.input) }
+            : {}),
           output: params.finalize.output === undefined ? null : clone(params.finalize.output),
           outcome: params.finalize.outcome === undefined ? null : clone(params.finalize.outcome),
           metrics: clone(params.finalize.metrics),
@@ -353,6 +356,9 @@ export class MemoryPipeStore implements PipeStore {
     if (!run || isTerminalRun(run.status) || run.transitionSeq > expectedSeq) return false
     const clonedFinalize: StepFinalize = {
       ...finalize,
+      ...(Object.hasOwn(finalize, "input")
+        ? { input: finalize.input === undefined ? null : clone(finalize.input) }
+        : {}),
       output: finalize.output === undefined ? null : clone(finalize.output),
       outcome: finalize.outcome === undefined ? null : clone(finalize.outcome),
       metrics: clone(finalize.metrics),
@@ -419,8 +425,10 @@ export class MemoryPipeStore implements PipeStore {
     const latest = (this.#steps.get(runId) ?? [])
       .filter(s => s.stepId === stepId)
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt) || b.id.localeCompare(a.id))[0]
-    if (!latest) return { found: false, input: undefined }
-    return { found: true, input: clone(latest.input) }
+    if (!latest) return { found: false, input: undefined, validated: false }
+    const validated =
+      latest.outcome !== null && latest.errorCode !== "step_input_invalid" && latest.errorCode !== "step_input_missing"
+    return { found: true, input: clone(latest.input), validated }
   }
 
   async listSteps(runId: string, params?: PageRequest): Promise<Page<StepAttemptRecord>> {
@@ -637,6 +645,9 @@ export class MemoryPipeStore implements PipeStore {
     if (!step) return
     step.status = finalize.status
     step.directive = finalize.directive
+    if (Object.hasOwn(finalize, "input")) {
+      step.input = finalize.input === undefined ? null : finalize.input
+    }
     step.output = finalize.output === undefined ? null : finalize.output
     step.outcome = finalize.outcome ?? null
     step.metrics = finalize.metrics

@@ -37,6 +37,7 @@ const ChargeInput = z.object({
   currency: z.string().default("EUR"),
 })
 type ChargeIn = z.input<typeof ChargeInput>
+type ChargeOut = z.infer<typeof ChargeInput>
 
 const ShipInput = z.object({
   trackingHint: z.string(),
@@ -140,10 +141,10 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
         input: { cardToken: "tok_abc" },
       })
       expectTypeOf(orderTriggered.run).toEqualTypeOf<
-        PipeRun<OrderOut, "charge" | "ship", ChargeIn, { shipped: boolean; code: string }>
+        PipeRun<OrderOut, "charge" | "ship", ChargeOut, { shipped: boolean; code: string }>
       >()
       expectTypeOf(orderTriggered.run.state).toEqualTypeOf<DeepReadonly<OrderOut>>()
-      expectTypeOf(orderTriggered.run.input).toEqualTypeOf<ChargeIn | null>()
+      expectTypeOf(orderTriggered.run.input).toEqualTypeOf<ChargeOut | null>()
       expectTypeOf(orderTriggered.run.output).toEqualTypeOf<{ shipped: boolean; code: string } | null>()
       expectTypeOf(orderTriggered.run.currentStep).toEqualTypeOf<"charge" | "ship" | null>()
 
@@ -163,13 +164,13 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
       // 2. listRuns({ workflowId }) narrows Page run type and step filter
       const orderPage = await client.listRuns({ workflowId: "order-flow", step: "ship" })
       expectTypeOf(orderPage).toEqualTypeOf<
-        Page<PipeRun<OrderOut, "charge" | "ship", ChargeIn, { shipped: boolean; code: string }>>
+        Page<PipeRun<OrderOut, "charge" | "ship", ChargeOut, { shipped: boolean; code: string }>>
       >()
 
       const allPage = await client.listRuns({ status: "running" })
       expectTypeOf(allPage).toEqualTypeOf<
         Page<
-          | PipeRun<OrderOut, "charge" | "ship", ChargeIn, { shipped: boolean; code: string }>
+          | PipeRun<OrderOut, "charge" | "ship", ChargeOut, { shipped: boolean; code: string }>
           | PipeRun<TicketOut, "intake" | "draft" | "resolve", null, { resolution: "fixed" }>
           | PipeRun<DefaultOnlyOut, "ping", null, { pong: boolean }>
         >
@@ -178,7 +179,7 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
       // 3. getRun & waitForRun
       const narrowedOrder = await client.getRun<"order-flow">("run_1")
       expectTypeOf(narrowedOrder).toEqualTypeOf<
-        PipeRun<OrderOut, "charge" | "ship", ChargeIn, { shipped: boolean; code: string }>
+        PipeRun<OrderOut, "charge" | "ship", ChargeOut, { shipped: boolean; code: string }>
       >()
 
       const waitedTicket = await client.waitForRun<"support-triage">("run_2", {
@@ -489,5 +490,33 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
     }
 
     expect(verifyNegative).toBeTypeOf("function")
+  })
+
+  it("types TriggerOptions.input as raw schema input and PipeRun.input as transformed schema output", () => {
+    const transformWf = defineWorkflow({
+      id: "transform-input",
+      state: DefaultOnlyState,
+      steps: ({ step }) => [
+        step("parse", {
+          input: z.string().transform(raw => ({ raw })),
+          run: ({ input }) => ({ echoed: input.raw }),
+        }),
+      ],
+    })
+
+    const transformServer = new PipeServer({ workflows: [transformWf] })
+    const httpClient = PipeClient.http<typeof transformServer>({ baseUrl: "http://127.0.0.1:3000/v1" })
+
+    const verifyTransform = async () => {
+      const triggered = await httpClient.trigger("transform-input", { input: "hello" })
+      expectTypeOf(triggered.run.input).toEqualTypeOf<{ raw: string } | null>()
+      expectTypeOf(triggered.run).toEqualTypeOf<PipeRun<DefaultOnlyOut, "parse", { raw: string }, { echoed: string }>>()
+      expectTypeOf<InferWorkflowInput<typeof transformWf>>().toEqualTypeOf<string>()
+
+      // @ts-expect-error TriggerOptions.input expects raw string, not transformed { raw: string }
+      await httpClient.trigger("transform-input", { input: { raw: "hello" } })
+    }
+
+    expect(verifyTransform).toBeTypeOf("function")
   })
 })
