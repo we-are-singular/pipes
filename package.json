@@ -1,6 +1,6 @@
 {
   "name": "@we-are-singular/pipes",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Embeddable TypeScript durable workflow orchestrator with immutable Immer state, OpenWorkflow execution, and framework-agnostic HTTP control APIs.",
   "keywords": [
     "durable",
