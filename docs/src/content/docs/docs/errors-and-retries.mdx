@@ -17,7 +17,7 @@ Pipes separates business retries (work ran cleanly but missed criteria) from inf
 | **Triggered by** | Returning `retry({ input?, patch?, note?, delayMs? })` from `pipe()` | Uncaught error in `run()`, `pipe()`, or `ctx`, or `step_timeout` |
 | **Counter** | `attempt` (`1..maxAttempts`); resets `infraAttempt = 1` | `infraAttempt` (`1..retryPolicy.maximumAttempts`) |
 | **Default limit** | `3` (`DEFAULT_MAX_ATTEMPTS`) | `1` (`DEFAULT_STEP_RETRY_POLICY.maximumAttempts`, opt-in) |
-| **Delay** | Optional `delayMs` | Exponential backoff (`initialIntervalMs * backoffCoefficient ** (infraAttempt - 1)`, capped at `maximumIntervalMs`) |
+| **Delay** | Optional `delayMs` (parks durably in `"sleeping"`) | Exponential backoff (`initialIntervalMs * backoffCoefficient ** (infraAttempt - 1)`, capped at `maximumIntervalMs`; parks durably in `toStatus: "sleeping"` via `outcome: "infra_retry"`) |
 | **State patched?** | Yes | No (state remains at pre-step snapshot) |
 | **Counts against `maxTransitions`?** | Yes | No |
 | **When exhausted** | Applies [`onExhausted`](/docs/reference/directives/) (`"fail"`, `{ waitFor }`, `{ goto }`) | **Always fails** immediately (`status: "failed"`, `retryable: false`); never triggers `onExhausted` |

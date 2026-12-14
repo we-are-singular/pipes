@@ -3,6 +3,22 @@ title: Changelog
 description: Release history for @we-are-singular/pipes.
 ---
 
+## v0.4.0 (2026-12-14)
+
+### Breaking Changes
+
+- **core / runtime:** replace `defineWorkflow.concurrencyKey` and server/API-wide `uniqueExternalKey` (`duplicate_external_key`) with unified per-workflow `key?: ({ input, state }) => string | null` and `overlap?: "reject" | "queue" | "allow"` on `defineWorkflow()` (defaulting to `"reject"` when `key` is set and `"allow"` when omitted).
+
+### Features
+
+- **core:** narrow `signalName` and `signalData` automatically as a discriminated union inside `pipe()` from declared step-level and inline workflow-level `signals` schemas, eliminating manual `as` casts and redundant `Schema.parse()` calls.
+- **runtime:** append immutable storage migration `v4` (`004_workflow_unique_key`: `pipes_runs.unique_key` + `pipes_runs_unique_active_key_idx`) so `"reject"`, `"queue"`, and `"allow"` workflows coexist on one `PipeServer` and database; expose `WorkflowOverlap` on `WorkflowGraph` and `WorkflowInfo`.
+- **examples:** migrate `fastify-sqlite`, `postgres-workers`, `support-triage-aml`, and `ai-steps` to `key` + `overlap` and automatic `signalData` narrowing.
+
+### Documentation
+
+- document automatic `signalName`/`signalData` narrowing, unified `key` + `overlap`, immutable migration `v4`, and dogfood clarity notes across guides, reference, cookbooks, and `/llms.txt`.
+
 ## v0.3.1 (2026-12-14)
 
 ### Bug Fixes

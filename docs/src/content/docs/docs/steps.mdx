@@ -170,7 +170,7 @@ Every `run(args)` receives [`StepRunContext`](/docs/reference/steps/), and `pipe
 | `infraAttempt` | `run`, `pipe` | `number` | 1-based uncaught-error retry under `step.retryPolicy`. |
 | `runId`, `workflowId`, `stepId` | `run`, `pipe` | `string` | Current run, workflow, and step IDs. |
 | `externalKey` | `run`, `pipe` | `string \| null` | Domain key passed to `client.trigger()`, or `null`. |
-| `recordMetrics(metrics)` | `run`, `pipe` | `(m: StepMetrics) => void` | Record additive [`StepMetrics`](/docs/reference/steps/#recording-metrics) counters, spans, and metadata. |
+| `recordMetrics(metrics)` | `run`, `pipe` | `(m: StepMetrics) => void` | Record additive [`StepMetrics`](/docs/reference/steps/#recording-metrics) `counters`, `spans`, and `meta`. |
 | `output` | `pipe` only | `TOutput` | Validated return value of `run()` (`undefined` when `run` is omitted). |
 | `signalName` | `pipe` only | Discriminated literal union \| `undefined` (or `string \| undefined`) | Signal name that woke `waitFor(...)`, or `undefined` on normal entry. Narrows `signalData` automatically when `signals` are declared. |
 | `signalData` | `pipe` only | Narrowed per `signalName` (or `unknown` without `signals`) | Waking signal payload validated against declared `signals` schemas (step schemas override workflow schemas); cleared on the next hop. |

@@ -152,7 +152,7 @@ for (const entry of history) {
 | `id`, `runId` | `string` | Unique transition row ID and owning run ID. |
 | `seq` | `number` | Dense, monotonic sequence number starting at `0` (`"created"`). Matches `run.transitionSeq` at the tip. |
 | `stepKey` | `string \| null` | Matching [`StepAttemptRecord.stepKey`](#stepattemptrecord) on step-driven transitions, the `waitKey` on `signal_received` / `wait_timeout` transitions (when present), and `null` on `"created"` and delayed final-step completion (`"sleep"` → `"completed"`). |
-| `fromStep`, `toStep` | `TStepId \| null` | Step active before and after the transition. |
+| `fromStep`, `toStep` | `TStepId \| null` | Step active before and after the transition (`fromStep` is `null` on `"created"`; `toStep` is `null` on `"completed"` and retains the failing `stepId` on terminal `"fail"` / `"exhausted"` / `"wait_timeout"` transitions). |
 | `fromStatus`, `toStatus` | `RunStatus \| null` / `RunStatus` | Run status before (`null` on `"created"`) and after the transition. |
 | `outcome` | Transition outcome union | One of `"created"`, `"next"`, `"done"`, `"goto"`, `"retry"`, `"infra_retry"`, `"wait"`, `"signal_received"`, `"wait_timeout"`, `"sleep"` (used when a final-step `next(..., { delayMs })` parks before completion), `"exhausted"`, `"fail"`, or `"cancel"` (`"cancel"` is reserved; `cancel()` updates `PipeRun.status` / `finishedAt` and emits `"workflow:cancel"` without appending a transition row). |
 | `visit`, `attempt` | `number` | Active visit and semantic attempt counters recorded with this transition. |

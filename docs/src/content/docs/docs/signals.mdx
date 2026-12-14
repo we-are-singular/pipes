@@ -305,7 +305,7 @@ const cooldown = step({
 })
 ```
 
-- `next(patch, { delayMs })` commits `patch`, records `StepAttemptRecord.status = "succeeded"` with the step's validated `output`, sets `run.status = "sleeping"`, frees the worker slot and any entity lock, and advances to `steps[i + 1]` (or completes on the final step) once `delayMs` elapses.
+- `next(patch, { delayMs })` commits `patch`, records `StepAttemptRecord.status = "succeeded"` with the step's validated `output`, sets `run.status = "sleeping"` (with `run.currentStep` already pointing at the destination `steps[i + 1]`, or staying on the final step when delaying completion), frees the worker slot and any entity lock, and executes `steps[i + 1]` (or completes on the final step) once `delayMs` elapses.
 - Use `goto(target, { delayMs, input?, patch? })` to sleep before jumping to another step, or `retry({ delayMs, input?, patch? })` to sleep before re-running the current step.
 - [`client.cancel(runId)`](/docs/reference/pipe-client/) cancels a `waiting` or `sleeping` run immediately; future signals reject with `410 run_finished` and expired timers do nothing.
 

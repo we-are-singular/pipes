@@ -224,8 +224,8 @@ Both `StepRunContext` and `StepPipeContext` expose `history`, a deterministic in
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| `history.last(step?)` | `(step?: StepRef \| string) => StepHistoryEntry \| undefined` | Returns the most recent entry for `step`, or the latest entry in the run when omitted. Pass a `StepDefinition` reference (for typed multi-file lookup) or a step ID string. |
-| `history.all(step?)` | `(step?: StepRef \| string) => readonly StepHistoryEntry[]` | Returns all chronological entries for `step` (including retries and waits), or all entries in the run when omitted. |
+| `history.last(step?)` | `(step?: StepRef \| string) => StepHistoryEntry \| undefined` | Returns the most recent entry for `step`, or the latest entry in the run when omitted. Pass a `StepDefinition` reference (`StepRef`) for typed `input`/`output` narrowing; passing a step ID string or omitting the argument returns `StepHistoryEntry<unknown, unknown>`. |
+| `history.all(step?)` | `(step?: StepRef \| string) => readonly StepHistoryEntry[]` | Returns all chronological entries for `step` (including retries and waits), or all entries in the run when omitted. Same narrowing rule as `history.last(step?)`. |
 
 Passing an imported `StepDefinition` (`StepRef`) narrows `entry.input` and `entry.output` automatically:
 
