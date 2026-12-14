@@ -187,7 +187,7 @@ Each helper accepts the same `TSource` shapes as [`ExtractWorkflows<TSource>`](#
 - `InferWorkflowState<TSource, TId>` resolves the frozen [`DeepReadonly`](/docs/reference/runs/#piperun) state snapshot shape returned on `PipeRun["state"]`.
 - `InferSignalPayload<TSource, TSignal>` resolves the input payload type for a declared signal from either `defineWorkflow({ signals })` or `defineStep({ signals })` (or `unknown` for undeclared/ad-hoc signals).
 - `InferSignalOptions<TSource>` resolves the narrowed `SignalOptions` (`patch` and `goto` step union) accepted by `client.signal(..., options)`.
-- `InferRetryOptions<TSource>` resolves the narrowed `RetryOptions` (`patch`, `startAt` step union, `input`, `note`) accepted by `client.retry(runId, options)`.
+- `InferRetryOptions<TSource>` resolves the narrowed `RetryOptions` (`patch`, `startAt` step union, `input`, `note`) accepted by `client.retry(runId, options)`. Because a bare `runId` does not identify a workflow or step at compile time, `retry(runId, { input })` validates `input` eagerly at runtime (`400 step_input_invalid` / `step_input_missing`) rather than statically narrowing `input` by `runId`.
 
 ```ts
 import {

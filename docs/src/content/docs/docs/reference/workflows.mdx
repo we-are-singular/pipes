@@ -29,6 +29,9 @@ const step = defineStep<OrderState>()
 
 const validate = step({
   id: "validate",
+  label: "Validate order",
+  maxAttempts: 3,
+  maxVisits: 5,
   input: z.object({ sku: z.string(), qty: z.number().int().positive() }),
   output: z.object({ needsApproval: z.boolean(), totalCents: z.number() }),
   async run({ input, state, ctx }) {
@@ -43,17 +46,20 @@ const validate = step({
 
 const ship = step({
   id: "ship",
+  meta: { category: "io" },
   input: z.object({ totalCents: z.number() }),
   output: z.object({ trackingCode: z.string() }),
   async run({ input, state, ctx }) {
     const shipment = await ctx.shipping.dispatch(state.orderId, input.totalCents)
     return { trackingCode: shipment.trackingCode }
   },
-  pipe: ({ output, next }) => next({ trackingCode: output.trackingCode }),
+  pipe: ({ output, done }) => done({ trackingCode: output.trackingCode }),
 })
 
 const awaitApproval = step({
   id: "await_approval",
+  timeoutMs: 60_000,
+  meta: { category: "human" },
   input: z.object({ totalCents: z.number() }),
   pipe({ input, signalName, signalData, waitFor, goto, fail }) {
     if (signalName !== "approval") return waitFor("approval", { meta: { totalCents: input.totalCents } })
@@ -230,7 +236,7 @@ import type {
 import type { orderWorkflow } from "./workflows/order.ts"
 
 type OrderTriggerInput = InferWorkflowInput<typeof orderWorkflow>       // { sku: string; qty: number }
-type OrderCompletionOutput = InferWorkflowOutput<typeof orderWorkflow>  // { trackingCode: string } | void
+type OrderCompletionOutput = InferWorkflowOutput<typeof orderWorkflow>  // { trackingCode: string }
 type OrderStateIn = InferWorkflowStateInput<typeof orderWorkflow>       // { orderId: string; approved?: boolean; ... }
 type OrderStateSnapshot = InferWorkflowState<typeof orderWorkflow>      // DeepReadonly<{ orderId: string; approved: boolean; ... }>
 ```
@@ -253,7 +259,7 @@ const graph = orderWorkflow.toGraph()
 //   steps: [
 //     { id: "validate", index: 0, label: "Validate order", maxAttempts: 3, maxVisits: 5 },
 //     { id: "ship", index: 1, meta: { category: "io" } },
-//     { id: "await_approval", index: 2, timeoutMs: 60000, meta: { category: "human" } },
+//     { id: "await_approval", index: 2, meta: { category: "human" }, timeoutMs: 60000 },
 //   ],
 //   edges: [
 //     { from: "validate", to: "ship", kind: "next" },

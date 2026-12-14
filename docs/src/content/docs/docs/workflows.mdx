@@ -189,9 +189,9 @@ Inside `run()` and `pipe()`, `state` is deeply frozen on both fresh and replayed
 
 After patching, Pipes validates the next state with `workflow.state` (preserving schema `.default()`/`.transform()` normalizations in both state and transition patches). Validation failures fail the run immediately with [`NonRetriableError`](/docs/reference/errors/) (`code: "state_validation_failed"`).
 
-Before and after validation, Pipes enforces JSON serializability for SQLite `TEXT` and PostgreSQL `jsonb` across `state`, step `input`/`output`, wait `meta`, and signal payloads. Non-JSON values throw `NonRetriableError` (`code: "state_not_serializable"`, `details: { path }`):
+Before and after validation, Pipes enforces JSON serializability for SQLite `TEXT` and PostgreSQL `jsonb` across `state`, step `input`/`output`, wait `meta`, `metrics`, and signal payloads. Non-JSON values fail with distinct error codes (`NonRetriableError` with `code: "state_not_serializable"` for state/meta/metrics, `code: "step_input_invalid"` / `"step_output_invalid"` for step inputs/outputs, and `PipeError` with `code: "signal_invalid"` for `client.signal()` payloads/patches, each carrying `details: { path }`):
 
-| Allowed in state / I/O | Rejected (`state_not_serializable`) |
+| Allowed in state / I/O | Rejected |
 | --- | --- |
 | Plain objects (`{}` or `Object.create(null)`), arrays, strings, finite numbers, booleans, `null` | `Date`, `Map`, `Set`, `RegExp`, `Error`, class instances |
 | Optional properties with value `undefined` (stripped cleanly) | `BigInt`, `NaN`, `Infinity`, `-Infinity`, functions, symbol keys |

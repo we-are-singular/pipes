@@ -79,7 +79,7 @@ export const syncBatch = step({
 
 [`client.cancel(runId)`](/docs/reference/pipe-client/) is durable-first and cluster-safe across single-node SQLite and multi-node PostgreSQL deployments:
 
-1. **Commits durably first:** Writes `status = "canceled"`, appends a `cancel` transition, expires pending buffered signals, and releases any `concurrencyKey` lock in one transaction. Mid-step workers are fenced by `transition_seq` and cannot overwrite state later.
+1. **Commits durably first:** Updates `status = "canceled"` (and marks running step attempts `"canceled"`), expires pending buffered signals, and releases any `concurrencyKey` lock in one transaction without appending a `pipes_transitions` row. Mid-step workers are fenced by `transition_seq` and cannot overwrite state later.
 2. **Aborts active workers across nodes:** Aborts any local worker immediately and broadcasts cancellation to remote PostgreSQL workers via `LISTEN`/`NOTIFY` (`worker.cancelCheckMs` fallback polls durable cancels if notifications are disabled or interrupted).
 3. **Emits lifecycle hooks and stops waits:** Emits [`workflow:cancel`](/docs/reference/hooks/) and stops pending `waitFor()` waits or `delayMs` sleep timers.
 

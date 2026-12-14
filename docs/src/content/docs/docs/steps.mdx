@@ -133,7 +133,7 @@ const awaitApproval = step({
 
 Both `StepRunContext` and `StepPipeContext` expose a minimal 2-method read-only `history` ledger reconstructed deterministically from replay outcomes:
 
-- **`history.last(step?)`:** Returns the latest [`StepHistoryEntry`](/docs/reference/steps/#stephistoryentry) for `step` (or across the whole run if omitted), or `undefined`. Pass a `StepDefinition` reference in multi-file workflows for full input/output type inference, or a step ID string in inline workflows.
+- **`history.last(step?)`:** Returns the latest [`StepHistoryEntry`](/docs/reference/steps/#stephistoryentry-shape-ok-discriminated-union) for `step` (or across the whole run if omitted), or `undefined`. Pass a `StepDefinition` reference in multi-file workflows for full input/output type inference, or a step ID string in inline workflows.
 - **`history.all(step?)`:** Returns the chronological `readonly StepHistoryEntry[]` for `step` (including retries), or all entries in the run if omitted.
 
 Entries are discriminated on `ok`:

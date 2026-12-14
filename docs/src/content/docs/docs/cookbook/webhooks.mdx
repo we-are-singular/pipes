@@ -226,7 +226,7 @@ const server = new PipeServer({
   uniqueExternalKey: "active",
   logger: { level: "silent" },
   hooks: {
-    // Pipes awaits promises returned from hook handlers before committing the next step.
+    // Pipes awaits promises returned from hook handlers before advancing to the next step.
     // Fire-and-forget async I/O (with `.catch`) keeps notifications off the workflow critical path.
     "step:transition": event => {
       void pushNotification(
@@ -305,7 +305,7 @@ ord-100 -> status=fulfilled, output={"orderId":"ord-100","verificationRef":"ver-
 hooks captured -> 6 non-blocking events
 ```
 
-`firstStatus` is `202` when the webhook arrives before `awaitWebhook` finishes parking (buffered durably and drained immediately on park), or `200` if `awaitWebhook` is already parked.
+`firstStatus` is `202` when the webhook arrives before `awaitWebhook` finishes parking (buffered durably and drained immediately on park), or `200` if `awaitWebhook` is already parked. `replay.delivered` is `true` only if `awaitWebhook` parked and consumed the buffered signal before the replay arrived (otherwise `false`).
 
 ## Key takeaways
 
@@ -313,13 +313,13 @@ hooks captured -> 6 non-blocking events
 1. **Raw-body HMAC, then edge validation.** `handleVendorWebhook` hashes `await request.text()` before parsing JSON and validates with `VendorWebhook.safeParse(body)` prior to [`client.signal()`](/docs/reference/pipe-client/), returning HTTP `400` to malformed callers instead of waking the worker and failing the run with [`signal_validation_failed`](/docs/reference/errors/).
 2. **Idempotent webhook delivery and active-key uniqueness.** Forwarding `x-vendor-delivery-id` as `idempotencyKey` makes vendor retries safe: replays return a [`SignalReceipt`](/docs/reference/pipe-client/) with `{ duplicate: true }`, while reusing a delivery ID with a different body throws `409` [`idempotency_conflict`](/docs/reference/errors/). Setting `uniqueExternalKey: "active"` blocks overlapping verification runs for the same order while allowing a fresh run after a prior run completes or fails.
 3. **Pure wait steps with `pipe` only.** `awaitWebhook` has no side effects before parking, so it omits `run` and puts [`waitFor()`](/docs/reference/directives/), [`fail()`](/docs/reference/directives/), and `next()` in `pipe`. Early webhooks buffer durably and drain automatically when `waitFor()` executes.
-4. **Non-blocking enriched [`PipeHooks`](/docs/reference/hooks/).** Pipes awaits promises returned by hook handlers before committing the next transition. `step:transition`, `workflow:complete`, and `workflow:fail` all carry `workflowId` and `externalKey`; fire-and-forget async I/O (`void pushNotification(...).catch(...)`) keeps downstream webhook or Slack latency off the workflow critical path.
+4. **Non-blocking enriched [`PipeHooks`](/docs/reference/hooks/).** Hooks fire **after** the matching transition commits (on the node that committed it), and Pipes awaits promises returned by hook handlers before advancing to the next step. `step:transition`, `workflow:complete`, and `workflow:fail` all carry `workflowId` and `externalKey`; fire-and-forget async I/O (`void pushNotification(...).catch(...)`) keeps downstream webhook or Slack latency off the workflow critical path.
 </Steps>
 
 ## Failure and security notes
 
 - **Edge validation vs. worker signal validation.** `signals: { vendor_webhook: VendorWebhook }` on [`defineWorkflow()`](/docs/reference/workflows/) guards the worker on resume (failing the run with `signal_validation_failed` on bad payloads from any caller). Keep edge validation in your webhook route so bad third-party payloads return `400` without harming the active run.
-- **At-least-once hook delivery.** Hooks fire before the transition commits, so a worker crash between hook and commit can replay a hook. Key downstream alerts by `(runId, transitionSeq)` or `(runId, stepId, signal)`.
+- **At-least-once hook delivery.** Hooks fire **after** the matching transition commits (on the node that committed it), so a worker crash before the enclosing OpenWorkflow step finishes can replay a hook. Key downstream alerts by `(runId, transitionSeq)` or `(runId, stepId, signal)`.
 - **Handling `410 run_finished`.** Late webhooks arriving after completion throw [`PipeError`](/docs/reference/errors/) (`status: 410`, `code: "run_finished"`). Return `200` if you want the vendor to stop retrying, or surface `410` for ops alerting.
 - **Adding SLA timers to webhook waits.** Need automatic reminders or escalation if the vendor never calls back? Pair this handler with `waitFor()` timeouts in [Delays & SLA timeouts](/docs/cookbook/delays-and-timeouts/).
 

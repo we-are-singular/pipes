@@ -9,7 +9,7 @@ Every workflow run in Pipes maintains three durable projections designed to powe
 
 `PipeRun<TState, TStepId, TInput, TOutput>` is the live snapshot of a workflow run returned by [`trigger()`](/docs/reference/pipe-client/#method-semantics), [`getRun()`](/docs/reference/pipe-client/#method-semantics), [`listRuns()`](/docs/reference/pipe-client/#method-semantics), [`cancel()`](/docs/reference/pipe-client/#method-semantics), [`retry()`](/docs/reference/pipe-client/#method-semantics), [`waitForRun()`](/docs/reference/pipe-client/#method-semantics), and [`GET /v1/runs/:runId`](/docs/reference/http-endpoints/#7-get-runsrunid).
 
-`run.state` is typed as `DeepReadonly<TState>` (matching Immer's runtime freeze), `run.input` preserves the immutable primer input passed at trigger/retry time (`TInput | null`), and `run.output` holds the final step's output once `status === "completed"` (`TOutput | null`). When passing `run.state` to helper functions outside step handlers, annotate parameters with `DeepReadonly<MyState>`, `PipeRun<MyState>["state"]`, or [`InferWorkflowState<WorkerServer, "my-workflow">`](/docs/reference/pipe-client/#type-inference-helpers).
+`run.state` is typed as `DeepReadonly<TState>` (matching Immer's runtime freeze), `run.input` preserves the validated immutable primer input (`StandardSchemaV1.InferOutput`, typed as `TInput | null`) passed at trigger/retry time, and `run.output` holds the final step's output once `status === "completed"` (`TOutput | null`). When passing `run.state` to helper functions outside step handlers, annotate parameters with `DeepReadonly<MyState>`, `PipeRun<MyState>["state"]`, or [`InferWorkflowState<WorkerServer, "my-workflow">`](/docs/reference/pipe-client/#type-inference-helpers).
 
 ### Inspecting inputs, outputs, waits, errors, and metrics
 
@@ -64,12 +64,12 @@ switch (run.status) {
 | `status` | `RunStatus` | Active states: `"pending"`, `"running"`, `"waiting"`, `"sleeping"`. Terminal states: `"completed"`, `"failed"`, `"canceled"`. |
 | `currentStep` | `TStepId \| null` | Step currently executing, parked, or where execution last stopped; `null` only if unset. |
 | `state` | `DeepReadonly<TState>` | Frozen snapshot of the latest committed, schema-validated JSON state. |
-| `input` | `TInput \| null` | Immutable workflow primer input passed at `trigger()` or `retry()` time, or `null` when omitted / `void`. |
+| `input` | `TInput \| null` | Validated immutable workflow primer input (`StandardSchemaV1.InferOutput`) persisted at `trigger()` or `retry()` time, or `null` when omitted / `void`. |
 | `output` | `TOutput \| null` | Final step output persisted when `status === "completed"`, or `null` while active, failed, canceled, or when the final step returned `void`. |
 | `waiting` | `WaitInfo \| null` | Non-null while `status === "waiting"`, populated by [`waitFor()`](/docs/reference/directives/#pause-directive) or [`onExhausted: { waitFor }`](/docs/reference/directives/#exhaustedpolicy). Carries `{ signal, stepId, waitKey, meta?, requestedAt, expiresAt }`. |
 | `error` | `RunError \| null` | Non-null when `status === "failed"`. Carries `{ code, message, stepId, retryable }`. See [Errors & error codes](/docs/reference/errors/) for all `code` values. |
 | `metrics` | `RunMetrics` | Cumulative `{ durationMs, stepCount, counters }` rollup across finalized attempts. See [Recording metrics](/docs/reference/steps/#recording-metrics). |
-| `totalTransitions` | `number` | Count of semantic transitions applied so far (bounded by `workflow.maxTransitions`). |
+| `totalTransitions` | `number` | Count of semantic transitions applied so far (bounded by `workflow.maxTransitions`). A delayed final-step `next(..., { delayMs })` increments `totalTransitions` once while recording both `"sleep"` and `"next"` rows in `pipes_transitions`. |
 | `stepVisits` | `Readonly<Record<string, number>>` | Map of `stepId -> visitCount` across the run (each bounded by `step.maxVisits`). |
 | `transitionSeq` | `number` | Monotonic sequence number matching the latest [`TransitionRecord.seq`](#transitionrecord). |
 | `createdAt`, `startedAt`, `updatedAt`, `finishedAt` | `string` / `string \| null` | ISO-8601 UTC timestamps tracking creation, first execution, latest commit, and terminal completion. |
@@ -151,7 +151,7 @@ for (const entry of history) {
 | --- | --- | --- |
 | `id`, `runId` | `string` | Unique transition row ID and owning run ID. |
 | `seq` | `number` | Dense, monotonic sequence number starting at `0` (`"created"`). Matches `run.transitionSeq` at the tip. |
-| `stepKey` | `string \| null` | Matching [`StepAttemptRecord.stepKey`](#stepattemptrecord) for step-driven transitions, or `null` for run-level events (`created`, `wait_timeout`, etc.). |
+| `stepKey` | `string \| null` | Matching [`StepAttemptRecord.stepKey`](#stepattemptrecord) on step-driven transitions, the `waitKey` on `signal_received` / `wait_timeout` transitions (when present), and `null` on `"created"` and delayed final-step completion (`"sleep"` → `"completed"`). |
 | `fromStep`, `toStep` | `TStepId \| null` | Step active before and after the transition. |
 | `fromStatus`, `toStatus` | `RunStatus \| null` / `RunStatus` | Run status before (`null` on `"created"`) and after the transition. |
 | `outcome` | Transition outcome union | One of `"created"`, `"next"`, `"done"`, `"goto"`, `"retry"`, `"infra_retry"`, `"wait"`, `"signal_received"`, `"wait_timeout"`, `"sleep"` (used when a final-step `next(..., { delayMs })` parks before completion), `"exhausted"`, `"fail"`, or `"cancel"` (`"cancel"` is reserved; `cancel()` updates `PipeRun.status` / `finishedAt` and emits `"workflow:cancel"` without appending a transition row). |
