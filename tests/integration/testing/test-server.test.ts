@@ -65,10 +65,11 @@ describe.concurrent("testing/createTestServer", () => {
     }
   })
 
-  it("supports runUntilDone, runUntilWaiting, recordedHooks, { input, state } options, and uniqueExternalKey: 'active'", async () => {
+  it("supports runUntilDone, runUntilWaiting, recordedHooks, { input, state } options, and overlap: 'reject'", async () => {
     const wf = defineWorkflow({
       id: "typed-harness",
       state: State,
+      overlap: "reject",
       signals: { approve: z.object({ ok: z.boolean() }) },
       steps: ({ step }) => [
         step("prepare", {
@@ -79,8 +80,7 @@ describe.concurrent("testing/createTestServer", () => {
             if (signalName === undefined) {
               return waitFor("approve", { timeoutMs: 2_000, onTimeout: "fail" })
             }
-            const { ok } = signalData as { ok: boolean }
-            return ok
+            return signalData.ok
               ? done({ decision: output.prepared })
               : fail("Rejected", { code: "rejected", patch: { decision: "no" } })
           },
@@ -121,7 +121,6 @@ describe.concurrent("testing/createTestServer", () => {
 
     const t = await createTestServer({
       workflows: [wf, fastWf, timeoutWf, errorWf],
-      uniqueExternalKey: "active",
     })
     try {
       // `runUntilDone` triggers with typed `{ input }` (omitting defaulted `state`) and resolves with typed `output`.
@@ -133,7 +132,7 @@ describe.concurrent("testing/createTestServer", () => {
         externalKey: "fast-1",
       })
 
-      // `runUntilWaiting` resolves once parked, and `uniqueExternalKey: "active"` blocks overlapping triggers.
+      // `runUntilWaiting` resolves once parked, and `overlap: "reject"` blocks overlapping triggers.
       const parked = await t.runUntilWaiting("typed-harness", {
         input: { code: "A1" },
         externalKey: "key-active",

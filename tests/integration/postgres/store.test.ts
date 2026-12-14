@@ -6,10 +6,9 @@ import {
   MIGRATIONS_TABLE,
   pipesMigrations,
   SIGNAL_CONSUMED_BY_INDEX,
-  UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX,
-  UNIQUE_EXTERNAL_KEY_INDEX,
+  UNIQUE_ACTIVE_KEY_INDEX,
 } from "../../../src/runtime/stores/schema.js"
-import type { PipeStore, UniqueExternalKeyMode } from "../../../src/runtime/store.js"
+import type { PipeStore } from "../../../src/runtime/store.js"
 import { defineStoreConformanceSuite, type StoreHarness } from "../store/conformance.js"
 
 const url = process.env.TEST_DATABASE_URL
@@ -22,8 +21,6 @@ const databaseUrl = () => url as string
 const describePostgres = url ? describe : describe.skip
 
 const SCHEMA = "pipes_store_conformance"
-const SCHEMA_UNIQUE = "pipes_store_conformance_unique"
-const SCHEMA_UNIQUE_ACTIVE = "pipes_store_conformance_unique_active"
 
 describePostgres("PostgresPipeStore", () => {
   let admin: postgres.Sql<{}>
@@ -33,34 +30,22 @@ describePostgres("PostgresPipeStore", () => {
   beforeAll(async () => {
     // `onnotice` keeps `DROP ... IF EXISTS` notices out of the test output.
     admin = postgres(databaseUrl(), { max: 1, onnotice: () => {} })
-    // Start from empty schemas so repeated local runs never observe stale rows or indexes.
+    // Start from an empty schema so repeated local runs never observe stale rows or indexes.
     await admin`DROP SCHEMA IF EXISTS ${admin.identifier(SCHEMA)} CASCADE`
-    await admin`DROP SCHEMA IF EXISTS ${admin.identifier(SCHEMA_UNIQUE)} CASCADE`
-    await admin`DROP SCHEMA IF EXISTS ${admin.identifier(SCHEMA_UNIQUE_ACTIVE)} CASCADE`
   })
 
   afterAll(async () => {
     await admin`DROP SCHEMA IF EXISTS ${admin.identifier(SCHEMA)} CASCADE`
-    await admin`DROP SCHEMA IF EXISTS ${admin.identifier(SCHEMA_UNIQUE)} CASCADE`
-    await admin`DROP SCHEMA IF EXISTS ${admin.identifier(SCHEMA_UNIQUE_ACTIVE)} CASCADE`
     await admin.end()
   })
 
   const harness: StoreHarness = {
     name: "PostgresPipeStore",
-    async open(options) {
+    async open() {
       sql = postgres(databaseUrl(), { max: 4, onnotice: () => {} })
-      // Use isolated schemas for additive unique indexes so uniqueExternalKey: false/true/"active" never interfere.
-      const schema =
-        options?.uniqueExternalKey === "active"
-          ? SCHEMA_UNIQUE_ACTIVE
-          : options?.uniqueExternalKey === true
-            ? SCHEMA_UNIQUE
-            : SCHEMA
       store = new PostgresPipeStore(sql, {
-        schema,
+        schema: SCHEMA,
         namespace: `ns-${Math.random()}`,
-        uniqueExternalKey: options?.uniqueExternalKey,
       })
       await store.migrate()
       return store
@@ -95,11 +80,11 @@ describePostgres("PostgresPipeStore", () => {
 
     const versions =
       await pool`SELECT version FROM ${pool.identifier("pipes_concurrent_bootstrap", "pipes_migrations")} ORDER BY version`
-    expect(versions.map(row => row.version)).toEqual([1, 2, 3])
+    expect(versions.map(row => row.version)).toEqual([1, 2, 3, 4])
     await pool`DROP SCHEMA ${pool.identifier("pipes_concurrent_bootstrap")} CASCADE`
   })
 
-  it("upgrades an existing v1 schema cleanly through v2 to v3 without losing existing runs", async () => {
+  it("upgrades an existing v1 schema cleanly through v2 and v3 to v4 without losing existing runs", async () => {
     const schema = "pipes_upgrade_v1_v2"
     await admin`DROP SCHEMA IF EXISTS ${admin.identifier(schema)} CASCADE`
     await pool`CREATE SCHEMA ${pool.identifier(schema)}`
@@ -133,9 +118,11 @@ describePostgres("PostgresPipeStore", () => {
     await upgraded.migrate()
 
     const versions = await pool`SELECT version FROM ${pool.identifier(schema, MIGRATIONS_TABLE)} ORDER BY version`
-    expect(versions.map(row => row.version)).toEqual([1, 2, 3])
+    expect(versions.map(row => row.version)).toEqual([1, 2, 3, 4])
     const [consumedIdx] = await pool`SELECT to_regclass(${`"${schema}"."${SIGNAL_CONSUMED_BY_INDEX}"`}) AS "name"`
     expect(consumedIdx?.name).not.toBeNull()
+    const [uniqueKeyIdx] = await pool`SELECT to_regclass(${`"${schema}"."${UNIQUE_ACTIVE_KEY_INDEX}"`}) AS "name"`
+    expect(uniqueKeyIdx?.name).not.toBeNull()
 
     const sigRows = await pool.unsafe(`SELECT "id", "consumed_by" FROM "${schema}"."pipes_signal_buffer" ORDER BY "id"`)
     expect(sigRows).toEqual([
@@ -185,71 +172,86 @@ describePostgres("PostgresPipeStore", () => {
   it("keeps working when the schema's name has capitals in it", async () => {
     const schema = "PipesMixedCase"
     await admin`DROP SCHEMA IF EXISTS ${admin.identifier(schema)} CASCADE`
-    const open = (uniqueExternalKey: UniqueExternalKeyMode) =>
-      new PostgresPipeStore(pool, { schema, namespace: "ns-mixed-case", uniqueExternalKey })
+    const open = () => new PostgresPipeStore(pool, { schema, namespace: "ns-mixed-case" })
 
     // First boot creates everything. A second boot must find it, not try to create it again.
-    const first = open(true)
+    const first = open()
     await first.migrate()
     await first.close()
-    const second = open(true)
+    const second = open()
     await second.migrate()
     await second.close()
 
-    // Active uniqueness index is also created cleanly under mixed-case schema identifiers.
-    const active = open("active")
-    await active.migrate()
-    await active.close()
-
-    // Opening a later connection with default uniqueExternalKey: false must NEVER drop existing unique indexes.
-    const off = open(false)
-    await off.migrate()
-    await off.close()
-    const [preserved] = await pool`SELECT to_regclass(${`"${schema}"."${UNIQUE_EXTERNAL_KEY_INDEX}"`}) AS "name"`
-    expect(preserved?.name).not.toBeNull()
-    const [preservedActive] =
-      await pool`SELECT to_regclass(${`"${schema}"."${UNIQUE_ACTIVE_EXTERNAL_KEY_INDEX}"`}) AS "name"`
-    expect(preservedActive?.name).not.toBeNull()
+    const [activeIdx] = await pool`SELECT to_regclass(${`"${schema}"."${UNIQUE_ACTIVE_KEY_INDEX}"`}) AS "name"`
+    expect(activeIdx?.name).not.toBeNull()
 
     await admin`DROP SCHEMA ${admin.identifier(schema)} CASCADE`
   })
 
-  it("fails with a descriptive duplicate_external_key PipeError when enabling uniqueExternalKey on duplicate runs", async () => {
-    const schema = "pipes_dup_extkey_conflict"
+  it("scopes UNIQUE_ACTIVE_KEY_INDEX per namespace and workflow, rejecting active overlaps with 409 external_key_conflict", async () => {
+    const schema = "pipes_unique_key_scope"
     await admin`DROP SCHEMA IF EXISTS ${admin.identifier(schema)} CASCADE`
     try {
-      const lax = new PostgresPipeStore(pool, { schema, namespace: "default", uniqueExternalKey: false })
-      await lax.migrate()
-      for (const runId of ["pg-dup-1", "pg-dup-2"]) {
-        await lax.createRun(
+      const nsA = new PostgresPipeStore(pool, { schema, namespace: "tenant-a" })
+      const nsB = new PostgresPipeStore(pool, { schema, namespace: "tenant-b" })
+      await nsA.migrate()
+      await nsB.migrate()
+
+      const runA = await nsA.createRun(
+        {
+          runId: "pg-ns-a",
+          workflowId: "wf",
+          workflowVersion: "1",
+          externalKey: "shared-key",
+          uniqueKey: "shared-key",
+          retriedFromRunId: null,
+          entityKey: null,
+          idempotencyKey: null,
+          startStep: "a",
+          state: {},
+        },
+        { createdAt: "2026-01-01T00:00:00.000Z", note: null }
+      )
+      const runB = await nsB.createRun(
+        {
+          runId: "pg-ns-b",
+          workflowId: "wf",
+          workflowVersion: "1",
+          externalKey: "shared-key",
+          uniqueKey: "shared-key",
+          retriedFromRunId: null,
+          entityKey: null,
+          idempotencyKey: null,
+          startStep: "a",
+          state: {},
+        },
+        { createdAt: "2026-01-01T00:00:00.000Z", note: null }
+      )
+      expect(runA.id).toBe("pg-ns-a")
+      expect(runB.id).toBe("pg-ns-b")
+
+      await expect(
+        nsA.createRun(
           {
-            runId,
+            runId: "pg-ns-a-dup",
             workflowId: "wf",
             workflowVersion: "1",
             externalKey: "shared-key",
+            uniqueKey: "shared-key",
             retriedFromRunId: null,
             entityKey: null,
             idempotencyKey: null,
             startStep: "a",
             state: {},
           },
-          { createdAt: "2026-01-01T00:00:00.000Z", note: null }
+          { createdAt: "2026-01-01T00:00:01.000Z", note: null }
         )
-      }
-      await lax.close()
-
-      const strict = new PostgresPipeStore(pool, { schema, namespace: "default", uniqueExternalKey: true })
-      await expect(strict.migrate()).rejects.toSatisfy(
-        (error: unknown) =>
-          error instanceof PipeError && error.code === "duplicate_external_key" && error.status === 409
-      )
-      await strict.close()
-
-      const active = new PostgresPipeStore(pool, { schema, namespace: "default", uniqueExternalKey: "active" })
-      await expect(active.migrate()).rejects.toSatisfy(
+      ).rejects.toSatisfy(
         (error: unknown) => error instanceof PipeError && error.code === "external_key_conflict" && error.status === 409
       )
-      await active.close()
+
+      await nsA.close()
+      await nsB.close()
     } finally {
       await admin`DROP SCHEMA IF EXISTS ${admin.identifier(schema)} CASCADE`
     }

@@ -172,14 +172,14 @@ describe("runtime/signals", () => {
                 return waitFor("first_ok")
               }
               if (signalName === "first_ok") {
-                const { reviewer } = signalData as { reviewer: string }
+                const { reviewer } = signalData
                 return waitFor("second_ok", {
                   patch: d => {
                     d.trace.push(`reviewed:${reviewer}`)
                   },
                 })
               }
-              const { approver } = signalData as { approver: string }
+              const { approver } = signalData
               return next(d => {
                 d.trace.push(`approved:${approver}`)
                 d.decision = `${output.draftText} (${approver})`

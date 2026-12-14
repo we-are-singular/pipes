@@ -14,8 +14,10 @@ import {
   defineWorkflow,
   isNonRetriableError,
   isPipeDirective,
+  type DeepReadonly,
   type InferWorkflowInput,
   type InferWorkflowOutput,
+  type WorkflowOverlap,
 } from "../../src/index.js"
 
 const ContentState = z.object({
@@ -146,11 +148,14 @@ describe("core/workflow & core/step (v0.3)", () => {
     const wf = defineWorkflow({
       id: "ticket-interface-wf",
       state: TicketInterfaceSchema,
-      concurrencyKey: state => `ticket:${state.ticketId}`,
+      key: ({ state }) => `ticket:${state.ticketId}`,
+      overlap: "queue",
       steps: [intake, finish],
     })
 
     expect(wf.steps).toEqual(["intake", "finish"])
+    expect(wf.overlap).toBe("queue")
+    expect(wf.toGraph().overlap).toBe("queue")
   })
 
   it("supports 1-arg defineStep (schema or stateless), pipe-only steps, structural state slices, and inline workflows", () => {
@@ -496,6 +501,26 @@ describe("core/workflow & core/step (v0.3)", () => {
         state: z.array(z.string()),
         steps: ({ step: s }) => [s("only", { run: () => {} })],
       })
+
+      export const badSignalAccess = defineWorkflow({
+        id: "bad-signal-access",
+        state: State,
+        signals: {
+          approval: z.object({ approved: z.boolean() }),
+          cancel_note: z.object({ reason: z.string() }),
+        },
+        steps: ({ step: s }) => [
+          s("gate", {
+            pipe: ({ signalName, signalData, waitFor, done }) => {
+              if (signalName === "approval") {
+                const wrong = signalData.reason
+                return done({ ok: Boolean(wrong) })
+              }
+              return waitFor("approval")
+            },
+          }),
+        ],
+      })
     `
 
     const parsedConfig = ts.readConfigFile(resolve(import.meta.dirname, "../../tsconfig.json"), ts.sys.readFile)
@@ -522,7 +547,7 @@ describe("core/workflow & core/step (v0.3)", () => {
     const diagnostics = ts.getPreEmitDiagnostics(program, program.getSourceFile(virtualTestPath))
     const formatted = diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, "\n"))
 
-    expect(formatted).toHaveLength(6)
+    expect(formatted).toHaveLength(7)
     expect(formatted[0]).toContain("Property '\"Unknown goto() target step(s): typo\"' is missing")
     expect(formatted[1]).toContain(
       'Property \'"Incompatible linear handoff: step \\"producer\\" output is not assignable to step \\"consumer\\" input"\' is missing'
@@ -535,6 +560,7 @@ describe("core/workflow & core/step (v0.3)", () => {
     )
     expect(formatted[4]).toContain("Property '\"Workflow must declare at least one step\"' is missing")
     expect(formatted[5]).toContain("Property '\"Workflow state must be a plain JSON object, not an array\"' is missing")
+    expect(formatted[6]).toContain("Property 'reason' does not exist on type '{ approved: boolean; }'")
   })
 
   it("rejects invalid workflow and step definitions synchronously with PipeError(definition_error)", () => {
@@ -749,5 +775,242 @@ describe("core/workflow & core/step (v0.3)", () => {
       return [missingCtx, wrongCtx]
     }
     expect(verifyCtxTypeChecks).toBeTypeOf("function")
+  })
+
+  it("narrows signalName and signalData as a discriminated union across workflow-level, step-override, standalone, and untyped steps", () => {
+    const ApprovalSchema = z.object({ approved: z.boolean(), reviewer: z.string() })
+    const NoteSchema = z.object({ reason: z.string(), urgent: z.boolean().default(false) })
+    const EscalatedApprovalSchema = z.object({ approved: z.boolean(), level: z.number() })
+
+    type ApprovalOut = z.infer<typeof ApprovalSchema>
+    type NoteOut = z.infer<typeof NoteSchema>
+    type EscalatedApprovalOut = z.infer<typeof EscalatedApprovalSchema>
+
+    // 1. Inline workflow with multi-signal narrowing + step-level override
+    const inlineSignaled = defineWorkflow({
+      id: "inline-signaled",
+      state: ContentState,
+      signals: { approval: ApprovalSchema, cancel_note: NoteSchema },
+      steps: ({ step }) => [
+        step("review", {
+          pipe: ({ signalName, signalData, waitFor, done, fail }) => {
+            expectTypeOf(signalName).toEqualTypeOf<"approval" | "cancel_note" | undefined>()
+            expectTypeOf(signalData).toEqualTypeOf<ApprovalOut | NoteOut | undefined>()
+
+            if (signalName === undefined) {
+              expectTypeOf(signalData).toEqualTypeOf<undefined>()
+              return waitFor("approval")
+            }
+            if (signalName === "approval") {
+              expectTypeOf(signalData).toEqualTypeOf<ApprovalOut>()
+              // @ts-expect-error `reason` belongs to cancel_note, not approval
+              expect(() => signalData.reason).toBeTypeOf("function")
+              return done({ approved: signalData.approved, notes: [signalData.reviewer] })
+            }
+            // Exhaustive narrowing: only `cancel_note` remains
+            expectTypeOf(signalName).toEqualTypeOf<"cancel_note">()
+            expectTypeOf(signalData).toEqualTypeOf<NoteOut>()
+            // @ts-expect-error `approved` belongs to approval, not cancel_note
+            expect(() => signalData.approved).toBeTypeOf("function")
+            return fail(signalData.reason)
+          },
+        }),
+        step("escalated", {
+          signals: { approval: EscalatedApprovalSchema },
+          pipe: ({ signalName, signalData, waitFor, done }) => {
+            if (signalName === "approval") {
+              expectTypeOf(signalData).toEqualTypeOf<EscalatedApprovalOut>()
+              // @ts-expect-error step-level schema overrides workflow schema (`reviewer` no longer exists)
+              expect(() => signalData.reviewer).toBeTypeOf("function")
+              return done({ approved: signalData.approved, notes: [`L${signalData.level}`] })
+            }
+            if (signalName === "cancel_note") {
+              // Unoverridden workflow-level signal remains narrowed on the same step
+              expectTypeOf(signalData).toEqualTypeOf<NoteOut>()
+              return done({ notes: [signalData.reason] })
+            }
+            return waitFor("approval")
+          },
+        }),
+      ],
+    })
+    expect(inlineSignaled.steps).toEqual(["review", "escalated"])
+
+    // 2. Standalone 1-arg defineStep with signals narrows directly without defineWorkflow
+    const standaloneSignaled = defineStep({
+      id: "standalone-signaled",
+      state: ContentState,
+      signals: { approval: ApprovalSchema },
+      pipe: ({ signalName, signalData, waitFor, done }) => {
+        if (signalName === "approval") {
+          expectTypeOf(signalData).toEqualTypeOf<ApprovalOut>()
+          // @ts-expect-error invalid property on narrowed standalone step signalData
+          expect(() => signalData.nonexistent).toBeTypeOf("function")
+          return done({ approved: signalData.approved })
+        }
+        return waitFor("approval")
+      },
+    })
+
+    // 3. BoundStateStep (0-arg defineStep<TState>()) with signals narrows even when pipe precedes signals
+    const bound = defineStep<ContentStateOut>()
+    const boundSignaled = bound({
+      id: "bound-signaled",
+      pipe: ({ signalName, signalData, waitFor, done }) => {
+        if (signalName === "approval") {
+          expectTypeOf(signalData).toEqualTypeOf<ApprovalOut>()
+          return done({ approved: signalData.approved })
+        }
+        return waitFor("approval")
+      },
+      signals: { approval: ApprovalSchema },
+    })
+
+    // 4. Untyped standalone step and inline step without signals fall back to string | undefined & unknown
+    const untypedStandalone = defineStep({
+      id: "untyped-standalone",
+      pipe: ({ signalName, signalData, waitFor, done }) => {
+        expectTypeOf(signalName).toEqualTypeOf<string | undefined>()
+        expectTypeOf(signalData).toEqualTypeOf<unknown>()
+        if (signalName === undefined) return waitFor("anything")
+        return done()
+      },
+    })
+    const untypedInline = defineWorkflow({
+      id: "untyped-inline",
+      state: ContentState,
+      steps: ({ step }) => [
+        step("only", {
+          pipe: ({ signalName, signalData, waitFor, done }) => {
+            expectTypeOf(signalName).toEqualTypeOf<string | undefined>()
+            expectTypeOf(signalData).toEqualTypeOf<unknown>()
+            if (signalName === undefined) return waitFor("anything")
+            return done()
+          },
+        }),
+      ],
+    })
+
+    expect([standaloneSignaled.id, boundSignaled.id, untypedStandalone.id, untypedInline.id]).toEqual([
+      "standalone-signaled",
+      "bound-signaled",
+      "untyped-standalone",
+      "untyped-inline",
+    ])
+  })
+
+  it("types workflow key({ input, state }) with validated output types, resolves overlap defaults, and rejects invalid key/overlap", () => {
+    const EmailInput = z.object({
+      email: z.string().transform(raw => raw.trim().toLowerCase()),
+      attempts: z.string().transform(raw => Number.parseInt(raw, 10)),
+    })
+    const step = defineStep<ContentStateOut>()
+    const entry = step({
+      id: "intake",
+      input: EmailInput,
+      run: ({ input }) => ({ normalized: input.email }),
+    })
+
+    // Flat steps with key: defaults to overlap: "reject"
+    const flatWithKey = defineWorkflow({
+      id: "flat-with-key",
+      state: ContentState,
+      key: ({ input, state }) => {
+        expectTypeOf(input).toEqualTypeOf<{ email: string; attempts: number }>()
+        expectTypeOf(state).toEqualTypeOf<DeepReadonly<ContentStateOut>>()
+        return `${state.articleId}:${input.email}:${input.attempts}`
+      },
+      steps: [entry],
+    })
+    expect(flatWithKey.overlap).toBe("reject")
+    expect(flatWithKey.toGraph().overlap).toBe("reject")
+    expectTypeOf(flatWithKey.overlap).toEqualTypeOf<WorkflowOverlap>()
+    expectTypeOf(flatWithKey.toGraph().overlap).toEqualTypeOf<WorkflowOverlap>()
+    expect(
+      flatWithKey.key?.({
+        input: { email: "ada@acme.io", attempts: 2 },
+        state: { articleId: "art-1", approved: false, notes: [] },
+      })
+    ).toBe("art-1:ada@acme.io:2")
+
+    // Inline steps with key after steps: infers validated input output & DeepReadonly state
+    const inlineWithKey = defineWorkflow({
+      id: "inline-with-key",
+      state: ContentState,
+      steps: ({ step: s }) => [
+        s("intake", {
+          input: EmailInput,
+          run: ({ input }) => ({ normalized: input.email }),
+        }),
+      ],
+      key: ({ input, state }) => {
+        expectTypeOf(input).toEqualTypeOf<{ email: string; attempts: number }>()
+        expectTypeOf(state).toEqualTypeOf<DeepReadonly<ContentStateOut>>()
+        return input.email
+      },
+    })
+    expect(inlineWithKey.overlap).toBe("reject")
+    expect(inlineWithKey.toGraph().overlap).toBe("reject")
+
+    // Without key: defaults to overlap: "allow"
+    const noKeyDefault = defineWorkflow({
+      id: "no-key-default",
+      state: ContentState,
+      steps: [entry],
+    })
+    expect(noKeyDefault.overlap).toBe("allow")
+    expect(noKeyDefault.toGraph().overlap).toBe("allow")
+
+    // Explicit overlap overrides defaults in both directions
+    const explicitQueue = defineWorkflow({
+      id: "explicit-queue",
+      state: ContentState,
+      key: ({ state }) => state.articleId,
+      overlap: "queue",
+      steps: [entry],
+    })
+    expect(explicitQueue.overlap).toBe("queue")
+    expect(explicitQueue.toGraph().overlap).toBe("queue")
+
+    const explicitAllow = defineWorkflow({
+      id: "explicit-allow",
+      state: ContentState,
+      key: ({ state }) => state.articleId,
+      overlap: "allow",
+      steps: [entry],
+    })
+    expect(explicitAllow.overlap).toBe("allow")
+    expect(explicitAllow.toGraph().overlap).toBe("allow")
+
+    const explicitRejectNoKey = defineWorkflow({
+      id: "explicit-reject-no-key",
+      state: ContentState,
+      overlap: "reject",
+      steps: [entry],
+    })
+    expect(explicitRejectNoKey.overlap).toBe("reject")
+    expect(explicitRejectNoKey.toGraph().overlap).toBe("reject")
+
+    // Runtime definition_error on invalid overlap or non-function key
+    for (const invalidOverlap of ["drop", "", null, 123, true]) {
+      expect(() =>
+        defineWorkflow({
+          id: "bad-overlap",
+          state: ContentState,
+          overlap: invalidOverlap as unknown as WorkflowOverlap,
+          steps: [entry],
+        })
+      ).toThrow(expect.objectContaining({ name: "PipeError", code: "definition_error" }))
+    }
+    for (const invalidKey of ["static-key", 42, {}, null]) {
+      expect(() =>
+        defineWorkflow({
+          id: "bad-key",
+          state: ContentState,
+          key: invalidKey as unknown as () => string,
+          steps: [entry],
+        })
+      ).toThrow(expect.objectContaining({ name: "PipeError", code: "definition_error" }))
+    }
   })
 })

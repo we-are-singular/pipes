@@ -53,7 +53,8 @@ describe.concurrent("runtime/entity locks", () => {
       defineWorkflow({
         id: "site-job",
         state: SiteState,
-        concurrencyKey: state => state.site,
+        key: ({ state }) => state.site,
+        overlap: "queue",
         steps: options.gate ? [first, gateStep, second] : [first, second],
       }),
     ]

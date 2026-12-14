@@ -87,6 +87,28 @@ function nullableInputWorkflow(): AnyWorkflowDefinition<any> {
   })
 }
 
+/** Workflow deriving `externalKey` via `key()` (default `overlap: "reject"`) to verify guard, conflict, and retry re-evaluation. */
+function keyedOverlapWorkflow(): AnyWorkflowDefinition<any> {
+  return defineWorkflow({
+    id: "keyed-reject",
+    state: z.object({ done: z.boolean().default(false) }),
+    steps: ({ step }) => [
+      step("gate", {
+        input: z.object({
+          email: z.string().transform(raw => raw.trim().toLowerCase()),
+          failNow: z.boolean().default(false),
+        }),
+        run: ({ input }) => {
+          if (input.failNow) throw new NonRetriableError("Forced failure.", { code: "forced_failure" })
+          return { normalized: input.email }
+        },
+        pipe: ({ waitFor, signalName, done }) => (signalName === undefined ? waitFor("release") : done({ done: true })),
+      }),
+    ],
+    key: ({ input }) => input.email,
+  })
+}
+
 /**
  * Everything a `PipeClient` must do, stated once and run against every transport: in process, over the
  * Node adapter, Fastify, Express, and Hono. A client is a client, wherever the worker is.
@@ -105,6 +127,7 @@ export function defineClientParitySuite(harness: ClientHarness): void {
         waitResume.workflow,
         delayedDirectivesWorkflow(),
         nullableInputWorkflow(),
+        keyedOverlapWorkflow(),
       ])
     })
 
@@ -117,18 +140,20 @@ export function defineClientParitySuite(harness: ClientHarness): void {
     it("describes workflows, metadata, and their run counts", async () => {
       const listed = await client.listWorkflows()
 
-      expect(listed.map(workflow => [workflow.id, workflow.steps])).toEqual([
-        ["tally", ["count", "record"]],
-        ["gated", ["gate"]],
-        ["failing", ["boom"]],
-        ["holder", ["hold"]],
-        ["staged", ["prepare", "charge"]],
-        ["typed-retry", ["prepare", "charge", "ship"]],
-        ["wait-resume", ["review"]],
-        ["delayed-flow", ["retryStep", "hopStep", "skippedStep", "finishStep"]],
-        ["nullable-input", ["echo"]],
+      expect(listed.map(workflow => [workflow.id, workflow.steps, workflow.overlap])).toEqual([
+        ["tally", ["count", "record"], "allow"],
+        ["gated", ["gate"], "allow"],
+        ["failing", ["boom"], "allow"],
+        ["holder", ["hold"], "allow"],
+        ["staged", ["prepare", "charge"], "allow"],
+        ["typed-retry", ["prepare", "charge", "ship"], "allow"],
+        ["wait-resume", ["review"], "allow"],
+        ["delayed-flow", ["retryStep", "hopStep", "skippedStep", "finishStep"], "allow"],
+        ["nullable-input", ["echo"], "allow"],
+        ["keyed-reject", ["gate"], "reject"],
       ])
       expect(listed[0]?.meta).toEqual({ category: "math", owner: "billing" })
+      expect(listed[0]?.graph.overlap).toBe("allow")
       expect(listed[0]?.graph.steps.map(step => [step.id, step.meta])).toEqual([
         ["count", { kind: "compute" }],
         ["record", { kind: "sink" }],
@@ -138,9 +163,12 @@ export function defineClientParitySuite(harness: ClientHarness): void {
       expect(detail).toMatchObject({
         id: "tally",
         version: "1",
+        overlap: "allow",
         maxTransitions: 25,
         meta: { category: "math", owner: "billing" },
       })
+      expect(detail.graph.overlap).toBe("allow")
+      expect((await client.getWorkflow("keyed-reject")).overlap).toBe("reject")
       expect(detail.graph.steps.map(step => [step.id, step.meta])).toEqual([
         ["count", { kind: "compute" }],
         ["record", { kind: "sink" }],
@@ -826,6 +854,51 @@ export function defineClientParitySuite(harness: ClientHarness): void {
       for (const step of steps.data) {
         expectCleanStepAttempt(step)
       }
+    })
+
+    it("enforces workflow key() externalKey guard, empty key rejection, overlap: 'reject', and retry() key re-evaluation", async () => {
+      // Explicit externalKey on trigger() is rejected when workflow.key is defined.
+      const explicitKeyErr = await rejection(
+        client.trigger("keyed-reject", { input: { email: "ada@acme.io" }, externalKey: "manual-key" })
+      )
+      expect(explicitKeyErr).toMatchObject({ name: "PipeError", code: "invalid_request", status: 400 })
+
+      // Returning "" from workflow.key() rejects cleanly with 400 invalid_request.
+      const emptyKeyErr = await rejection(client.trigger("keyed-reject", { input: { email: "   " } }))
+      expect(emptyKeyErr).toMatchObject({ name: "PipeError", code: "invalid_request", status: 400 })
+
+      // Zod-normalized email derives externalKey and rejects overlapping active triggers with 409 external_key_conflict.
+      const active = await client.trigger("keyed-reject", { input: { email: "  ada@acme.io " } })
+      expect(active.run.externalKey).toBe("ada@acme.io")
+      await client.waitForRun(active.run.id, { until: run => run.status === "waiting", pollIntervalMs: 10 })
+
+      const conflict = await rejection(client.trigger("keyed-reject", { input: { email: "ADA@ACME.IO" } }))
+      expect(conflict).toMatchObject({ name: "PipeError", code: "external_key_conflict", status: 409 })
+
+      // retry() re-evaluates workflow.key({ input, state }) and enforces overlap: "reject".
+      const failed = await client.trigger("keyed-reject", { input: { email: "retry-user@acme.io", failNow: true } })
+      expect((await waitDone(failed.run.id)).status).toBe("failed")
+
+      const blocker = await client.trigger("keyed-reject", { input: { email: "retry-user@acme.io" } })
+      await client.waitForRun(blocker.run.id, { until: run => run.status === "waiting", pollIntervalMs: 10 })
+
+      const retryConflict = await rejection(client.retry(failed.run.id))
+      expect(retryConflict).toMatchObject({ name: "PipeError", code: "external_key_conflict", status: 409 })
+
+      // Retrying with a different input re-evaluates key() to a non-conflicting key and succeeds.
+      const retriedOther = await client.retry(failed.run.id, {
+        input: { email: "REASSIGNED@ACME.IO", failNow: false },
+      })
+      expect(retriedOther.externalKey).toBe("reassigned@acme.io")
+      await client.waitForRun(retriedOther.id, { until: run => run.status === "waiting", pollIntervalMs: 10 })
+
+      // Clean up active runs so shared server state stays tidy.
+      await Promise.all([
+        client.signal(active.run.id, "release", {}),
+        client.signal(blocker.run.id, "release", {}),
+        client.signal(retriedOther.id, "release", {}),
+      ])
+      await Promise.all([waitDone(active.run.id), waitDone(blocker.run.id), waitDone(retriedOther.id)])
     })
   })
 }

@@ -1,10 +1,18 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
-import { defineWorkflow, PipeApi, PipeClient, type PipeServer } from "../../../src/index.js"
+import { defineWorkflow, NonRetriableError, PipeApi, PipeClient, type PipeServer } from "../../../src/index.js"
 import { createPipeClient } from "../../../src/runtime/client.js"
 import type { RunEngine } from "../../../src/runtime/engine/index.js"
 import { MemoryPipeStore } from "../../../src/runtime/stores/memory.js"
-import { CounterState, deferred, expectPipeError, startPipeServer, waitForStatus, withPipeServer } from "./helpers.js"
+import {
+  CounterState,
+  deferred,
+  expectPipeError,
+  startPipeServer,
+  tempSqliteFile,
+  waitForStatus,
+  withPipeServer,
+} from "./helpers.js"
 
 vi.setConfig({ testTimeout: 30_000 })
 
@@ -84,6 +92,7 @@ describe("runtime/PipeClient", () => {
       expect(listed[0]?.graph).toEqual({
         id: "tally",
         version: "1",
+        overlap: "allow",
         maxTransitions: 25,
         steps: [
           { id: "count", index: 0 },
@@ -497,43 +506,14 @@ describe("runtime/PipeClient", () => {
       expect(consumed?.id).toBe(first.id)
     })
 
-    it("refuses a second run for an external key while the first one exists", async () => {
+    it("enforces workflow overlap: 'reject' end-to-end, blocking active overlaps and permitting re-trigger after completion or cancel", async () => {
       await withPipeServer(
         {
-          uniqueExternalKey: true,
-          workflows: [
-            defineWorkflow({
-              id: "single",
-              state: CounterState,
-              steps: ({ step }) => [step("only", { pipe: ({ next }) => next() })],
-            }),
-          ],
-        },
-        async server => {
-          const first = await server.client.trigger("single", { state: {}, externalKey: "invoice-7" })
-          await server.client.waitForRun(first.run.id, { pollIntervalMs: 10 })
-
-          const again = await server.client
-            .trigger("single", { state: {}, externalKey: "invoice-7" })
-            .catch((error: unknown) => error)
-
-          // The key stays taken for the whole history of the workflow, finished runs included.
-          expectPipeError(again, "duplicate_external_key", 409)
-          expect((await server.client.listRuns()).data).toHaveLength(1)
-          // A different key is a different run.
-          expect((await server.client.trigger("single", { state: {}, externalKey: "invoice-8" })).created).toBe(true)
-        }
-      )
-    })
-
-    it("enforces uniqueExternalKey: 'active' end-to-end, blocking active overlaps and permitting re-trigger after completion or cancel", async () => {
-      await withPipeServer(
-        {
-          uniqueExternalKey: "active",
           workflows: [
             defineWorkflow({
               id: "gated-active",
               state: CounterState,
+              overlap: "reject",
               steps: ({ step }) => [
                 step("gate", {
                   pipe: ({ waitFor, signalName, next }) => (signalName === undefined ? waitFor("go") : next({ n: 1 })),
@@ -543,6 +523,7 @@ describe("runtime/PipeClient", () => {
             defineWorkflow({
               id: "other-active",
               state: CounterState,
+              overlap: "reject",
               steps: ({ step }) => [step("only", { pipe: ({ next }) => next() })],
             }),
           ],
@@ -561,6 +542,12 @@ describe("runtime/PipeClient", () => {
           const otherWf = await server.client.trigger("other-active", { externalKey: "entity-1" })
           expect((await server.client.waitForRun(otherWf.run.id, { pollIntervalMs: 10 })).status).toBe("completed")
 
+          // A different key on the same workflow is permitted concurrently.
+          const otherKey = await server.client.trigger("gated-active", { externalKey: "entity-2" })
+          expect(otherKey.created).toBe(true)
+          await waitForStatus(server.client, otherKey.run.id, run => run.status === "waiting")
+          await server.client.cancel(otherKey.run.id)
+
           // Once the first run completes, a new run with the same externalKey succeeds.
           await server.client.signal(first.run.id, "go")
           expect((await server.client.waitForRun(first.run.id, { pollIntervalMs: 10 })).status).toBe("completed")
@@ -576,6 +563,205 @@ describe("runtime/PipeClient", () => {
           expect(third.created).toBe(true)
           await server.client.signal(third.run.id, "go")
           expect((await server.client.waitForRun(third.run.id, { pollIntervalMs: 10 })).status).toBe("completed")
+        }
+      )
+    })
+
+    it("coexists overlap: 'reject', 'queue', and 'allow' workflows on one PipeServer & SQLite DB, with Zod-normalized key, guards, and retry re-evaluation", async () => {
+      const dbPath = tempSqliteFile()
+      const EntityState = z.object({ entity: z.string(), attempt: z.number().default(0) })
+
+      let queueInFlight = 0
+      let queuePeak = 0
+
+      let allowInFlight = 0
+      let allowPeak = 0
+      const bothAllowEntered = deferred()
+      const releaseAllow = deferred()
+
+      const wfReject = defineWorkflow({
+        id: "wf-reject",
+        state: z.object({ mode: z.enum(["wait", "fail"]).default("wait") }),
+        steps: ({ step }) => [
+          step("gate", {
+            input: z.object({
+              email: z.string().transform(raw => raw.trim().toLowerCase()),
+            }),
+            run: ({ input, state }) => {
+              if (state.mode === "fail") throw new NonRetriableError("Forced failure.", { code: "forced_fail" })
+              return { email: input.email }
+            },
+            pipe: ({ waitFor, signalName, done }) => (signalName === undefined ? waitFor("go") : done()),
+          }),
+        ],
+        key: ({ input }) => input.email,
+      })
+
+      const wfQueue = defineWorkflow({
+        id: "wf-queue",
+        state: EntityState,
+        key: ({ state }) => state.entity,
+        overlap: "queue",
+        steps: ({ step }) => [
+          step("work", {
+            run: async () => {
+              queueInFlight += 1
+              queuePeak = Math.max(queuePeak, queueInFlight)
+              await new Promise(resolve => setTimeout(resolve, 45))
+              queueInFlight -= 1
+            },
+          }),
+        ],
+      })
+
+      const wfAllow = defineWorkflow({
+        id: "wf-allow",
+        state: EntityState,
+        key: ({ state }) => state.entity,
+        overlap: "allow",
+        steps: ({ step }) => [
+          step("parallel", {
+            run: async () => {
+              allowInFlight += 1
+              allowPeak = Math.max(allowPeak, allowInFlight)
+              if (allowInFlight === 2) bothAllowEntered.resolve()
+              await releaseAllow.promise
+              allowInFlight -= 1
+            },
+          }),
+        ],
+      })
+
+      const wfStateReject = defineWorkflow({
+        id: "wf-state-reject",
+        state: z.object({ account: z.string(), shouldFail: z.boolean().default(false) }),
+        key: ({ state }) => state.account,
+        steps: ({ step }) => [
+          step("check", {
+            run: ({ state }) => {
+              if (state.shouldFail) throw new NonRetriableError("Account blocked.", { code: "account_blocked" })
+            },
+            pipe: ({ waitFor, signalName, done }) => (signalName === undefined ? waitFor("go") : done()),
+          }),
+        ],
+      })
+
+      await withPipeServer(
+        {
+          database: { sqlite: dbPath },
+          workflows: [wfReject, wfQueue, wfAllow, wfStateReject],
+          worker: { concurrency: 6 },
+        },
+        async server => {
+          const { client } = server
+
+          // WorkflowInfo.overlap and WorkflowGraph.overlap reflect all three policies.
+          const listed = await client.listWorkflows()
+          expect(listed.map(w => [w.id, w.overlap, w.graph.overlap])).toEqual([
+            ["wf-reject", "reject", "reject"],
+            ["wf-queue", "queue", "queue"],
+            ["wf-allow", "allow", "allow"],
+            ["wf-state-reject", "reject", "reject"],
+          ])
+
+          // 1) overlap: "reject" with Zod-normalized email ("ADA@ACME.IO" collides with "ada@acme.io") + re-trigger after complete/cancel/fail.
+          const first = await client.trigger("wf-reject", { input: { email: "ada@acme.io" } })
+          expect(first.run.externalKey).toBe("ada@acme.io")
+          await waitForStatus(client, first.run.id, r => r.status === "waiting")
+
+          expectPipeError(
+            await client.trigger("wf-reject", { input: { email: "  ADA@ACME.IO  " } }).catch((err: unknown) => err),
+            "external_key_conflict",
+            409
+          )
+
+          // Explicit externalKey rejected when workflow.key is defined; empty key "" rejected cleanly.
+          expectPipeError(
+            await client
+              .trigger("wf-reject", { input: { email: "other@acme.io" }, externalKey: "manual" })
+              .catch((err: unknown) => err),
+            "invalid_request",
+            400
+          )
+          expectPipeError(
+            await client.trigger("wf-reject", { input: { email: "   " } }).catch((err: unknown) => err),
+            "invalid_request",
+            400
+          )
+
+          // Complete -> re-trigger permitted
+          await client.signal(first.run.id, "go", {})
+          expect((await client.waitForRun(first.run.id, { pollIntervalMs: 10 })).status).toBe("completed")
+
+          const afterComplete = await client.trigger("wf-reject", { input: { email: "ADA@ACME.IO" } })
+          await waitForStatus(client, afterComplete.run.id, r => r.status === "waiting")
+
+          // Cancel -> re-trigger permitted
+          await client.cancel(afterComplete.run.id)
+          const failedRun = await client.trigger("wf-reject", {
+            input: { email: "ada@acme.io" },
+            state: { mode: "fail" },
+          })
+          expect((await client.waitForRun(failedRun.run.id, { pollIntervalMs: 10 })).status).toBe("failed")
+
+          // Fail -> re-trigger permitted
+          const afterFail = await client.trigger("wf-reject", { input: { email: "ada@acme.io" } })
+          await waitForStatus(client, afterFail.run.id, r => r.status === "waiting")
+          await client.signal(afterFail.run.id, "go", {})
+          expect((await client.waitForRun(afterFail.run.id, { pollIntervalMs: 10 })).status).toBe("completed")
+
+          // 2) overlap: "queue" serializes overlapping runs via pipes_entity_locks without 409.
+          const queuedRuns = await Promise.all([
+            client.trigger("wf-queue", { state: { entity: "acct-1" } }),
+            client.trigger("wf-queue", { state: { entity: "acct-1" } }),
+            client.trigger("wf-queue", { state: { entity: "acct-1" } }),
+          ])
+          expect(queuedRuns.every(r => r.run.externalKey === "acct-1")).toBe(true)
+          await Promise.all(queuedRuns.map(({ run }) => client.waitForRun(run.id, { pollIntervalMs: 10 })))
+          expect(queuePeak).toBe(1)
+
+          // 3) overlap: "allow" runs overlapping triggers for the same key concurrently without 409 or lock serialization.
+          const allowA = await client.trigger("wf-allow", { state: { entity: "acct-1" } })
+          const allowB = await client.trigger("wf-allow", { state: { entity: "acct-1" } })
+          expect(allowA.run.externalKey).toBe("acct-1")
+          expect(allowB.run.externalKey).toBe("acct-1")
+          await bothAllowEntered.promise
+          expect(allowPeak).toBe(2)
+          releaseAllow.resolve()
+          await Promise.all([
+            client.waitForRun(allowA.run.id, { pollIntervalMs: 10 }),
+            client.waitForRun(allowB.run.id, { pollIntervalMs: 10 }),
+          ])
+
+          // 4) retry(runId, { patch }) re-evaluates workflow.key({ input, state }) and enforces overlap: "reject".
+          const failedAcct = await client.trigger("wf-state-reject", {
+            state: { account: "acct-old", shouldFail: true },
+          })
+          expect((await client.waitForRun(failedAcct.run.id, { pollIntervalMs: 10 })).status).toBe("failed")
+
+          const activeTarget = await client.trigger("wf-state-reject", { state: { account: "acct-busy" } })
+          await waitForStatus(client, activeTarget.run.id, r => r.status === "waiting")
+
+          // Patching state to a key with an active run rejects with 409 external_key_conflict.
+          expectPipeError(
+            await client
+              .retry(failedAcct.run.id, { patch: { account: "acct-busy", shouldFail: false } })
+              .catch((err: unknown) => err),
+            "external_key_conflict",
+            409
+          )
+
+          // Patching state to a free key succeeds with the newly derived externalKey.
+          const retriedFree = await client.retry(failedAcct.run.id, {
+            patch: { account: "acct-free", shouldFail: false },
+          })
+          expect(retriedFree.externalKey).toBe("acct-free")
+          await waitForStatus(client, retriedFree.id, r => r.status === "waiting")
+          await Promise.all([client.signal(activeTarget.run.id, "go", {}), client.signal(retriedFree.id, "go", {})])
+          await Promise.all([
+            client.waitForRun(activeTarget.run.id, { pollIntervalMs: 10 }),
+            client.waitForRun(retriedFree.id, { pollIntervalMs: 10 }),
+          ])
         }
       )
     })

@@ -20,6 +20,10 @@ import {
   type PipeRun,
   type RetryOptions,
   type SignalOptions,
+  type WorkflowDetail,
+  type WorkflowGraph,
+  type WorkflowInfo,
+  type WorkflowOverlap,
 } from "../../src/index.js"
 import type { TestPipeServer } from "../../src/testing/index.js"
 
@@ -189,8 +193,15 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
         PipeRun<TicketOut, "intake" | "draft" | "resolve", null, { resolution: "fixed" }>
       >()
 
-      // 4. getWorkflow & getWorkflowSummary
-      await client.getWorkflow("order-flow")
+      // 4. getWorkflow & getWorkflowSummary (including WorkflowInfo.overlap, WorkflowDetail.overlap, and WorkflowGraph.overlap)
+      const orderInfo = await client.getWorkflow("order-flow")
+      expectTypeOf(orderInfo).toEqualTypeOf<WorkflowDetail>()
+      expectTypeOf(orderInfo.overlap).toEqualTypeOf<WorkflowOverlap>()
+      expectTypeOf(orderInfo.graph).toEqualTypeOf<WorkflowGraph>()
+      expectTypeOf(orderInfo.graph.overlap).toEqualTypeOf<WorkflowOverlap>()
+      const allInfo = await client.listWorkflows()
+      expectTypeOf(allInfo).toEqualTypeOf<readonly WorkflowInfo[]>()
+      expectTypeOf(allInfo[0]?.overlap).toEqualTypeOf<WorkflowOverlap | undefined>()
       await client.getWorkflowSummary("support-triage")
 
       // 5. signal: declared signal validates payload type; ad-hoc signal allows unknown JSON payload
@@ -502,7 +513,15 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
           run: ({ input }) => ({ echoed: input.raw }),
         }),
       ],
+      key: ({ input, state }) => {
+        expectTypeOf(input).toEqualTypeOf<{ raw: string }>()
+        expectTypeOf(state).toEqualTypeOf<DeepReadonly<DefaultOnlyOut>>()
+        return `raw:${input.raw}:${state.count}`
+      },
     })
+
+    expect(transformWf.overlap).toBe("reject")
+    expect(transformWf.toGraph().overlap).toBe("reject")
 
     const transformServer = new PipeServer({ workflows: [transformWf] })
     const httpClient = PipeClient.http<typeof transformServer>({ baseUrl: "http://127.0.0.1:3000/v1" })

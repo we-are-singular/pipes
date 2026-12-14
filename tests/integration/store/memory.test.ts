@@ -7,8 +7,8 @@ let store: PipeStore | undefined
 
 const harness: StoreHarness = {
   name: "MemoryPipeStore",
-  async open(options) {
-    store = new MemoryPipeStore({ namespace: `ns-${Math.random()}`, uniqueExternalKey: options?.uniqueExternalKey })
+  async open() {
+    store = new MemoryPipeStore({ namespace: `ns-${Math.random()}` })
     return store
   },
   async close() {

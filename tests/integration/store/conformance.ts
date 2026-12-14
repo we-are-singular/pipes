@@ -9,13 +9,12 @@ import type {
   RunProjection,
   StepFinalize,
   StepStart,
-  UniqueExternalKeyMode,
 } from "../../../src/runtime/store.js"
 
 export interface StoreHarness {
   readonly name: string
   /** Open a store. Every call must yield an isolated namespace so tests never observe each other's rows. */
-  open(options?: { readonly uniqueExternalKey?: UniqueExternalKeyMode }): Promise<PipeStore>
+  open(): Promise<PipeStore>
   close(): Promise<void>
 }
 
@@ -214,66 +213,55 @@ export function defineStoreConformanceSuite(harness: StoreHarness): void {
         expect((await store.listRuns({ workflowId: "wf" })).data).toHaveLength(1)
       })
 
-      it("rejects a duplicate external key only when uniqueness is enabled, and exempts retries", async () => {
-        await harness.close()
-        store = await harness.open({ uniqueExternalKey: true })
-
-        const original = await store.createRun(newRun({ externalKey: "order-9" }), {
+      it("allows concurrent runs with the same externalKey when uniqueKey is omitted or null", async () => {
+        const first = await store.createRun(newRun({ externalKey: "order-9" }), {
           createdAt: createdAt(1),
           note: null,
         })
-        const error = await store
-          .createRun(newRun({ externalKey: "order-9" }), { createdAt: createdAt(2), note: null })
-          .catch((cause: unknown) => cause)
-
-        expect(error).toMatchObject({ code: "duplicate_external_key", status: 409 })
-        const retry = await store.createRun(newRun({ externalKey: "order-9", retriedFromRunId: original.id }), {
-          createdAt: createdAt(3),
-          note: "again",
-        })
-        expect(retry.retriedFromRunId).toBe(original.id)
-        expect((await store.listRuns({ externalKey: "order-9" })).data.map(run => run.id).sort()).toEqual(
-          [original.id, retry.id].sort()
-        )
-
-        await harness.close()
-        store = await harness.open({ uniqueExternalKey: false })
-        await store.createRun(newRun({ externalKey: "order-9" }), { createdAt: createdAt(1), note: null })
-        const duplicate = await store.createRun(newRun({ externalKey: "order-9" }), {
+        const second = await store.createRun(newRun({ externalKey: "order-9", uniqueKey: null }), {
           createdAt: createdAt(2),
           note: null,
         })
-        expect(duplicate.id).not.toBe(original.id)
+        expect(second.id).not.toBe(first.id)
+        expect((await store.listRuns({ externalKey: "order-9" })).data.map(run => run.id).sort()).toEqual(
+          [first.id, second.id].sort()
+        )
       })
 
-      it("enforces uniqueExternalKey: 'active' across active statuses, allows re-trigger after terminal, and scopes per workflow", async () => {
-        await harness.close()
-        store = await harness.open({ uniqueExternalKey: "active" })
-
-        const activeRun = await store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), {
-          createdAt: createdAt(1),
-          note: null,
-        })
+      it("enforces active uniqueKey uniqueness across active statuses, allows re-trigger after terminal, and scopes per workflow", async () => {
+        const activeRun = await store.createRun(
+          newRun({ workflowId: "wf", externalKey: "job-1", uniqueKey: "job-1" }),
+          {
+            createdAt: createdAt(1),
+            note: null,
+          }
+        )
 
         // Overlapping trigger while `pending` fails with 409 external_key_conflict.
         const pendingConflict = await store
-          .createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), { createdAt: createdAt(2), note: null })
+          .createRun(newRun({ workflowId: "wf", externalKey: "job-1", uniqueKey: "job-1" }), {
+            createdAt: createdAt(2),
+            note: null,
+          })
           .catch((cause: unknown) => cause)
         expect(pendingConflict).toMatchObject({ code: "external_key_conflict", status: 409 })
 
-        // Same externalKey on a different workflow is allowed concurrently.
-        const otherWorkflow = await store.createRun(newRun({ workflowId: "other-wf", externalKey: "job-1" }), {
-          createdAt: createdAt(2),
-          note: null,
-        })
+        // Same uniqueKey on a different workflow is allowed concurrently.
+        const otherWorkflow = await store.createRun(
+          newRun({ workflowId: "other-wf", externalKey: "job-1", uniqueKey: "job-1" }),
+          {
+            createdAt: createdAt(2),
+            note: null,
+          }
+        )
         expect(otherWorkflow.workflowId).toBe("other-wf")
 
-        // Null externalKey never conflicts.
-        const nullKeyA = await store.createRun(newRun({ workflowId: "wf", externalKey: null }), {
+        // Null uniqueKey never conflicts, even alongside an active run carrying the same externalKey.
+        const nullKeyA = await store.createRun(newRun({ workflowId: "wf", externalKey: "job-1", uniqueKey: null }), {
           createdAt: createdAt(2),
           note: null,
         })
-        const nullKeyB = await store.createRun(newRun({ workflowId: "wf", externalKey: null }), {
+        const nullKeyB = await store.createRun(newRun({ workflowId: "wf", externalKey: null, uniqueKey: null }), {
           createdAt: createdAt(2),
           note: null,
         })
@@ -282,27 +270,39 @@ export function defineStoreConformanceSuite(harness: StoreHarness): void {
         // Still blocked while `running`.
         await store.beginStep(activeRun.id, stepStart("step:a:v1:a1:w0:i1:e0", 0))
         await expect(
-          store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), { createdAt: createdAt(3), note: null })
+          store.createRun(newRun({ workflowId: "wf", externalKey: "job-1", uniqueKey: "job-1" }), {
+            createdAt: createdAt(3),
+            note: null,
+          })
         ).rejects.toMatchObject({ code: "external_key_conflict", status: 409 })
 
         // Still blocked while `waiting`.
         await store.commitTransition(commit(activeRun.id, 1, projection({ status: "waiting" })))
         await expect(
-          store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), { createdAt: createdAt(4), note: null })
+          store.createRun(newRun({ workflowId: "wf", externalKey: "job-1", uniqueKey: "job-1" }), {
+            createdAt: createdAt(4),
+            note: null,
+          })
         ).rejects.toMatchObject({ code: "external_key_conflict", status: 409 })
 
         // Still blocked while `sleeping`.
         await store.commitTransition(commit(activeRun.id, 2, projection({ status: "sleeping" })))
         await expect(
-          store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), { createdAt: createdAt(5), note: null })
+          store.createRun(newRun({ workflowId: "wf", externalKey: "job-1", uniqueKey: "job-1" }), {
+            createdAt: createdAt(5),
+            note: null,
+          })
         ).rejects.toMatchObject({ code: "external_key_conflict", status: 409 })
 
         // Completing the run frees the key for a fresh run.
         await store.commitTransition(commit(activeRun.id, 3, projection({ status: "completed", currentStep: null })))
-        const afterCompleted = await store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), {
-          createdAt: createdAt(6),
-          note: null,
-        })
+        const afterCompleted = await store.createRun(
+          newRun({ workflowId: "wf", externalKey: "job-1", uniqueKey: "job-1" }),
+          {
+            createdAt: createdAt(6),
+            note: null,
+          }
+        )
         expect(afterCompleted.id).not.toBe(activeRun.id)
 
         // Failing the run also frees the key.
@@ -311,18 +311,24 @@ export function defineStoreConformanceSuite(harness: StoreHarness): void {
           { code: "step_failed", message: "boom", stepId: "a", retryable: false },
           createdAt(7)
         )
-        const afterFailed = await store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), {
-          createdAt: createdAt(8),
-          note: null,
-        })
+        const afterFailed = await store.createRun(
+          newRun({ workflowId: "wf", externalKey: "job-1", uniqueKey: "job-1" }),
+          {
+            createdAt: createdAt(8),
+            note: null,
+          }
+        )
         expect(afterFailed.id).not.toBe(afterCompleted.id)
 
         // Canceling the run also frees the key.
         await store.cancelRun(afterFailed.id, createdAt(9))
-        const afterCanceled = await store.createRun(newRun({ workflowId: "wf", externalKey: "job-1" }), {
-          createdAt: createdAt(10),
-          note: null,
-        })
+        const afterCanceled = await store.createRun(
+          newRun({ workflowId: "wf", externalKey: "job-1", uniqueKey: "job-1" }),
+          {
+            createdAt: createdAt(10),
+            note: null,
+          }
+        )
         expect(afterCanceled.id).not.toBe(afterFailed.id)
       })
 

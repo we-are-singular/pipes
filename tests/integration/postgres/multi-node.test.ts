@@ -284,7 +284,8 @@ describePostgres("PostgreSQL multi-node", () => {
       defineWorkflow({
         id: "site-job",
         state: SiteState,
-        concurrencyKey: state => state.site,
+        key: ({ state }) => state.site,
+        overlap: "queue",
         steps: [
           step({
             id: "work",
@@ -451,11 +452,12 @@ describePostgres("PostgreSQL multi-node", () => {
     }
   })
 
-  it("enforces uniqueExternalKey: 'active' across nodes and allows re-trigger after terminal completion", async () => {
+  it("enforces workflow overlap: 'reject' across nodes and allows re-trigger after terminal completion", async () => {
     const workflows = [
       defineWorkflow({
         id: "active-unique",
         state: JobState,
+        overlap: "reject",
         steps: ({ step }) => [
           step("gate", {
             pipe: ({ waitFor, signalName, done }) => (signalName === undefined ? waitFor("release") : done({ i: 1 })),
@@ -464,8 +466,8 @@ describePostgres("PostgreSQL multi-node", () => {
       }),
     ]
     const shared = database("activekey")
-    const a = await start(shared, { workflows, uniqueExternalKey: "active", worker: { concurrency: 1 } })
-    const b = await start(shared, { workflows, uniqueExternalKey: "active", worker: { concurrency: 1 } })
+    const a = await start(shared, { workflows, worker: { concurrency: 1 } })
+    const b = await start(shared, { workflows, worker: { concurrency: 1 } })
 
     const first = await b.client.trigger("active-unique", { externalKey: "order-active-1" })
     expect(first.created).toBe(true)

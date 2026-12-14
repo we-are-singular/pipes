@@ -88,8 +88,10 @@ type Outcome =
   | { readonly kind: "parked"; readonly park: "sleep" | "wait" }
   | { readonly kind: "crashed" }
 
+type RecoveryWorkflow = WorkflowDefinition<any, any, any, string, any, any, any, any, any, any, any>
+
 /** A workflow wired to a real in-memory store and to the fake engine, with a pending run already created. */
-async function createHarness(workflow: WorkflowDefinition<any, any, any>) {
+async function createHarness(workflow: RecoveryWorkflow) {
   const store = new MemoryPipeStore({ namespace: "default" })
   await store.migrate()
   const runId = "run-recovery-1"
@@ -389,7 +391,7 @@ describe("runtime/driver recovery", () => {
   })
 
   it("preserves structured PipeError.code on pipes_runs when the driver fails with malformed input or step-level PipeError", async () => {
-    const workflow: WorkflowDefinition<any, any, any> = defineWorkflow({
+    const workflow: RecoveryWorkflow = defineWorkflow({
       id: "bad-input",
       state: State,
       steps: ({ step }) => [step("only", { pipe: ({ next }) => next() })],
@@ -528,7 +530,7 @@ describe("runtime/driver recovery", () => {
 
   it("exits cleanly on lease_lost without calling parkStep or overwriting the run projection", async () => {
     const aborts = new AbortRegistry()
-    const workflow: WorkflowDefinition<any, any, any> = defineWorkflow({
+    const workflow: RecoveryWorkflow = defineWorkflow({
       id: "lease-lost",
       state: State,
       steps: ({ step }) => [
@@ -627,7 +629,7 @@ describe("runtime/driver recovery", () => {
   it("registers AbortRegistry before beginStep so a cancel during beginStep stops user code from running", async () => {
     const aborts = new AbortRegistry()
     const ran: string[] = []
-    const workflow: WorkflowDefinition<any, any, any> = defineWorkflow({
+    const workflow: RecoveryWorkflow = defineWorkflow({
       id: "early-abort",
       state: State,
       steps: ({ step }) => [

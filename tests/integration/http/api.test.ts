@@ -1112,8 +1112,56 @@ describe("http/PipeApi", () => {
   })
 
   describe.concurrent("isolated server lifecycles", () => {
-    it("enforces uniqueExternalKey: 'active' with 409 external_key_conflict and allows re-trigger after terminal status", async () => {
-      await withPipeServer({ workflows: workerWorkflows(), uniqueExternalKey: "active" }, async server => {
+    it("enforces workflow overlap: 'reject' with 409 external_key_conflict and allows re-trigger after terminal status", async () => {
+      const State = z.object({ n: z.number().int().default(0), decision: z.string().optional() })
+      const workflows = [
+        defineWorkflow({
+          id: "tally",
+          state: State,
+          overlap: "reject",
+          steps: ({ step }) => [step("count", { pipe: ({ next }) => next() })],
+        }),
+        defineWorkflow({
+          id: "gated",
+          state: State,
+          overlap: "reject",
+          steps: ({ step }) => [
+            step("gate", {
+              pipe: ({ waitFor, signalName, signalData, done }) =>
+                signalName === undefined
+                  ? waitFor("approval")
+                  : done({ decision: (signalData as { decision: string }).decision }),
+            }),
+          ],
+        }),
+        defineWorkflow({
+          id: "holder",
+          state: State,
+          overlap: "reject",
+          steps: ({ step }) => [
+            step("hold", {
+              run: async ({ signal }) => {
+                await new Promise<never>((_, reject) => {
+                  signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+                })
+              },
+            }),
+          ],
+        }),
+        defineWorkflow({
+          id: "failing",
+          state: State,
+          overlap: "reject",
+          steps: ({ step }) => [
+            step("boom", {
+              run: () => {
+                throw new NonRetriableError("Payment declined.", { code: "payment_declined" })
+              },
+            }),
+          ],
+        }),
+      ]
+      await withPipeServer({ workflows }, async server => {
         const api = apiWithBearer(server)
         const call = async (path: string, body?: unknown) => {
           const response = await api.request(path, post(body, bearer()))
@@ -1169,6 +1217,159 @@ describe("http/PipeApi", () => {
         const afterFail = await trigger(api, "failing", { externalKey: "ext-fail" })
         expect(afterFail.status).toBe(201)
         await waitForRun(api, afterFail.body.data.id, terminal)
+      })
+    })
+
+    it("exposes WorkflowInfo.overlap and coexists reject, queue, allow, externalKey guard, empty key, and retry re-evaluation over HTTP", async () => {
+      const dbPath = tempSqliteFile()
+      let queueInFlight = 0
+      let queuePeak = 0
+      let allowInFlight = 0
+      let allowPeak = 0
+      let resolveBothAllow!: () => void
+      const bothAllowEntered = new Promise<void>(resolve => {
+        resolveBothAllow = resolve
+      })
+      let releaseAllow!: () => void
+      const allowGate = new Promise<void>(resolve => {
+        releaseAllow = resolve
+      })
+
+      const workflows = [
+        defineWorkflow({
+          id: "wf-reject",
+          state: z.object({ fail: z.boolean().default(false) }),
+          steps: ({ step }) => [
+            step("gate", {
+              input: z.object({ email: z.string().transform(raw => raw.trim().toLowerCase()) }),
+              run: ({ state }) => {
+                if (state.fail) throw new NonRetriableError("Forced failure.", { code: "forced_fail" })
+              },
+              pipe: ({ waitFor, signalName, done }) => (signalName === undefined ? waitFor("go") : done()),
+            }),
+          ],
+          key: ({ input }) => input.email,
+        }),
+        defineWorkflow({
+          id: "wf-queue",
+          state: z.object({ entity: z.string() }),
+          key: ({ state }) => state.entity,
+          overlap: "queue",
+          steps: ({ step }) => [
+            step("work", {
+              run: async () => {
+                queueInFlight += 1
+                queuePeak = Math.max(queuePeak, queueInFlight)
+                await new Promise(resolve => setTimeout(resolve, 45))
+                queueInFlight -= 1
+              },
+            }),
+          ],
+        }),
+        defineWorkflow({
+          id: "wf-allow",
+          state: z.object({ entity: z.string() }),
+          key: ({ state }) => state.entity,
+          overlap: "allow",
+          steps: ({ step }) => [
+            step("parallel", {
+              run: async () => {
+                allowInFlight += 1
+                allowPeak = Math.max(allowPeak, allowInFlight)
+                if (allowInFlight === 2) resolveBothAllow()
+                await allowGate
+                allowInFlight -= 1
+              },
+            }),
+          ],
+        }),
+      ]
+
+      await withPipeServer({ database: { sqlite: dbPath }, workflows, worker: { concurrency: 6 } }, async server => {
+        const api = apiWithBearer(server)
+        const call = async (path: string, body?: unknown) => {
+          const response = await api.request(path, post(body, bearer()))
+          return { status: response.status, body: await json(response) }
+        }
+
+        // GET /v1/workflows and GET /v1/workflows/:id serialize overlap on both WorkflowInfo and graph.
+        const listed = await json(await api.request("/v1/workflows", { headers: bearer() }))
+        expect(listed.data.map((w: Record<string, any>) => [w.id, w.overlap, w.graph.overlap])).toEqual([
+          ["wf-reject", "reject", "reject"],
+          ["wf-queue", "queue", "queue"],
+          ["wf-allow", "allow", "allow"],
+        ])
+        const detail = await json(await api.request("/v1/workflows/wf-reject", { headers: bearer() }))
+        expect(detail.data.overlap).toBe("reject")
+        expect(detail.data.graph.overlap).toBe("reject")
+
+        // Explicit externalKey and empty derived key both return 400 invalid_request.
+        const explicitErr = await trigger(api, "wf-reject", {
+          input: { email: "ada@acme.io" },
+          externalKey: "manual",
+        })
+        expect(explicitErr.status).toBe(400)
+        expect(explicitErr.body.error.code).toBe("invalid_request")
+
+        const emptyErr = await trigger(api, "wf-reject", { input: { email: "   " } })
+        expect(emptyErr.status).toBe(400)
+        expect(emptyErr.body.error.code).toBe("invalid_request")
+
+        // Zod-normalized email collision returns 409 external_key_conflict.
+        const first = await trigger(api, "wf-reject", { input: { email: "ada@acme.io" } })
+        expect(first.status).toBe(201)
+        expect(first.body.data.externalKey).toBe("ada@acme.io")
+        await waitForRun(api, first.body.data.id, run => run.status === "waiting")
+
+        const dup = await trigger(api, "wf-reject", { input: { email: "ADA@ACME.IO" } })
+        expect(dup.status).toBe(409)
+        expect(dup.body.error.code).toBe("external_key_conflict")
+
+        // retry() re-evaluates key() over HTTP and rejects with 409 external_key_conflict if active.
+        const failed = await trigger(api, "wf-reject", { input: { email: "fail@acme.io" }, state: { fail: true } })
+        expect(failed.status).toBe(201)
+        expect(await waitForRun(api, failed.body.data.id, terminal)).toMatchObject({ status: "failed" })
+
+        const retryConflict = await call(`/v1/runs/${failed.body.data.id}/retry`, {
+          input: { email: "ADA@ACME.IO" },
+          patch: { fail: false },
+        })
+        expect(retryConflict.status).toBe(409)
+        expect(retryConflict.body.error.code).toBe("external_key_conflict")
+
+        const retryFree = await call(`/v1/runs/${failed.body.data.id}/retry`, {
+          input: { email: "FREE@ACME.IO" },
+          patch: { fail: false },
+        })
+        expect(retryFree.status).toBe(201)
+        expect(retryFree.body.data.externalKey).toBe("free@acme.io")
+
+        await call(`/v1/runs/${first.body.data.id}/signal`, { signal: "go", data: {} })
+        await waitForRun(api, first.body.data.id, terminal)
+        await waitForRun(api, retryFree.body.data.id, run => run.status === "waiting")
+        await call(`/v1/runs/${retryFree.body.data.id}/signal`, { signal: "go", data: {} })
+        await waitForRun(api, retryFree.body.data.id, terminal)
+
+        // Queue workflow serializes overlapping runs without 409.
+        const qRuns = await Promise.all([
+          trigger(api, "wf-queue", { state: { entity: "e-1" } }),
+          trigger(api, "wf-queue", { state: { entity: "e-1" } }),
+          trigger(api, "wf-queue", { state: { entity: "e-1" } }),
+        ])
+        expect(qRuns.map(r => r.status)).toEqual([201, 201, 201])
+        await Promise.all(qRuns.map(r => waitForRun(api, r.body.data.id, terminal)))
+        expect(queuePeak).toBe(1)
+
+        // Allow workflow runs overlapping triggers in parallel without 409 or locks.
+        const [a1, a2] = await Promise.all([
+          trigger(api, "wf-allow", { state: { entity: "e-1" } }),
+          trigger(api, "wf-allow", { state: { entity: "e-1" } }),
+        ])
+        expect([a1.status, a2.status]).toEqual([201, 201])
+        await bothAllowEntered
+        expect(allowPeak).toBe(2)
+        releaseAllow()
+        await Promise.all([waitForRun(api, a1.body.data.id, terminal), waitForRun(api, a2.body.data.id, terminal)])
       })
     })
 
