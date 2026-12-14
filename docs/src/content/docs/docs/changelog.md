@@ -3,6 +3,30 @@ title: Changelog
 description: Release history for @we-are-singular/pipes.
 ---
 
+## v0.3.0 (2026-12-14)
+
+### Breaking Changes
+
+- **core:** replace `decide` and directive-returning `run()` handlers with strict `run` (`input -> output`, read-only `state`, optional for pure wait/routing steps) and optional `pipe` (defaults to `next()`, owns all state mutations and routing); waking from `waitFor()` resumes directly into `pipe` with preserved `input` and `output` without re-running `run()`.
+- **core:** remove `sleep()` directive (`SleepDirective`), unifying durable zero-slot delays under optional `delayMs` on `next`, `goto`, and `retry`, and adding `fail(message, { code?, patch?, note? })` as a first-class directive.
+- **core:** restrict `StatePatch` Immer draft recipes to return `undefined` so structural state-slice steps cannot clobber root workflow state.
+- **client / http:** `trigger()` now types and eagerly validates primer `input` from `steps[0].input` (or `steps[startAt].input`) and makes `state` optional when `{}` satisfies `workflow.state`.
+
+### Features
+
+- **core:** add typed step `input`/`output` Standard Schema validation (`step_input_missing`, `step_input_invalid`, `step_output_invalid`), structural state-slice composition (`TStateOut extends TStepState`), compile-time linear `steps[i].output -> steps[i + 1].input` and `goto(target, { input })` verification, and `InferWorkflowInput` / `InferWorkflowOutput`.
+- **core:** add minimal 2-method typed `history` ledger (`history.last(step?)` and `history.all(step?)`) with `ok`-discriminated entries and automatic `goto()` last-input replay.
+- **core:** add optional `meta` and `stepMeta` ambient typing on `PipeRegister` flowing through `defineWorkflow`, `defineStep`, `WorkflowInfo`, and `WorkflowGraphNode`.
+- **runtime:** append immutable storage migration `v3` (`003_inputs_outputs_and_outcome`) adding `input` and `output` on `pipes_runs` and separating clean UI-facing `pipes_step_attempts.output` from internal crash-adoption `outcome`.
+- **runtime:** add `uniqueExternalKey: "active"` partial unique index rejecting overlapping active runs with `409 external_key_conflict` while permitting re-triggers after terminal states.
+- **runtime:** enrich `StepEvent`, `TransitionEvent`, `WaitParkedEvent`, `WaitResolvedEvent`, and `WaitTimeoutEvent` hooks with `workflowId` and `externalKey`, and expose clean `input` and `output` across `/v1` HTTP endpoints and `PipeClient.http`.
+- **examples:** migrate `fastify-sqlite`, `postgres-workers`, `support-triage-aml`, and `ai-steps` to the v0.3 `run` + `pipe` API.
+
+### Documentation
+
+- rewrite all guides, reference pages, cookbooks, `/v1` HTTP endpoint examples, Astro architecture diagrams, `README.md`, and `/llms.txt` for v0.3.
+- redesign homepage hero spotlight (`Context · Step · Workflow · Run`) and add `1280x640` OG social preview.
+
 ## v0.2.0 (2026-12-14)
 
 ### Features
