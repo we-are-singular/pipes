@@ -18,13 +18,13 @@ Pipes provides the application-level workflow model:
 
 For table operations, see [Database & migrations](/docs/deploying/database/). For internal mechanics, see [How Pipes works internally](/docs/extending/architecture/).
 
-## What is the difference between `externalKey`, `idempotencyKey`, and `concurrencyKey`?
+## What is the difference between `key` / `externalKey`, `overlap`, and `idempotencyKey`?
 
-| Key | Where set | Scope & purpose |
+| Option | Where set | Scope & purpose |
 | --- | --- | --- |
-| `externalKey` | [`client.trigger()`](/docs/reference/pipe-client/) | Domain correlation ID (for example, `"order-42"`). Query with `listRuns({ externalKey })`. Non-unique by default; set `uniqueExternalKey: "active"` to reject overlapping active runs (`409 external_key_conflict`) while allowing new runs after terminal completion, or `uniqueExternalKey: true` for permanent uniqueness (`409 duplicate_external_key`). |
+| `key` / `externalKey` | [`defineWorkflow({ key })`](/docs/reference/workflows/) or [`client.trigger({ externalKey })`](/docs/reference/pipe-client/) | Domain correlation ID (for example, `"order-42"`). Query with `listRuns({ externalKey })`. When `workflow.key({ input, state })` is defined, Pipes derives `externalKey` automatically on `trigger()` and `retry()` (passing manual `externalKey` on `trigger()` throws `400 invalid_request`). |
+| `overlap` | [`defineWorkflow({ overlap })`](/docs/reference/workflows/) | Policy for overlapping runs with the same key: `"reject"` (default when `key` is set; rejects active overlap with `409 external_key_conflict`, allows new runs after terminal completion), `"queue"` (serializes active steps namespace-wide via `pipes_entity_locks`, releasing locks while parked in `waitFor` or `delayMs` sleep), or `"allow"` (default when `key` is omitted; parallel execution). |
 | `idempotencyKey` | `client.trigger()`, `client.signal()` | Request deduplication for retried callers. Scoped per `(workflowId, idempotencyKey)` on triggers (covering `{ input, state, startAt, externalKey }`) and `(runId, signal, idempotencyKey)` on signals; mismatched payloads throw [`idempotency_conflict`](/docs/reference/errors/). |
-| `concurrencyKey` | [`defineWorkflow({ concurrencyKey })`](/docs/reference/workflows/) | Mutual exclusion across active runs. Computed once from initial state at `trigger()`/`retry()` and scoped **namespace-wide across all workflows** (prefix keys like `account:${id}`). Competing runs yield without failing; parked `waitFor` and `delayMs` sleep runs release the lock. |
 
 ## How do rolling deploys and `version` affect parked runs?
 
@@ -61,7 +61,7 @@ Workflow state persists to SQLite `TEXT` or PostgreSQL `jsonb` and replays acros
 | --- | --- | --- |
 | Unit and integration tests | SQLite `":memory:"` | Zero setup; fresh database per [`createTestServer()`](/docs/reference/testing/). |
 | Single-process service or internal tool | SQLite WAL file (`{ sqlite: "./data/pipes.db" }`) | Durable across restarts; single writer process only. |
-| Multiple workers or split API + workers | PostgreSQL (`{ postgresUrl }`) | Safe multi-worker claiming, instant cross-node cancellation via `LISTEN`/`NOTIFY`, and distributed `concurrencyKey` serialization. |
+| Multiple workers or split API + workers | PostgreSQL (`{ postgresUrl }`) | Safe multi-worker claiming, instant cross-node cancellation via `LISTEN`/`NOTIFY`, and distributed `overlap: "queue"` entity locking. |
 
 Never point multiple OS processes at one SQLite file for multi-node coordination. Move to PostgreSQL as soon as you run multiple workers or separate the HTTP API from workers. See the [SQLite](/docs/adapters/sqlite/) and [PostgreSQL](/docs/adapters/postgresql/) adapter guides.
 

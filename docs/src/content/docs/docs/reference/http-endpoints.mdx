@@ -1,6 +1,6 @@
 ---
 title: HTTP /v1 endpoints
-description: Reference for all 12 Pipes HTTP control-plane routes, headers, query parameters, v0.3 JSON request/response payloads, and status codes.
+description: Reference for all 12 Pipes HTTP control-plane routes, headers, query parameters, JSON request/response payloads, and status codes.
 ---
 
 All 12 routes below are mounted relative to [`PipeApi.basePath`](/docs/reference/pipe-api/#option-interfaces) (default `/v1`) and map one-to-one onto [`PipeClient`](/docs/reference/pipe-client/) methods. Unless auth-exempt (`GET`/`HEAD` `/health` and `/ready`), every endpoint enforces [`PipeAuth`](/docs/reference/pipe-api/#authentication-pipeauth) and request guards, so any protected route can return [`401 unauthorized`](/docs/reference/errors/#http-and-request-guard-errors), [`413 payload_too_large`](/docs/reference/errors/#http-and-request-guard-errors), [`415 unsupported_media_type`](/docs/reference/errors/#http-and-request-guard-errors), or [`500 internal_error`](/docs/reference/errors/#http-and-request-guard-errors).
@@ -66,12 +66,14 @@ curl -s http://127.0.0.1:3000/v1/workflows \
     {
       "id": "support-triage",
       "version": "1",
+      "overlap": "allow",
       "maxTransitions": 25,
       "steps": ["intake", "draft", "send"],
       "meta": { "team": "support", "slaMinutes": 30 },
       "graph": {
         "id": "support-triage",
         "version": "1",
+        "overlap": "allow",
         "maxTransitions": 25,
         "meta": { "team": "support", "slaMinutes": 30 },
         "steps": [
@@ -106,12 +108,14 @@ curl -s http://127.0.0.1:3000/v1/workflows/support-triage \
   "data": {
     "id": "support-triage",
     "version": "1",
+    "overlap": "allow",
     "maxTransitions": 25,
     "steps": ["intake", "draft", "send"],
     "meta": { "team": "support", "slaMinutes": 30 },
     "graph": {
       "id": "support-triage",
       "version": "1",
+      "overlap": "allow",
       "maxTransitions": 25,
       "meta": { "team": "support", "slaMinutes": 30 },
       "steps": [
@@ -168,13 +172,13 @@ curl -s -X POST http://127.0.0.1:3000/v1/workflows/support-triage/runs \
 - **Request fields:**
   - `input` *(optional, required when the entry step declares a required `input` schema)*: JSON value validated eagerly against `steps[startAt ?? 0].input`.
   - `state` *(optional when `{}` satisfies `workflow.state`)*: plain JSON object validated against `workflow.state`. Explicit `null` or non-object values fail with `400 invalid_request`.
-  - `externalKey`, `startAt`, `idempotencyKey` *(optional)*: strings or `null`.
+  - `externalKey`, `startAt`, `idempotencyKey` *(optional)*: strings or `null`. Omit `externalKey` when `workflow.key` is defined (passing an explicit non-null `externalKey` rejects with `400 invalid_request`).
 - **Status:**
   - `201` — new run created (`{ "data": PipeRun }`).
   - `200` — existing run returned for matching `idempotencyKey` (`{ "data": PipeRun }`).
   - `400` — [`invalid_request`](/docs/reference/errors/#http-and-request-guard-errors), [`step_input_missing`](/docs/reference/errors/#step-and-run-execution-errors), [`step_input_invalid`](/docs/reference/errors/#step-and-run-execution-errors), [`state_validation_failed`](/docs/reference/errors/#step-and-run-execution-errors), [`state_not_serializable`](/docs/reference/errors/#step-and-run-execution-errors).
   - `404` — [`workflow_not_found`](/docs/reference/errors/#client-and-control-plane-errors).
-  - `409` — [`idempotency_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (key reused with different canonical `state`, `input`, `startAt`, or `externalKey`), [`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (overlapping active run under `uniqueExternalKey: "active"`), [`duplicate_external_key`](/docs/reference/errors/#client-and-control-plane-errors) (duplicate non-retried run under `uniqueExternalKey: true`).
+  - `409` — [`idempotency_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (key reused with different canonical `state`, `input`, `startAt`, or `externalKey`), [`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (overlapping active run under `workflow.overlap: "reject"`).
 - **Response:** `{ "data": PipeRun }` — see [`GET /runs/:runId`](#7-get-runsrunid) for the full `PipeRun` JSON shape.
 
 ## 6. `GET /runs`
@@ -389,7 +393,7 @@ curl -s -X POST http://127.0.0.1:3000/v1/runs/run_01JXYZ/cancel \
 
 ## 12. `POST /runs/:runId/retry`
 
-Creates a brand-new run (`retriedFromRunId: runId`) from a `"failed"` or `"canceled"` run, cloning `source.state` (optionally patched) and `source.externalKey` while leaving the original run's audit history intact.
+Creates a brand-new run (`retriedFromRunId: runId`) from a `"failed"` or `"canceled"` run, cloning `source.state` (optionally patched) and re-evaluating `workflow.key` when defined (or cloning `source.externalKey`) while leaving the original run's audit history intact.
 
 ```bash
 curl -s -X POST http://127.0.0.1:3000/v1/runs/run_01JXYZ/retry \
@@ -413,5 +417,5 @@ curl -s -X POST http://127.0.0.1:3000/v1/runs/run_01JXYZ/retry \
   - `201` — new run created (`{ "data": PipeRun }` with `retriedFromRunId: runId`).
   - `400` — `invalid_request`, [`step_input_missing`](/docs/reference/errors/#step-and-run-execution-errors), [`step_input_invalid`](/docs/reference/errors/#step-and-run-execution-errors), [`state_validation_failed`](/docs/reference/errors/#step-and-run-execution-errors), [`state_not_serializable`](/docs/reference/errors/#step-and-run-execution-errors).
   - `404` — `run_not_found`, `workflow_not_found`.
-  - `409` — [`run_not_retryable`](/docs/reference/errors/#client-and-control-plane-errors) (source run is still active or already `"completed"`), [`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (if another active run already owns `source.externalKey` under `uniqueExternalKey: "active"`).
+  - `409` — [`run_not_retryable`](/docs/reference/errors/#client-and-control-plane-errors) (source run is still active or already `"completed"`), [`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (if another active run already owns the key under `workflow.overlap: "reject"`).
 - **Response:** `{ "data": PipeRun }` with `retriedFromRunId: runId`.

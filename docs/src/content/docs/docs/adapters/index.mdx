@@ -61,7 +61,7 @@ const api = server.api({
 | **[SQLite (WAL file)](/docs/adapters/sqlite/)** | `{ sqlite: "./pipes.db" }` | Durable on local disk (`node:sqlite`) | Single host; in-process cancel or poll |
 | **[PostgreSQL](/docs/adapters/postgresql/)** | `{ postgresUrl, ... }` | Durable network DB (`postgres` peer) | Multi-node claiming; `LISTEN`/`NOTIFY` cancel |
 
-Read [SQLite](/docs/adapters/sqlite/) for zero-config `:memory:` tests, WAL persistence, and single-host boundaries. Read [PostgreSQL](/docs/adapters/postgresql/) for multi-node claiming, [`concurrencyKey`](/docs/deploying/topologies/) locks, `LISTEN`/`NOTIFY`, TLS, and PgBouncer `listenUrl` setup. See [Database & migrations](/docs/deploying/database/) for role privileges, connection sizing, and retention.
+Read [SQLite](/docs/adapters/sqlite/) for zero-config `:memory:` tests, WAL persistence, and single-host boundaries. Read [PostgreSQL](/docs/adapters/postgresql/) for multi-node claiming, [`overlap: "queue"`](/docs/deploying/topologies/) entity locks, `LISTEN`/`NOTIFY`, TLS, and PgBouncer `listenUrl` setup. See [Database & migrations](/docs/deploying/database/) for role privileges, connection sizing, and retention.
 
 ## Optional peer dependencies
 

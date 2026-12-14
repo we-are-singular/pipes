@@ -1,6 +1,6 @@
 ---
 title: PostgreSQL
-description: Configure PostgreSQL with the postgres Node.js client for multi-node workers, concurrencyKey locks, LISTEN/NOTIFY cancellation, TLS, and PgBouncer.
+description: 'Configure PostgreSQL with the postgres Node.js client for multi-node workers, overlap: "queue" entity locks, LISTEN/NOTIFY cancellation, TLS, and PgBouncer.'
 ---
 
 import { Aside } from "@astrojs/starlight/components"
@@ -45,21 +45,21 @@ Validation runs eagerly and throws [`PipeError`](/docs/reference/errors/) (`code
 | --- | --- | --- |
 | `postgresUrl` | — (required) | Must start with `postgres://` or `postgresql://`. Pass TLS options as query params. |
 | `schema` | `"pipes"` | Valid PostgreSQL identifier (`^[a-zA-Z_][a-zA-Z0-9_]*$`, max 63 UTF-8 bytes) holding engine and `pipes_*` tables. |
-| `namespace` | `"default"` | 1–100 chars (`^[a-z0-9][a-z0-9._-]{0,99}$/i`). Isolates runs, [signals](/docs/signals/), [`concurrencyKey`](/docs/workflows/) locks, `uniqueExternalKey`, and cancel channels. |
+| `namespace` | `"default"` | 1–100 chars (`^[a-z0-9][a-z0-9._-]{0,99}$/i`). Isolates runs, [signals](/docs/signals/), [`key` + `overlap`](/docs/workflows/) uniqueness and entity locks, and cancel channels. |
 | `maxConnections` | `10` | Integer `1..1000` capping the Pipes store pool. |
 | `runMigrations` | `true` | Controls OpenWorkflow engine migrations on open (`pipes_*` still runs a fast idempotent version check). |
 | `listen` | `true` | Enables cross-node `LISTEN`/`NOTIFY` cancel delivery. |
 | `listenUrl` | `postgresUrl` | Direct PostgreSQL URL used only for `LISTEN`/`NOTIFY` when `listen` is `true`. |
 
-## Multi-node worker claiming and `concurrencyKey` locks
+## Multi-node worker claiming and `key` / `overlap` policies
 
 PostgreSQL enables horizontal scaling of both workers and stateless HTTP control-plane pods (see [Topologies & scaling](/docs/deploying/topologies/) and [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/)):
 
 - **Exclusive worker claiming:** Workers claim runnable workflow steps with MVCC row locks so two workers never execute the same step concurrently, and crashed workers' leases expire cleanly after `worker.leaseDurationMs`.
-- **Cross-node `concurrencyKey` serialization:** Workflows defining [`concurrencyKey`](/docs/workflows/) serialize active runs per entity key using transaction-scoped advisory locks (`pg_advisory_xact_lock`) and database leases scoped by `namespace`.
-- **Database clock authority:** Signal ordering/expiry and `concurrencyKey` leases use PostgreSQL `clock_timestamp()` rather than local host clocks, eliminating clock-skew bugs across nodes.
-- **Serialized, immutable startup migrations (v1–v3):** Multiple replicas booting at the same time serialize migrations safely via advisory locks. Shipped migrations `v1`, `v2`, and `v3` (`003_inputs_outputs_and_outcome`, adding `pipes_runs.input`, `pipes_runs.output`, `pipes_step_attempts.input`, and `pipes_step_attempts.outcome`) are immutable and SHA-256 locked. Setting `runMigrations: false` skips OpenWorkflow's engine migration step when you run migrations in a dedicated release job; see [Database & migrations](/docs/deploying/database/).
-- **`uniqueExternalKey` safety (`boolean | "active"`):** Setting `uniqueExternalKey: true` adds partial unique index `pipes_runs_unique_external_key_idx` on `(namespace_id, workflow_id, external_key) WHERE external_key IS NOT NULL AND retried_from_run_id IS NULL` (exempting [`client.retry()`](/docs/reference/pipe-client/) runs; conflicts fail with `409 duplicate_external_key`). Setting `uniqueExternalKey: "active"` adds partial unique index `pipes_runs_unique_active_external_key_idx` on `(namespace_id, workflow_id, external_key) WHERE external_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')`, rejecting overlapping active runs with `409 external_key_conflict` while allowing new runs once prior runs are terminal. Both indexes are additive-only and never dropped when opening with `uniqueExternalKey: false`.
+- **Cross-node `overlap: "queue"` serialization:** Workflows using [`overlap: "queue"`](/docs/workflows/) serialize active runs per entity key using transaction-scoped advisory locks (`pg_advisory_xact_lock`) and database leases scoped by `namespace`.
+- **Database clock authority:** Signal ordering/expiry and `overlap: "queue"` entity leases use PostgreSQL `clock_timestamp()` rather than local host clocks, eliminating clock-skew bugs across nodes.
+- **Serialized, immutable startup migrations (`v1`–`v4`):** Multiple replicas booting at the same time serialize migrations safely via advisory locks. Shipped migrations `v1`, `v2`, `v3` (`003_inputs_outputs_and_outcome`), and `v4` (`004_workflow_unique_key`, adding `pipes_runs.unique_key` and partial unique index `pipes_runs_unique_active_key_idx`) are immutable and SHA-256 locked. Setting `runMigrations: false` skips OpenWorkflow's engine migration step when you run migrations in a dedicated release job; see [Database & migrations](/docs/deploying/database/).
+- **Active-key uniqueness (`overlap: "reject"`):** Workflows using `overlap: "reject"` (the default when `workflow.key` is defined) populate `pipes_runs.unique_key`, enforced atomically by `pipes_runs_unique_active_key_idx` (`WHERE unique_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')`). Overlapping active runs reject with `409 external_key_conflict`, while new runs are permitted once prior runs reach a terminal status.
 
 ## Cross-node cancellation (`LISTEN` / `NOTIFY`)
 
@@ -155,8 +155,7 @@ See [Database & migrations](/docs/deploying/database/) for the full production g
 | --- | --- | --- |
 | [`PipeError`](/docs/reference/errors/) `invalid_config` | Invalid `schema`, `namespace`, URL scheme, or `maxConnections` outside `1..1000`. | Match [Configuration validation rules](#configuration-validation-rules). |
 | `PipeError` `database_unavailable` | Database unreachable, bad credentials/TLS, or `postgres` peer not installed. | Check `error.cause`, verify network/TLS settings, or run `npm install postgres`. |
-| `PipeError` `duplicate_external_key` (`409`) | Duplicate non-retried `(namespace_id, workflow_id, external_key)` rows exist under `uniqueExternalKey: true`. | Deduplicate rows before enabling `uniqueExternalKey: true`, or switch to `uniqueExternalKey: "active"` if new runs should be allowed after terminal completion. |
-| `PipeError` `external_key_conflict` (`409`) | Overlapping active runs share `(namespace_id, workflow_id, external_key)` under `uniqueExternalKey: "active"`. | Wait for, cancel, or resolve the active run before triggering another run with the same `externalKey` (or before enabling `uniqueExternalKey: "active"`). |
+| `PipeError` `external_key_conflict` (`409`) | Overlapping active runs share `(namespace_id, workflow_id, unique_key)` under `workflow.overlap: "reject"`. | Wait for, cancel, or resolve the active run before triggering another run with the same key, or switch the workflow to `overlap: "queue"` / `"allow"`. |
 | Cross-node cancels take up to 15 s | `listen: false` or PgBouncer dropping `LISTEN` sessions. | Set a direct `listenUrl` or lower `worker.cancelCheckMs`. |
 | Connection exhaustion on large API fleets | Default `maxConnections: 10` multiplied across many `PipeApi.open()` pods. | Lower `maxConnections` (e.g., `3`–`5`) and budget total connections per [Database & migrations](/docs/deploying/database/). |
 

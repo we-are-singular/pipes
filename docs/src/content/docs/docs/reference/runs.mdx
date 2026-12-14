@@ -59,7 +59,7 @@ switch (run.status) {
 | --- | --- | --- |
 | `id` | `string` | Unique durable run identifier assigned by the engine. |
 | `workflowId`, `workflowVersion` | `string` | Registered workflow ID and version string captured when the run was created. |
-| `externalKey` | `string \| null` | Business correlation key passed to `trigger()` (for example, `"order:42"`), or `null`. Cloned on `retry()`. |
+| `externalKey` | `string \| null` | Business correlation key derived by `workflow.key({ input, state })` when defined or passed to `trigger()` (for example, `"order:42"`), or `null`. Re-evaluated by `workflow.key()` (or cloned) on `retry()`. |
 | `retriedFromRunId` | `string \| null` | Source run ID when created via [`client.retry()`](/docs/reference/pipe-client/#method-semantics), otherwise `null`. |
 | `status` | `RunStatus` | Active states: `"pending"`, `"running"`, `"waiting"`, `"sleeping"`. Terminal states: `"completed"`, `"failed"`, `"canceled"`. |
 | `currentStep` | `TStepId \| null` | Step currently executing, parked, or where execution last stopped; `null` only if unset. |
@@ -169,7 +169,7 @@ Admin UIs and workflow catalogs inspect registered workflow topology and live qu
 
 | Type | Key fields | Description |
 | --- | --- | --- |
-| `WorkflowInfo` | `id`, `version`, `maxTransitions`, `steps`, `graph`, `meta?: RegisteredWorkflowMeta` | Static workflow descriptor returned by `listWorkflows()`. |
+| `WorkflowInfo` | `id`, `version`, `overlap`, `maxTransitions`, `steps`, `graph`, `meta?: RegisteredWorkflowMeta` | Static workflow descriptor returned by `listWorkflows()`. `overlap` is `"reject" \| "queue" \| "allow"`. |
 | `WorkflowDetail` | All `WorkflowInfo` fields + `counts: WorkflowRunCounts` | Static descriptor combined with live run counts (`counts.status` per `RunStatus` and `counts.steps` active backlog sorted most crowded first). |
 | `WorkflowGraphNode` | `id`, `index`, `label?`, `meta?: RegisteredStepMeta`, `maxAttempts?`, `maxVisits?`, `timeoutMs?` | Step metadata node inside `graph.steps[]` for rendering step cards, owners, and bounds in backoffice UIs. |
 

@@ -20,8 +20,8 @@ try {
   })
 } catch (err) {
   if (err instanceof PipeError) {
-    if (err.code === "external_key_conflict" || err.code === "duplicate_external_key") {
-      // HTTP 409 — find the existing run for this externalKey
+    if (err.code === "external_key_conflict") {
+      // HTTP 409 — find the active run for this key
       const { data } = await client.listRuns({ workflowId: "order-fulfillment", externalKey: "ord_123" }, { limit: 1 })
       return data[0]
     }
@@ -109,7 +109,7 @@ Every `PipeError` and [`RunError`](/docs/reference/runs/#piperun) produced by Pi
 | --- | --- | --- | --- |
 | `unauthorized` | `401` | [`PipeApi`](/docs/reference/pipe-api/#authentication-pipeauth) | Missing or invalid bearer token, or `verify(request)` returned `false` or threw. Includes `WWW-Authenticate: Bearer realm="pipes"`. |
 | `not_found` | `404` | [`PipeApi`](/docs/reference/pipe-api/) | No control-plane route matches method and path. |
-| `invalid_request` | `400` | [`PipeClient`](/docs/reference/pipe-client/) / `PipeApi` / adapters | Invalid JSON body, wrong field type (including non-object or explicit `null` `state`), unknown `startAt` / `status` / `goto`, or out-of-range `limit`. |
+| `invalid_request` | `400` | [`PipeClient`](/docs/reference/pipe-client/) / `PipeApi` / adapters | Invalid JSON body, wrong field type (including non-object or explicit `null` `state`), explicit `externalKey` passed when `workflow.key` is defined, empty/invalid/throwing `workflow.key()`, unknown `startAt` / `status` / `goto`, or out-of-range `limit`. |
 | `invalid_cursor` | `400` | `PipeClient` / `PipeApi` | Malformed base64url pagination cursor in [`PageRequest.cursor`](/docs/reference/runs/#pagination-and-filtering). |
 | `unsupported_media_type` | `415` | `PipeApi` / [Fastify adapter](/docs/reference/pipe-api/#we-are-singularpipeshttpfastify) | Non-empty request body without `Content-Type: application/json`. |
 | `payload_too_large` | `413` | `PipeApi` / Fastify / Express | Request body exceeds `maxBodyBytes` (or adapter `bodyLimit`). |
@@ -121,8 +121,7 @@ Every `PipeError` and [`RunError`](/docs/reference/runs/#piperun) produced by Pi
 | --- | --- | --- | --- |
 | `workflow_not_found` | `404` | [`PipeClient`](/docs/reference/pipe-client/) / `PipeApi` | Workflow ID is not registered on this client or API. |
 | `run_not_found` | `404` | `PipeClient` / `PipeApi` | Run ID does not exist in this namespace. |
-| `external_key_conflict` | `409` | `PipeClient` / [`PipeServer`](/docs/reference/pipe-server/) | [`uniqueExternalKey: "active"`](/docs/reference/pipe-server/#pipeserveroptions) rejected an overlapping active run (`pending`, `running`, `waiting`, or `sleeping`) for `(workflowId, externalKey)`, or existing overlapping active runs blocked index creation. |
-| `duplicate_external_key` | `409` | `PipeClient` / [`PipeServer`](/docs/reference/pipe-server/) | [`uniqueExternalKey: true`](/docs/reference/pipe-server/#pipeserveroptions) rejected a second non-retried run for `(workflowId, externalKey)`, or existing duplicates blocked index creation. |
+| `external_key_conflict` | `409` | `PipeClient` / [`PipeServer`](/docs/reference/pipe-server/) | [`workflow.overlap: "reject"`](/docs/reference/workflows/#workflowoptions-and-workflowdefaults) (default when `workflow.key` is set) rejected an overlapping active run (`pending`, `running`, `waiting`, or `sleeping`) for `(workflowId, externalKey)`. |
 | `idempotency_conflict` | `409` | `PipeClient` | Existing trigger or signal `idempotencyKey` was reused with different parameters (including different canonical `input`, `state`, `startAt`, or `externalKey` on trigger, or different payload/patch/goto/note on signal). |
 | `run_finished` | `410` (signal) / `409` (cancel) | `PipeClient` | Signal sent to a terminal run (`410`), or cancel called on a `"completed"` or `"failed"` run (`409`). |
 | `run_not_retryable` | `409` | `PipeClient` | `retry()` called on an active or `"completed"` run. |
@@ -136,7 +135,7 @@ Every `PipeError` and [`RunError`](/docs/reference/runs/#piperun) produced by Pi
 
 | Error code | HTTP status | Source | Meaning |
 | --- | --- | --- | --- |
-| `definition_error` | — | [`defineContext`](/docs/reference/context/) / [`defineWorkflow`](/docs/reference/workflows/#defineworkflow) / [`defineStep`](/docs/reference/steps/#definestep) | Invalid workflow/step ID, missing both `run` and `pipe`, `output` schema without `run`, empty/duplicate steps, invalid bounds, invalid `onExhausted` / `signals` key, or two-tier `defineContext` outer function accessing per-step [`PipeCtxInfo`](/docs/reference/context/#pipectxinfo) properties (`signal`, `runId`, `stepId`, `workflowId`, `externalKey`). |
+| `definition_error` | — | [`defineContext`](/docs/reference/context/) / [`defineWorkflow`](/docs/reference/workflows/#defineworkflow) / [`defineStep`](/docs/reference/steps/#definestep) | Invalid workflow/step ID, missing both `run` and `pipe`, `output` schema without `run`, empty/duplicate steps, invalid bounds, invalid `overlap` or non-function `key`, invalid `onExhausted` / `signals` key, or two-tier `defineContext` outer function accessing per-step [`PipeCtxInfo`](/docs/reference/context/#pipectxinfo) properties (`signal`, `runId`, `stepId`, `workflowId`, `externalKey`). |
 | `invalid_config` | — | [`PipeServer`](/docs/reference/pipe-server/) / [`PipeApi`](/docs/reference/pipe-api/) / [`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp) | Invalid auth combination, `maxBodyBytes`, `worker.*` option, `maxTransitions > 300`, duplicate workflow ID, bad [`DatabaseConfig`](/docs/reference/pipe-server/#databaseconfig), invalid HTTP client `timeoutMs`, throwing `headers()` factory, or already-listening `PipeApi`. |
 | `server_not_started` | — | `PipeServer` | Accessed `server.client` or `server.api()` before `start()` resolved or after `stop()`. |
 | `http_listen_failed` | — | `PipeApi` | `api.listen()` failed to bind `host:port` (for example, `EADDRINUSE`). |

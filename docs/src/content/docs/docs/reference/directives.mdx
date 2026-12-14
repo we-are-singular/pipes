@@ -21,6 +21,9 @@ export const reviewOrder = step({
     quotaAvailable: z.boolean(),
     rejectedReason: z.string().nullable(),
   }),
+  signals: {
+    approval: z.object({ approved: z.boolean() }),
+  },
   async run({ input, ctx }) {
     return ctx.reviewer.evaluate(input.orderId, input.totalCents)
   },
@@ -69,8 +72,8 @@ export const reviewOrder = step({
     }
 
     // Terminate — 6. Complete the run immediately from any step, persisting output as run.output
-    const { approved } = signalData as { approved: boolean }
-    return approved ? next({ status: "approved" }) : done({ status: "closed_no_ship" }, { note: "Closed early" })
+    // `signalData` narrows automatically to `{ approved: boolean }` from `signals.approval`.
+    return signalData.approved ? next({ status: "approved" }) : done({ status: "closed_no_ship" }, { note: "Closed early" })
   },
 })
 ```
@@ -81,7 +84,7 @@ Move directives commit an optional [`StatePatch`](#statepatch), mark the current
 
 | Helper | `kind` | Signature & options | Behavior |
 | --- | --- | --- | --- |
-| `next` | `"next"` | `next(patch?, { delayMs?, note? }?)` | Commits `patch`, optionally sleeps `delayMs` (releasing any `concurrencyKey` lock while sleeping), and advances to `steps[i + 1]` forwarding `output`. On the final step, completes the run (`status: "completed"`, persisting `output` as `run.output`) after any `delayMs` elapses. |
+| `next` | `"next"` | `next(patch?, { delayMs?, note? }?)` | Commits `patch`, optionally sleeps `delayMs` (releasing any `overlap: "queue"` entity lock while sleeping), and advances to `steps[i + 1]` forwarding `output`. On the final step, completes the run (`status: "completed"`, persisting `output` as `run.output`) after any `delayMs` elapses. |
 | `goto` | `"goto"` | `goto(to, { input?, patch?, delayMs?, note? }?)` | Commits `patch`, optionally sleeps `delayMs`, and jumps forward or backward to `to` (including self-jumps as a new visit). Passes explicit `{ input }` when supplied, or replays `to`'s last recorded `input` from history when omitted. Literal `to` and explicit `{ input }` are verified at compile time by [`defineWorkflow`](/docs/reference/workflows/#compile-time-graph-verification). Enforces `maxVisits` on `to` and `maxTransitions`. |
 | `retry` | `"retry"` | `retry({ input?, patch?, delayMs?, note? }?)` | Commits `patch`, optionally sleeps `delayMs`, and re-executes the current step (`run` + `pipe`) on the same visit (`attempt + 1`, resetting `infraAttempt = 1`). Preserves current `input` unless `{ input }` overrides it. Triggers [`onExhausted`](#exhaustedpolicy) when `attempt + 1 > maxAttempts`. |
 
@@ -89,7 +92,7 @@ Move directives commit an optional [`StatePatch`](#statepatch), mark the current
 
 | Helper | `kind` | Signature & options | Behavior |
 | --- | --- | --- | --- |
-| `waitFor` | `"wait"` | `waitFor(signal, { patch?, meta?, timeoutMs?, onTimeout? }?)` | Commits `patch`, trims `signal`, persists [`WaitInfo`](/docs/reference/runs/#piperun) (`meta`, `requestedAt`, `expiresAt`), releases any `concurrencyKey` lock, and parks in `"waiting"` (0 worker slots) while preserving `input` and `output`. Waking via `client.signal()` or `onTimeout: "retry"` re-enters **`pipe()` directly** without re-running `run()`. Defaults `timeoutMs` to [`DEFAULT_WAIT_TIMEOUT_MS`](/docs/reference/workflows/#exported-default-constants) (14 days); accepts any positive finite value up to 100 years (`3_153_600_000_000` ms). |
+| `waitFor` | `"wait"` | `waitFor(signal, { patch?, meta?, timeoutMs?, onTimeout? }?)` | Commits `patch`, trims `signal`, persists [`WaitInfo`](/docs/reference/runs/#piperun) (`meta`, `requestedAt`, `expiresAt`), releases any `overlap: "queue"` entity lock, and parks in `"waiting"` (0 worker slots) while preserving `input` and `output`. Waking via `client.signal()` or `onTimeout: "retry"` re-enters **`pipe()` directly** without re-running `run()`. Defaults `timeoutMs` to [`DEFAULT_WAIT_TIMEOUT_MS`](/docs/reference/workflows/#exported-default-constants) (14 days); accepts any positive finite value up to 100 years (`3_153_600_000_000` ms). |
 
 ### Terminate directives
 
@@ -103,7 +106,8 @@ Move directives commit an optional [`StatePatch`](#statepatch), mark the current
 - `delayMs` is supported on `next`, `goto`, and `retry`.
 - `delayMs` must be a non-negative finite number; `NaN`, `Infinity`, or `< 0` throws [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) (`code: "invalid_directive"`).
 - Omitting `delayMs` or passing `delayMs: 0` advances immediately without parking in `"sleeping"`.
-- When `delayMs > 0`, the worker releases its execution slot and any `concurrencyKey` lock while `PipeRun.status` is `"sleeping"`.
+- When `delayMs > 0`, the worker releases its execution slot and any `overlap: "queue"` entity lock while `PipeRun.status` is `"sleeping"`.
+- Both `delayMs` wakeups and `wait_timeout` expiry (as well as idle `PipeServer.stop()` drains) follow OpenWorkflow's ~1s background sweep loop, so sub-second durations fire on the next ~1s tick.
 
 ## `StepDirective` and `StepDirectiveKind`
 

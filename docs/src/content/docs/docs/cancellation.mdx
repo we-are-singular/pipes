@@ -79,7 +79,7 @@ export const syncBatch = step({
 
 [`client.cancel(runId)`](/docs/reference/pipe-client/) is durable-first and cluster-safe across single-node SQLite and multi-node PostgreSQL deployments:
 
-1. **Commits durably first:** Updates `status = "canceled"` (and marks running step attempts `"canceled"`), expires pending buffered signals, and releases any `concurrencyKey` lock in one transaction without appending a `pipes_transitions` row. Mid-step workers are fenced by `transition_seq` and cannot overwrite state later.
+1. **Commits durably first:** Updates `status = "canceled"` (and marks running step attempts `"canceled"`), expires pending buffered signals, and releases any `overlap: "queue"` entity lock in one transaction without appending a `pipes_transitions` row. Mid-step workers are fenced by `transition_seq` and cannot overwrite state later.
 2. **Aborts active workers across nodes:** Aborts any local worker immediately and broadcasts cancellation to remote PostgreSQL workers via `LISTEN`/`NOTIFY` (`worker.cancelCheckMs` fallback polls durable cancels if notifications are disabled or interrupted).
 3. **Emits lifecycle hooks and stops waits:** Emits [`workflow:cancel`](/docs/reference/hooks/) and stops pending `waitFor()` waits or `delayMs` sleep timers.
 
@@ -119,7 +119,7 @@ Key rules for [`RetryOptions`](/docs/reference/pipe-client/):
 - **Not idempotent:** `RetryOptions` has no `idempotencyKey`; calling `retry()` twice creates two new runs.
 - **`startAt`:** Omit (`undefined`) to resume at `failedRun.currentStep`; pass `null` to restart at `steps[0]`; or pass any declared step ID.
 - **Target step `input` replay or override:** Pass explicit `input` to override the target step's payload (validated eagerly against that step's `input` schema). When `input` is omitted, Pipes replays `failedRun.input` when starting at `steps[0]` or the target step's last recorded `input` from `pipes_step_attempts`, throwing HTTP `400` [`step_input_missing`](/docs/reference/errors/) eagerly if the target step requires input and none was ever recorded.
-- **Fresh budgets & lineage:** Copies final state (plus optional `patch` validated against `workflow.state`), resets visit/transition counts and metrics to zero, sets `retriedFromRunId`, and inherits `externalKey` (exempt from `uniqueExternalKey: true` conflicts; under `uniqueExternalKey: "active"`, succeeds as long as no other active run holds that `(workflowId, externalKey)`).
+- **Fresh budgets & lineage:** Copies final state (plus optional `patch` validated against `workflow.state`), resets visit/transition counts and metrics to zero, sets `retriedFromRunId`, and re-evaluates `workflow.key({ input, state })` when defined (or inherits `externalKey` otherwise), enforcing `workflow.overlap` (under `overlap: "reject"`, succeeds as long as no other active run holds that `(workflowId, externalKey)`).
 
 <CardGrid>
   <LinkCard

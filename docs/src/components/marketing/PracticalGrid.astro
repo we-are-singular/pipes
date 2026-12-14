@@ -32,7 +32,7 @@ const pipesOwns = [
   { term: "Durable replay", detail: "Memoized steps driven by a deterministic reducer" },
   { term: "Frozen state", detail: "Immer + Standard Schema validation with RFC-6902 diffs" },
   { term: "Bounded loops", detail: "Enforced maxAttempts, maxVisits, maxTransitions, onExhausted" },
-  { term: "Signals & locks", detail: "Buffered signals and cross-node concurrencyKey locks" },
+  { term: "Signals & overlap", detail: "Buffered signals and per-workflow key overlap policies" },
   { term: "Stateless /v1 API", detail: "Fail-closed auth with PipeClient.http parity" },
 ] as const
 

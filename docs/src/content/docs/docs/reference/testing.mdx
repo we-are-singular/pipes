@@ -21,7 +21,6 @@ const test = await createTestServer({
   ctx: () => ({ db: fakeDb, mailer: fakeMailer }), // static, per-step, or two-tier defineContext()
   database: ":memory:",          // default: ":memory:" (pass a file path for crash/restart tests)
   logger: { level: "silent" },   // default: silent
-  uniqueExternalKey: "active",   // false (default) | true | "active"
   worker: { concurrency: 2 },    // optional PipeServer worker overrides
   http: false,                   // optional PipeApiListenOptions (see below)
 })
@@ -47,7 +46,6 @@ await test.stop()
 | `ctx` | [`PipeContextDefinition<TAppCtx> \| PipeContextInput<TAppCtx>`](/docs/reference/context/) | `undefined` | Injects test doubles, fake clients, or disposable fixtures in all 3 `defineContext()` shapes. Required at compile time when `TAppCtx` (`RegisteredAppCtx`) is non-empty. |
 | `database` | `string` | `":memory:"` | SQLite target passed as `{ sqlite: database }`. Pass a temporary file path to test crash/restart recovery. |
 | `logger` | [`PipeLogger`](/docs/reference/pipe-server/#pipelogger) | `{ level: "silent" }` | Override to view logs while debugging a test. |
-| `uniqueExternalKey` | `UniqueExternalKeyMode` (`boolean \| "active"`) | `false` | Enables `(workflowId, externalKey)` uniqueness enforcement (`true` → `409 duplicate_external_key`; `"active"` → `409 external_key_conflict`). |
 | `worker` | [`PipeServerOptions["worker"]`](/docs/reference/pipe-server/#pipeserveroptions) | `PipeServer` defaults | Override `concurrency`, `stepTimeoutMs`, `cancelCheckMs`, `leaseDurationMs`, or `shutdownMs`. |
 | `http` | `false \|` [`PipeApiListenOptions`](/docs/reference/pipe-api/#option-interfaces) | `undefined` | Optionally bind a live [`PipeApi`](/docs/reference/pipe-api/) on an ephemeral port (`port: 0`) for HTTP integration tests. |
 

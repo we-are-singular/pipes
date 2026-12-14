@@ -166,11 +166,11 @@ const fulfillmentWorkflow = defineWorkflow({
       },
       pipe: async ({ output, signalName, signalData, timedOutSignal, ctx, signal, waitFor, next }) => {
         if (signalName === "partner_approval") {
-          const event = PartnerApproval.parse(signalData)
+          // `signalData` narrows automatically to `{ approvalRef: string }` from `signals.partner_approval`.
           // Commit `approved`, park in `status: "sleeping"` for `settleDelayMs` at 0 worker slots,
           // then advance to `finalize` forwarding `output`.
           return next(
-            { status: "approved", approvalRef: event.approvalRef },
+            { status: "approved", approvalRef: signalData.approvalRef },
             { delayMs: output.settleDelayMs, note: `Holding ${output.settleDelayMs}ms before fulfillment` }
           )
         }

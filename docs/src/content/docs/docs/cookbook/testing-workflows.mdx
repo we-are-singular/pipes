@@ -168,18 +168,18 @@ const articleWorkflow = defineWorkflow({
             onTimeout: { goto: "escalate" },
           })
         }
-        const decision = Approval.parse(signalData)
-        if (!decision.approved) {
+        // `signalData` narrows automatically to `Approval` output from `signals.approval`.
+        if (!signalData.approved) {
           // Bare `goto("draft")` automatically replays `draft`'s last `ArticleInput` from history.
           return goto("draft", {
-            note: decision.feedback ?? "Needs revision",
+            note: signalData.feedback ?? "Needs revision",
             patch: draft => {
               draft.status = "drafting"
-              draft.feedback.push(decision.feedback ?? "Needs revision")
+              draft.feedback.push(signalData.feedback ?? "Needs revision")
             },
           })
         }
-        return next({ publishedBy: decision.reviewer })
+        return next({ publishedBy: signalData.reviewer })
       },
     }),
     step("publish", {
@@ -459,8 +459,8 @@ const orderWorkflow = defineWorkflow({
       input: OrderInput,
       pipe: ({ input, signalName, signalData, waitFor, next }) => {
         if (signalName !== "approval") return waitFor("approval", { patch: { orderId: input.orderId } })
-        const { approved } = ApprovalPayload.parse(signalData)
-        return next({ approved })
+        // `signalData` narrows automatically from `signals.approval`.
+        return next({ approved: signalData.approved })
       },
     }),
     step("complete", {
@@ -468,6 +468,7 @@ const orderWorkflow = defineWorkflow({
       run: ({ state }) => ({ orderId: state.orderId, approved: state.approved }),
     }),
   ],
+  key: ({ input }) => input.orderId,
 })
 
 describe("authenticated HTTP control plane", () => {
@@ -475,7 +476,6 @@ describe("authenticated HTTP control plane", () => {
     const token = "test-bearer-secret"
     const harness = await createTestServer({
       workflows: [orderWorkflow],
-      uniqueExternalKey: "active",
       http: { port: 0, auth: { type: "bearer", token } },
     })
 
@@ -492,7 +492,6 @@ describe("authenticated HTTP control plane", () => {
       const client = PipeClient.http<typeof harness.server>({ baseUrl, token })
       const { run } = await client.trigger("order-approval", {
         input: { orderId: "ord-1" },
-        externalKey: "ord-1",
       })
 
       const parked = await client.waitForRun(run.id, { until: r => r.status === "waiting" })
@@ -516,7 +515,6 @@ describe("authenticated HTTP control plane", () => {
       // 3. Cancel a parked run over HTTP
       const { run: toCancel } = await client.trigger("order-approval", {
         input: { orderId: "ord-2" },
-        externalKey: "ord-2",
       })
       await client.waitForRun(toCancel.id, { until: r => r.status === "waiting" })
       const canceled = await client.cancel(toCancel.id)

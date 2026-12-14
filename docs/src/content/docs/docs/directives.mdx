@@ -20,7 +20,7 @@ Directives fall into three categories—**Move**, **Pause**, and **Terminate**. 
 | **Terminate** | **`done`** | `done(patch?, { note? }?)` | Applies `patch`, persists `output` as `run.output`, and marks the run `completed` immediately from any step. |
 | **Terminate** | **`fail`** | `fail(message, { code?, patch?, note? }?)` | Atomically commits `patch` and `note`, preserves `output` on the attempt row, and marks the run `failed` immediately (default `code: "step_failed"`). |
 
-- **`delayMs` rules:** Must be a non-negative finite number (`delayMs === 0` or omitted advances immediately without parking). When `delayMs > 0`, `PipeRun.status` parks in `"sleeping"` at 0 worker slots and releases any `concurrencyKey` lock until the timer elapses, while `StepAttemptRecord.status` records `"succeeded"` with the step's validated `output` so `history.last(step)` sees `{ ok: true, output }`.
+- **`delayMs` rules:** Must be a non-negative finite number (`delayMs === 0` or omitted advances immediately without parking). When `delayMs > 0`, `PipeRun.status` parks in `"sleeping"` at 0 worker slots and releases any `overlap: "queue"` entity lock until the timer elapses, while `StepAttemptRecord.status` records `"succeeded"` with the step's validated `output` so `history.last(step)` sees `{ ok: true, output }`.
 - **`waitFor()` wakeup:** Because `waitFor()` is returned from `pipe()` after `run()` already completed and persisted its validated `output`, waking from a signal or `onTimeout: "retry"` re-enters **only `pipe()`** with the saved `input` and `output`—`run()` never executes twice.
 - **`fail()` vs. thrown errors:** Return `fail()` from `pipe()` when a domain check fails and you want to commit a state patch, audit note, and clean step `output` atomically. Throw `NonRetriableError` from helpers or `defineContext()` factories when no state patch is needed.
 
@@ -93,7 +93,8 @@ export const contentPipeline = defineWorkflow({
         output.ready ? next() : retry({ delayMs: 2_000, note: "Waiting for content check" }),
     }),
     step("review", {
-      pipe: ({ next }) => next(),
+      // Non-final terminal branch: return `done()` explicitly so it does not fall through into `escalate`.
+      pipe: ({ done }) => done(),
     }),
     step("escalate", {
       pipe: ({ done }) => done({ escalated: true }),

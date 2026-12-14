@@ -11,7 +11,7 @@ Test workflow state schemas and static graphs directly with zero runtime overhea
 
 | Layer | What to test | Tools |
 | --- | --- | --- |
-| **1. Schemas & static graphs** | Initial state validation, defaults/transforms, `toGraph()`, `concurrencyKey`, [`definition_error`](/docs/reference/errors/) | Vitest + [`defineWorkflow`](/docs/reference/workflows/) |
+| **1. Schemas & static graphs** | Initial state validation, defaults/transforms, `toGraph()`, `key` & `overlap`, [`definition_error`](/docs/reference/errors/) | Vitest + [`defineWorkflow`](/docs/reference/workflows/) |
 | **2. Full durable runs** | Transitions, [`goto`](/docs/reference/directives/) cycles, `retry()` + `onExhausted`, `waitFor` + `signal`, [`NonRetriableError`](/docs/reference/errors/), cancellation, `ctx` disposal, [hooks](/docs/reference/hooks/), metrics | [`createTestServer`](/docs/reference/testing/) |
 | **3. Restart & crash recovery** | Persistence across `stop()` and restart | `createTestServer({ database: tempFilePath })` |
 | **4. HTTP control plane** | Auth, `415`/`413`/`400` guards, idempotent triggers, [`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp) parity | `api.request(...)`, `api.fetch(...)`, or `TestServerOptions.http` (`port: 0`) |
@@ -25,16 +25,18 @@ import { ClaimState } from "../src/workflows/expense-claim/state.ts"
 import { expenseClaimWorkflow } from "../src/workflows/expense-claim/workflow.ts"
 
 describe("expenseClaimWorkflow definition", () => {
-  it("validates state defaults, graph structure, and concurrencyKey", () => {
+  it("validates state defaults, graph structure, key, and overlap", () => {
     const parsed = ClaimState.parse({
       claimId: "c-1",
       employeeId: "emp-9",
       amountCents: 4200,
     })
     expect(parsed.approved).toBe(false)
-    expect(expenseClaimWorkflow.concurrencyKey?.(parsed)).toBe("employee:emp-9")
+    expect(expenseClaimWorkflow.key?.({ input: undefined, state: parsed })).toBe("employee:emp-9")
+    expect(expenseClaimWorkflow.overlap).toBe("queue")
 
     const graph = expenseClaimWorkflow.toGraph()
+    expect(graph.overlap).toBe("queue")
     expect(graph.steps.map(s => s.id)).toEqual(["verify", "approve", "payout"])
   })
 
@@ -116,7 +118,7 @@ Key `TestPipeServer` helpers: `trigger`, `runUntilDone`, `runUntilWaiting`, `sig
 
 ### Faster suites with a shared server
 
-For larger suites, share one server across a `describe` block with `beforeAll`/`afterAll` and reset mutable fake stubs behind `defineContext()` in `beforeEach`:
+Idle `PipeServer.stop()` drains, `wait_timeout` expiry, and `delayMs` wakeups follow OpenWorkflow's ~1s background sweep loop. Sharing **one** `createTestServer` per `describe` block in `beforeAll`/`afterAll` (and resetting mutable fake stubs behind `defineContext()` in `beforeEach`) avoids paying that ~1s stop cadence on every test:
 
 ```ts
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
@@ -125,6 +127,9 @@ import { type ctx, supportTriage } from "../src/triage.ts"
 import type { InferContext } from "@we-are-singular/pipes"
 
 type AppCtx = InferContext<typeof ctx>
+// For factory-built contexts or workflows, unwrap ReturnType directly:
+// type AppCtx = InferContext<ReturnType<typeof createAppContext>>
+// let testServer: TestPipeServer<AppCtx, readonly [ReturnType<typeof createWorkflow>]>
 
 describe("support-triage (shared server)", () => {
   let reviewStub: (draft: string) => Promise<{ ok: boolean; reason: string }>
@@ -154,10 +159,10 @@ describe("support-triage (shared server)", () => {
 })
 ```
 
-When reusing a server across tests, use unique `externalKey`/`idempotencyKey` values per test and pass `{ after: testServer.events.length }` to `waitForHook()`.
+When reusing a server across tests, use unique keys/`idempotencyKey` values per test and pass `{ after: testServer.events.length }` to `waitForHook()`.
 
 <Aside type="caution" title="Do not use fake timers with createTestServer">
-  `TestPipeServer` and Pipes' worker loop rely on real Node timers (`setTimeout` / `setInterval`). Never call `vi.useFakeTimers()` in tests using `createTestServer`. Pass short `timeoutMs` or `delayMs` values (`50`–`150ms`) in fixtures instead. For **early buffered signals** (`signal()` before `waitFor()` parks), keep `waitForEnd` timeouts at `1_500ms` or higher so the sweeper has margin to wake the wait.
+  `TestPipeServer` and Pipes' worker loop rely on real Node timers (`setTimeout` / `setInterval`). Never call `vi.useFakeTimers()` in tests using `createTestServer`. Pass short `timeoutMs` or `delayMs` values (`50`–`150ms`) in fixtures instead, and keep `waitForEnd` timeouts at `2_000ms` or higher—both `wait_timeout` expiry and early buffered-signal sweeps follow OpenWorkflow's ~1s background sweep cadence.
 </Aside>
 
 ## Testing `waitFor`, signals, and hooks

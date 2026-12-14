@@ -67,7 +67,6 @@ import { claimWorkflow } from "./workflows/claims.ts"
 const server = new PipeServer({
   workflows: [claimWorkflow],
   database: { sqlite: "./claims.db" }, // create parent folders first if using a subfolder like .pipes/
-  uniqueExternalKey: "active",
 })
 await server.start()
 

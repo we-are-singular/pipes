@@ -48,7 +48,7 @@ Omitting `database` or passing `":memory:"` / `{ sqlite: ":memory:" }` starts an
 Passing a file path opens SQLite in **WAL (Write-Ahead Logging)** mode with a **5-second `busy_timeout`** and serialized immediate writes.
 
 - **Create parent directories first:** `node:sqlite` does not auto-create missing folders. Passing `.pipes/pipes.db` when `.pipes/` does not exist fails startup with [`PipeError`](/docs/reference/errors/) `database_unavailable` (`SQLITE_CANTOPEN`). Either store the file in an existing folder (such as `./pipes.db`) or call `mkdirSync(".pipes", { recursive: true })` before `server.start()`.
-- **Migrations run automatically (immutable v1–v3):** Pipes initializes and migrates the engine and `pipes_*` schema automatically on open, including migration `v3` (`003_inputs_outputs_and_outcome`, adding `pipes_runs.input`, `pipes_runs.output`, `pipes_step_attempts.input`, and `pipes_step_attempts.outcome`). Shipped versions `v1`–`v3` are immutable and SHA-256 locked (see [Database & migrations](/docs/deploying/database/)).
+- **Migrations run automatically (immutable `v1`–`v4`):** Pipes initializes and migrates the engine and `pipes_*` schema automatically on open, including migration `v3` (`003_inputs_outputs_and_outcome`) and migration `v4` (`004_workflow_unique_key`, adding `pipes_runs.unique_key` and partial unique index `pipes_runs_unique_active_key_idx`). Shipped versions `v1`–`v4` are immutable and SHA-256 locked (see [Database & migrations](/docs/deploying/database/)).
 
 ## Configuration options and validation
 
@@ -57,11 +57,11 @@ Validation runs eagerly and throws [`PipeError`](/docs/reference/errors/) (`code
 | Field | Default | Validation / Contract |
 | --- | --- | --- |
 | `sqlite` | `":memory:"` | Non-empty file path or `":memory:"`. Rejects URL schemes (`sqlite://`, `mysql://`). |
-| `namespace` | `"default"` | 1–100 chars (`^[a-z0-9][a-z0-9._-]{0,99}$/i`). Isolates runs, [signals](/docs/signals/), [`concurrencyKey`](/docs/workflows/) locks, `uniqueExternalKey`, and cancel delivery. |
+| `namespace` | `"default"` | 1–100 chars (`^[a-z0-9][a-z0-9._-]{0,99}$/i`). Isolates runs, [signals](/docs/signals/), [`key` + `overlap`](/docs/workflows/) uniqueness and entity locks, and cancel delivery. |
 
 ### `namespace` isolation
 
-Multiple logical services or tenants can share one SQLite file cleanly by setting distinct `namespace` values. Queries, signals, `concurrencyKey` serialization, `uniqueExternalKey` uniqueness, and cancellation checks are all scoped to the configured `namespace`.
+Multiple logical services or tenants can share one SQLite file cleanly by setting distinct `namespace` values. Queries, signals, `overlap: "queue"` serialization, `overlap: "reject"` active-key uniqueness, and cancellation checks are all scoped to the configured `namespace`.
 
 ## Restart recovery
 
@@ -71,14 +71,14 @@ A WAL file persists run state, workflow and step `input`/`output`, step attempts
 - Runs waiting on a signal or durable sleep keep their deadlines and resume when the signal arrives or the timer expires.
 - In-flight steps interrupted by a crash are reclaimed after `worker.leaseDurationMs` expires (see [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/)).
 
-## `uniqueExternalKey` safety
+## Active-key uniqueness (`004_workflow_unique_key`)
 
-Passing `uniqueExternalKey` (`boolean | "active"`, default `false`) to [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), or [`PipeClient.open()`](/docs/reference/pipe-client/) enforces `(namespace_id, workflow_id, external_key)` uniqueness with an additive partial unique index:
+Migration `v4` (`004_workflow_unique_key`) installs `pipes_runs.unique_key` and the partial unique index `pipes_runs_unique_active_key_idx` on `(namespace_id, workflow_id, unique_key) WHERE unique_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')` automatically on open:
 
-- **`uniqueExternalKey: true` (`pipes_runs_unique_external_key_idx`):** Enforces at most one non-retried run (`WHERE external_key IS NOT NULL AND retried_from_run_id IS NULL`). [`client.retry()`](/docs/reference/pipe-client/) preserves the original `externalKey` without conflict; duplicate triggers or pre-existing duplicates fail with [`PipeError`](/docs/reference/errors/) `duplicate_external_key` (`409`).
-- **`uniqueExternalKey: "active"` (`pipes_runs_unique_active_external_key_idx`):** Prevents overlapping active runs (`WHERE external_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')`). Rejects conflicting triggers or pre-existing overlapping active runs with [`PipeError`](/docs/reference/errors/) `external_key_conflict` (`409`), while allowing new runs once prior runs reach a terminal status.
-- **Scoped per `namespace` and `workflowId`:** Separate workflows or namespaces can reuse the same `externalKey`.
-- **Additive-only:** Enabling creates the requested index if absent; instances opening later with default `uniqueExternalKey: false` never drop an existing index.
+- **`overlap: "reject"` (default when `workflow.key` is defined):** Populates `unique_key` so overlapping active runs fail atomically with [`PipeError`](/docs/reference/errors/) `external_key_conflict` (`409`), while allowing new triggers or retries once prior runs reach a terminal status (`completed`, `failed`, or `canceled`).
+- **`overlap: "queue"`:** Leaves `unique_key` `NULL` and serializes active steps via `pipes_entity_locks`.
+- **`overlap: "allow"` (default when `workflow.key` is omitted):** Leaves `unique_key` `NULL` and allows parallel runs.
+- **Scoped per `namespace` and `workflowId`:** Separate workflows or namespaces can reuse the same key independently.
 
 ## Single-host boundaries and graduating to PostgreSQL
 
@@ -100,7 +100,7 @@ Graduate to [PostgreSQL](/docs/adapters/postgresql/) when you need any of the fo
 - Multiple worker nodes with exclusive row-level claiming and automatic crash takeover ([Topologies & scaling](/docs/deploying/topologies/)).
 - Stateless `PipeApi.open()` replicas scaled independently from `PipeServer` workers.
 - Instant cross-node cancellation via `LISTEN`/`NOTIFY`.
-- Centralized database clock authority (`clock_timestamp()`) across hosts for signal expiry and `concurrencyKey` leases.
+- Centralized database clock authority (`clock_timestamp()`) across hosts for signal expiry and `overlap: "queue"` entity leases.
 
 Because workflow definitions are backend-agnostic, switching from SQLite to PostgreSQL only requires installing `postgres` and changing `database` in [`DatabaseConfig`](/docs/reference/pipe-server/).
 
@@ -110,8 +110,7 @@ Because workflow definitions are backend-agnostic, switching from SQLite to Post
 | --- | --- | --- |
 | [`PipeError`](/docs/reference/errors/) `invalid_config` | Invalid `namespace` or URL scheme (`sqlite://`) passed to `sqlite`. | Pass a plain path (`"./pipes.db"`) or `":memory:"` and a valid `namespace`. |
 | `PipeError` `database_unavailable` (`SQLITE_CANTOPEN`) | Parent directory for the SQLite file does not exist or is not writable. | Create the folder first with `mkdirSync(..., { recursive: true })` or use `./pipes.db`. |
-| `PipeError` `duplicate_external_key` (`409`) | Duplicate non-retried `(namespace_id, workflow_id, external_key)` rows exist under `uniqueExternalKey: true`. | Deduplicate rows before enabling `uniqueExternalKey: true`, or use `uniqueExternalKey: "active"` if new runs should be allowed after terminal completion. |
-| `PipeError` `external_key_conflict` (`409`) | Overlapping active runs share `(namespace_id, workflow_id, external_key)` under `uniqueExternalKey: "active"`. | Finish or cancel the active run before triggering another with the same `externalKey` (or before enabling `uniqueExternalKey: "active"`). |
+| `PipeError` `external_key_conflict` (`409`) | Overlapping active runs share `(namespace_id, workflow_id, unique_key)` under `workflow.overlap: "reject"`. | Finish or cancel the active run before triggering another with the same key, or switch the workflow to `overlap: "queue"` / `"allow"`. |
 | `PipeApi.open()` sees zero runs | Both `PipeServer` and `PipeApi.open()` used omitted / `":memory:"` SQLite. | Serve `server.api(...)` in-process, share a SQLite file, or move to [PostgreSQL](/docs/adapters/postgresql/). |
 | `SQLITE_BUSY` under heavy writes | Multi-process write contention past the 5 s `busy_timeout`, or SQLite on a network mount. | Keep SQLite on local disk in one process, or switch to [PostgreSQL](/docs/adapters/postgresql/). |
 

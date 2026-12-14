@@ -25,8 +25,8 @@ Walkthrough of [`examples/support-triage-aml`](https://github.com/we-are-singula
 ## Goal
 
 - Register `ctx`, workflow `meta`, and `stepMeta` project-wide with [`defineContext()`](/docs/reference/context/) and `PipeRegister` in `src/server.ts`, and author multi-file TSX steps bound to structural state slices (`IntakeSlice`, `DraftSlice`, `ReviewSlice`) in `src/workflows/steps/{intake,draft,review}.tsx` assembled in `src/workflows/triage.ts` with [`defineWorkflow({ steps: [intake, draft, review] })`](/docs/reference/workflows/).
-- Connect `intake -> draft -> review` via linear `A.output -> B.input` typing, read `intake`'s output across files with typed `history.last(intake)`, and return `ReviewVerdict` as final `PipeRun.output`.
-- Separate checklist [`retry()`](/docs/reference/directives/) (`maxAttempts: 2` -> `onExhausted: { waitFor: "specialist_help" }`, refusing bad guidance atomically with [`fail()`](/docs/reference/directives/) inside `pipe`) from QA send-backs (bare [`goto("draft")`](/docs/reference/directives/) automatically replaying `draft`'s last `DraftInput`).
+- Connect `intake -> draft -> review` via linear `A.output -> B.input` typing, read `intake`'s output across files with typed `history.last(intake)`, serialize overlapping runs per ticket with `key: ({ input }) => input.ticketId` + `overlap: "queue"`, and return `ReviewVerdict` as final `PipeRun.output`.
+- Separate checklist [`retry()`](/docs/reference/directives/) (`maxAttempts: 2` -> `onExhausted: { waitFor: "specialist_help" }`, validated by step-level `signals: { specialist_help: SpecialistHelp }` with automatic `signalData.advice` narrowing) from QA send-backs (bare [`goto("draft")`](/docs/reference/directives/) automatically replaying `draft`'s last `DraftInput`).
 - Allocate one isolated AML session per attempt in `defineContext()`, release trace state via `[Symbol.asyncDispose]`, forward `AbortSignal` into `AmlRuntime.evaluate(tree, { signal })`, and roll AML trace summaries into [`recordMetrics()`](/docs/reference/steps/#recording-metrics).
 
 ## Prerequisites
@@ -145,6 +145,7 @@ export const draft = step({
   meta: { stage: "author" },
   input: DraftInput,
   output: DraftResult,
+  signals: { specialist_help: SpecialistHelp },
   maxAttempts: 2,
   onExhausted: { waitFor: "specialist_help" },
   run: async ({ input, state, ctx, signal, recordMetrics }) => {
@@ -163,18 +164,12 @@ export const draft = step({
     const placeholder = PLACEHOLDER.exec(text)
     return { draft: text, placeholder: placeholder?.[0] ?? null }
   },
-  pipe: ({ input, output, signalName, signalData, next, retry, fail }) => {
-    // Waking from `onExhausted: { waitFor: "specialist_help" }` re-enters `pipe` directly, so invalid
-    // specialist guidance fails atomically without invoking `DraftAgent` again.
+  pipe: ({ input, output, signalName, signalData, next, retry }) => {
+    // Waking from `onExhausted: { waitFor: "specialist_help" }` re-enters `pipe` directly after Pipes
+    // validates the payload against `signals.specialist_help`; `signalData` narrows automatically.
     if (signalName === "specialist_help") {
-      const answer = SpecialistHelp.safeParse(signalData)
-      if (!answer.success) {
-        return fail("Specialist guidance must have the shape { advice: string }.", {
-          code: "invalid_specialist_help",
-        })
-      }
       return retry({
-        input: { ...input, advice: answer.data.advice },
+        input: { ...input, advice: signalData.advice },
         note: "Retrying draft with specialist guidance",
       })
     }
@@ -238,6 +233,9 @@ export const supportTriageWorkflow = defineWorkflow({
   id: "support-triage",
   meta: { team: "support-ops", domain: "knowledge-base" },
   state: TriageState,
+  // Derive `externalKey` from `ticketId` and queue overlapping runs for the same ticket sequentially.
+  key: ({ input }) => input.ticketId,
+  overlap: "queue",
   maxTransitions: 12,
   steps: [intake, draft, review],
 })
@@ -365,9 +363,9 @@ if (!subject) {
 
 const server = await startSupportTriage({ provider: fakeSupportProvider(), database: { sqlite: ":memory:" } })
 
+// `supportTriageWorkflow.key` derives `externalKey` from `input.ticketId` (`overlap: "queue"`).
 const { run } = await server.client.trigger(supportTriageWorkflow.id, {
   input: { ticketId: "TKT-1", subject, details },
-  externalKey: "TKT-1",
 })
 const current = await server.client.waitForRun(run.id, {
   until: r => r.status === "waiting" || r.status === "completed" || r.status === "failed" || r.status === "canceled",
@@ -401,13 +399,14 @@ npm run smoke
 The first ticket completes immediately; the second fails the placeholder check twice and parks on `specialist_help`. `npm run smoke` verifies all paths, typed metadata introspection, and zero leaked sessions:
 
 ```text
-ok  typed workflow meta and stepMeta exposed via client.listWorkflows()
+ok  typed workflow meta, stepMeta, and overlap: "queue" exposed via client.listWorkflows()
 ok  triaged, drafted, and reviewed: three agent sessions with typed input/output and history.last()
 ok  a rejected draft went back to drafting with feedback, and passed the second time
 ok  after two drafts failed the checklist, the run parked and escalated for specialist help
-ok  guidance that did not fit was refused by the step, and never reached the agent
+ok  malformed specialist guidance failed step-level signal validation before reaching the agent
 ok  specialist advice woke the run, and the next draft passed the checklist and QA review
 ok  a cancel reached the agent mid-evaluation and the run ended canceled, not failed
+ok  two runs for the same ticket serialized cleanly under key + overlap: "queue"
 ok  every per-step AML session was closed via [Symbol.asyncDispose]
 ```
 
@@ -441,7 +440,7 @@ try {
 
 ## Failure and security notes
 
-- **Worker-side vs. HTTP-edge signal validation.** When `specialist_help` wakes `draft.pipe()`, `SpecialistHelp.safeParse(signalData)` runs before any agent invocation and returns [`fail()`](/docs/reference/directives/) (`code: "invalid_specialist_help"`) on malformed guidance. Declaring `signals: { specialist_help: SpecialistHelp }` on `defineWorkflow(...)` moves that check into Pipes' resume path — **still inside the worker**, where invalid payloads terminally fail the run with `signal_validation_failed`. Neither returns HTTP `400` at [`/v1/runs/:id/signal`](/docs/reference/http-endpoints/). Validate in a custom HTTP route before calling [`client.signal()`](/docs/reference/pipe-client/) when callers need HTTP `400` (see [Fastify + SQLite service](/docs/cookbook/fastify-sqlite/) or [Webhooks](/docs/cookbook/webhooks/)).
+- **Worker-side vs. HTTP-edge signal validation.** Declaring `signals: { specialist_help: SpecialistHelp }` on `draft` validates incoming payloads inside Pipes' worker resume path before `draft.pipe()` or `DraftAgent` runs (failing the run with `signal_validation_failed` on malformed data) while narrowing `signalData.advice` automatically in TypeScript. Neither step-level nor workflow-level `signals` returns HTTP `400` at [`/v1/runs/:id/signal`](/docs/reference/http-endpoints/); validate in a custom HTTP route before calling [`client.signal()`](/docs/reference/pipe-client/) when callers need HTTP `400` (see [Fastify + SQLite service](/docs/cookbook/fastify-sqlite/) or [Webhooks](/docs/cookbook/webhooks/)).
 - **Cancellation versus failure.** Forwarding `signal` into `runtime.evaluate(tree, { signal })` aborts the active agent on [`client.cancel(runId)`](/docs/reference/pipe-client/) and ends the run as `canceled` (`run.error === null`), not `failed`.
 - **Untrusted ticket inputs.** `input.subject` and `input.details` enter agent prompts. Keep approval decisions and state updates in TypeScript (`ReviewVerdict.parse(...)`, `PLACEHOLDER` check inside `pipe`) and keep `TriageState` strictly plain JSON.
 

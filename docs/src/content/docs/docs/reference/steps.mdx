@@ -57,8 +57,8 @@ export const scoreOrder = step({
   },
   pipe({ output, signalName, signalData, next, retry, waitFor, fail }) {
     if (signalName === "manual_review") {
-      const { approved } = signalData as { approved: boolean }
-      return approved
+      // `signalData` narrows automatically to `{ approved: boolean }` from `signals.manual_review`.
+      return signalData.approved
         ? next({ riskScore: output.score })
         : fail("Rejected during manual review", { code: "fraud_rejected", patch: { riskScore: output.score } })
     }
@@ -108,8 +108,8 @@ export const pauseForApproval = defineStep({
   signals: { approval: z.object({ approved: z.boolean() }) },
   pipe({ signalName, signalData, waitFor, next, fail }) {
     if (signalName !== "approval") return waitFor("approval")
-    const { approved } = signalData as { approved: boolean }
-    return approved ? next() : fail("Approval denied", { code: "approval_denied" })
+    // `signalData` narrows automatically to `{ approved: boolean }`.
+    return signalData.approved ? next() : fail("Approval denied", { code: "approval_denied" })
   },
 })
 ```
@@ -165,6 +165,7 @@ export const approveOrder = step({
   id: "approve",
   input: z.object({ totalCents: z.number() }),
   output: z.object({ approverEmail: z.string() }),
+  signals: { approval: z.object({ approved: z.boolean() }) },
   async run({ input, state, ctx, signal, recordMetrics }) {
     const started = performance.now()
     const reviewer = await ctx.directory.findApprover(state.orderId, input.totalCents, { signal })
@@ -181,8 +182,7 @@ export const approveOrder = step({
     }
 
     if (signalName === "approval") {
-      const { approved } = signalData as { approved: boolean }
-      return approved
+      return signalData.approved
         ? next({ status: "approved" })
         : fail("Order rejected", { code: "approval_rejected", patch: { status: "rejected" } })
     }
@@ -211,8 +211,8 @@ export const approveOrder = step({
 | `logger` | `run` & `pipe` | `LoggerClass` | Scoped `@we-are-singular/logger` child bound with `workflowId` (module), `stepId` (context), and `{ runId, externalKey, attempt, visit }`. Never logs `state`. |
 | `recordMetrics(metrics)` | `run` & `pipe` | `(metrics: StepMetrics) => void` | Records or merges [`StepMetrics`](#recording-metrics) into the current step attempt. |
 | `output` | `pipe` only | `TOutput` (`void` when `run` omitted) | Validated return value of `step.run()`, preserved across `waitFor()` wakeups. |
-| `signalName` | `pipe` only | `string \| undefined` | Signal name that woke this step from `waitFor()`, or `undefined`. |
-| `signalData` | `pipe` only | `unknown` | Payload delivered with the waking signal (validated against declared `signals` schemas); cleared on subsequent hops. |
+| `signalName` | `pipe` only | `StepPipeSignalFields<TSignals>["signalName"]` | Signal name that woke this step from `waitFor()`, or `undefined`. Forms a discriminated union with `signalData` when `signals` are declared on the step or enclosing inline workflow (step schemas override workflow schemas); falls back to `string \| undefined` otherwise. |
+| `signalData` | `pipe` only | `StepPipeSignalFields<TSignals>["signalData"]` | Payload delivered with the waking signal (validated against declared `signals` schemas). Narrows automatically on `if (signalName === "...")` with zero casts; falls back to `unknown` when no `signals` are declared. Cleared on subsequent hops. |
 | `timedOutSignal` | `pipe` only | `string \| undefined` | Signal name whose `waitFor()` timed out under `onTimeout: "retry"` or `onTimeout: { goto }`, or `undefined`. |
 | `next`, `goto`, `retry`, `waitFor`, `done`, `fail` | `pipe` only | [`StepHelpers`](/docs/reference/directives/#stephelpers) | Six branded control-flow directive constructors. |
 

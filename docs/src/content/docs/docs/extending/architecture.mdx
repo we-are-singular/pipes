@@ -23,7 +23,7 @@ Pipes ships as a single ESM TypeScript library split into five modules with stri
 
 Keeping `src/core/` free of runtime, database, HTTP, and AI SDK dependencies gives Pipes three structural properties:
 
-- **Split-process safety:** Remote web apps and edge callers use [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) with TypeScript `import type`, loading zero workflow, database, or worker dependencies at runtime. Standalone [`PipeApi.open()`](/docs/reference/pipe-api/) and [`PipeClient.open()`](/docs/reference/pipe-client/#pipeclientopen) nodes inspect [`WorkflowDefinition`](/docs/reference/workflows/) metadata (state schemas, step order, signal schemas, `concurrencyKey`, and `toGraph()`) without starting a worker or instantiating [`defineContext()`](/docs/reference/context/) dependencies.
+- **Split-process safety:** Remote web apps and edge callers use [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) with TypeScript `import type`, loading zero workflow, database, or worker dependencies at runtime. Standalone [`PipeApi.open()`](/docs/reference/pipe-api/) and [`PipeClient.open()`](/docs/reference/pipe-client/#pipeclientopen) nodes inspect [`WorkflowDefinition`](/docs/reference/workflows/) metadata (state schemas, step order, signal schemas, `key` + `overlap`, and `toGraph()`) without starting a worker or instantiating [`defineContext()`](/docs/reference/context/) dependencies.
 - **Zero agent-framework coupling:** Core [runs & history records](/docs/reference/runs/) (`PipeRun`) and [step metrics](/docs/reference/steps/#recording-metrics) (`StepMetrics`, `RunMetrics`, `StepSpan`) never hardcode LLM or agent fields. External SDKs enter strictly through `PipeServer`'s [`defineContext()`](/docs/reference/context/) (`ctx`) wiring and release resources deterministically via `[Symbol.asyncDispose]`.
 - **Pure unit testing:** State validation, Immer patch reconciliation, directive resolution, and reducer state transitions execute synchronously or against plain promises with zero database, network, or engine overhead.
 
@@ -91,7 +91,7 @@ If a worker crashes *after* committing a step outcome to `pipes_step_attempts` b
 
 Because OpenWorkflow does not expose claim admission or heartbeat callbacks directly on `Worker`, `PipeServer` wraps the engine backend in a transparent `Proxy` via `guardBackend()` (`src/runtime/engine/guard.ts`) paired with `RunAdmissionController` (`src/runtime/admission.ts`):
 
-- **`claimWorkflowRun`:** Verifies the `pipes_runs` projection exists and is non-terminal (cleaning up orphaned or already-terminal engine runs), then acquires the entity lease lock when `concurrencyKey` is configured. If the entity is busy, the proxy releases the claim back to OpenWorkflow via `sleepWorkflowRun` (`250` ms) so the run never occupies a worker concurrency slot while waiting.
+- **`claimWorkflowRun`:** Verifies the `pipes_runs` projection exists and is non-terminal (cleaning up orphaned or already-terminal engine runs), then acquires the entity lease lock when the workflow uses `overlap: "queue"` with a non-null key. If the entity is busy, the proxy releases the claim back to OpenWorkflow via `sleepWorkflowRun` (`250` ms) so the run never occupies a worker concurrency slot while waiting.
 - **`extendWorkflowRunLease`:** Renews the held entity lock alongside each engine heartbeat. If renewal fails or OpenWorkflow reports the worker no longer owns the run, `RunAdmissionController.loseLease()` aborts the run's `AbortSignal` with internal reason `"lease_lost"`, causing the driver to exit cleanly without writing to `pipes_runs`.
 - **`failWorkflowRun`:** Reconciles engine-originated terminal failures (such as unexpected crashes) onto `pipes_runs` via `store.failRun()` so no run is left stuck in a non-terminal status.
 
@@ -101,11 +101,11 @@ Alongside OpenWorkflow's own internal queue tables, Pipes maintains six companio
 
 | Table | Primary key | Role |
 | --- | --- | --- |
-| `pipes_runs` | `(namespace_id, run_id)` | Queryable projection of each run (`status`, `current_step`, `state`, primer `input`, final `output`, `waiting`, `error`, `metrics`, `step_visits`, `total_transitions`, `transition_seq`, timestamps). Supports idempotent trigger deduplication (`pipes_runs_idempotency_idx`) and optional `uniqueExternalKey` enforcement (`pipes_runs_unique_external_key_idx` for `true`, exempting retried runs; `pipes_runs_unique_active_external_key_idx` for `"active"`, preventing overlapping active runs). |
+| `pipes_runs` | `(namespace_id, run_id)` | Queryable projection of each run (`status`, `current_step`, `state`, primer `input`, final `output`, `external_key`, `unique_key`, `waiting`, `error`, `metrics`, `step_visits`, `total_transitions`, `transition_seq`, timestamps). Supports idempotent trigger deduplication (`pipes_runs_idempotency_idx`) and per-workflow `overlap: "reject"` enforcement via the partial unique index `pipes_runs_unique_active_key_idx` on `(namespace_id, workflow_id, unique_key) WHERE unique_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')`. |
 | `pipes_step_attempts` | `(namespace_id, run_id, step_key)` | Per-attempt execution ledger storing `status`, `directive`, clean user `input` and `output` (exposed on `StepAttemptRecord` for admin UIs and backoffices), internal `outcome` (serialized `DurableStepOutcome` read only by `getStepOutcome()` during crash adoption), `metrics`, and error fields. Upserts idempotently when recovering from a mid-step crash. |
 | `pipes_transitions` | `(namespace_id, run_id, seq)` | Append-only path and Immer patch ledger powering `client.listHistory()` and `GET /v1/runs/:runId/history`. |
 | `pipes_signal_buffer` | `(namespace_id, id)` | Durable FIFO signal queue (`pending`, `delivered`, `expired`) with partial unique indexes on `(namespace_id, run_id, signal_name, idempotency_key)` and `(namespace_id, run_id, consumed_by)`. |
-| `pipes_entity_locks` | `(namespace_id, entity_key)` | Owner-reentrant lease table (`owner_run_id`, monotonic `fencing_token`, `expires_at`) serializing runs that share a `concurrencyKey`. |
+| `pipes_entity_locks` | `(namespace_id, entity_key)` | Owner-reentrant lease table (`owner_run_id`, monotonic `fencing_token`, `expires_at`) serializing runs for workflows with `overlap: "queue"`. |
 | `pipes_migrations` | `(version)` | Integer version ledger tracking applied entries from `pipesMigrations()`. |
 
 ### Monotonic `transition_seq` fencing
@@ -145,10 +145,10 @@ For deployment tuning and operational queries over these tables, see [Database &
 
 ## Migration immutability contract
 
-`pipesMigrations(dialect)` in `src/runtime/stores/schema.ts` returns an ordered array of SQL statement lists where index `n` defines schema version `n + 1` (currently shipped versions `v1`, `v2`, and `v3` `003_inputs_outputs_and_outcome`). Both SQLite and PostgreSQL record only applied integer version numbers in `pipes_migrations` and permanently skip versions already applied.
+`pipesMigrations(dialect)` in `src/runtime/stores/schema.ts` returns an ordered array of SQL statement lists where index `n` defines schema version `n + 1` (currently shipped versions `v1`, `v2`, `v3` `003_inputs_outputs_and_outcome`, and `v4` `004_workflow_unique_key`, which adds `pipes_runs.unique_key` and `pipes_runs_unique_active_key_idx`). Both SQLite and PostgreSQL record only applied integer version numbers in `pipes_migrations` and permanently skip versions already applied.
 
 <Aside type="danger" title="Never edit shipped migration versions">
-  Editing, reordering, or deleting a shipped entry (`v1`–`v3`) in `pipesMigrations()` silently diverges existing databases from fresh installs. Every shipped version's `JSON.stringify(statements)` SHA-256 digest is locked in `tests/unit/runtime/schema.test.ts` (`LOCKED_SQLITE_MIGRATION_HASHES` and `LOCKED_POSTGRES_MIGRATION_HASHES`). Never update an existing hash to silence a test failure.
+  Editing, reordering, or deleting a shipped entry (`v1`–`v4`) in `pipesMigrations()` silently diverges existing databases from fresh installs. Every shipped version's `JSON.stringify(statements)` SHA-256 digest is locked in `tests/unit/runtime/schema.test.ts` (`LOCKED_SQLITE_MIGRATION_HASHES` and `LOCKED_POSTGRES_MIGRATION_HASHES`). Never update an existing hash to silence a test failure.
 </Aside>
 
 To evolve the companion schema:
@@ -156,8 +156,6 @@ To evolve the companion schema:
 1. Append a new version array to the end of `pipesMigrations()` in `src/runtime/stores/schema.ts`, making sure every statement works under both `StoreDialect` configurations (`TEXT` for SQLite; `jsonb` / `timestamptz` and quoted `schemaPrefix` for PostgreSQL).
 2. Append the new version's SQLite and PostgreSQL SHA-256 digests to `tests/unit/runtime/schema.test.ts`.
 3. Verify upgrade and fresh-install behavior against both SQLite and live PostgreSQL via the store conformance suite (`tests/integration/store/conformance.ts`).
-
-Both optional `uniqueExternalKey` partial unique indexes live intentionally outside `pipesMigrations()` (`createUniqueExternalKeySql()` for `true` and `createUniqueActiveExternalKeySql()` for `"active"`): enabling either mode creates its index additively, while opening a node with default `false` never drops an existing index.
 
 ## Where to go next
 

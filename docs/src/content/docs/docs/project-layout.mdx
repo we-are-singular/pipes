@@ -131,13 +131,11 @@ export const ManagerDecisionSchema = z.object({
   approved: z.boolean(),
   note: z.string().optional(),
 })
-
-export type ManagerDecision = z.infer<typeof ManagerDecisionSchema>
 ```
 
 ```ts title="src/workflows/expense-claim/steps/approve.ts"
 import { defineStep } from "@we-are-singular/pipes"
-import type { ManagerDecision } from "../state.ts"
+import { ManagerDecisionSchema } from "../state.ts"
 
 interface ApproveSlice {
   approved: boolean
@@ -149,6 +147,9 @@ const step = defineStep<ApproveSlice>()
 export const approve = step({
   id: "approve",
   meta: { kind: "gate" },
+  signals: {
+    manager_decision: ManagerDecisionSchema,
+  },
   pipe: ({ state, signalName, signalData, waitFor, next, fail }) => {
     if (state.approved) return next()
     if (signalName !== "manager_decision") {
@@ -156,12 +157,12 @@ export const approve = step({
         meta: { reason: state.reviewerNote ?? "Manual review required" },
       })
     }
-    const decision = signalData as ManagerDecision
-    return decision.approved
-      ? next({ approved: true, reviewerNote: decision.note })
-      : fail(decision.note ?? "Rejected by manager", {
+    // `signalData` narrows automatically from `signals.manager_decision`.
+    return signalData.approved
+      ? next({ approved: true, reviewerNote: signalData.note })
+      : fail(signalData.note ?? "Rejected by manager", {
           code: "claim_rejected",
-          patch: { approved: false, reviewerNote: decision.note ?? "Rejected" },
+          patch: { approved: false, reviewerNote: signalData.note ?? "Rejected" },
         })
   },
 })
@@ -180,7 +181,8 @@ export const expenseClaimWorkflow = defineWorkflow({
   meta: { ownerTeam: "finance" },
   state: ClaimState,
   maxTransitions: 15,
-  concurrencyKey: state => `employee:${state.employeeId}`,
+  key: ({ state }) => `employee:${state.employeeId}`,
+  overlap: "queue",
   signals: {
     manager_decision: ManagerDecisionSchema,
   },
@@ -241,7 +243,7 @@ export const releaseWorkflow = defineWorkflow({
 Keep two TypeScript rules in mind when separating `interface` types from runtime schemas:
 
 - **Match `z.output<typeof Schema>` mutability on slice interfaces:** `defineWorkflow` checks `TStateOut extends TStepState`, and Immer drafts inside `pipe` mutate arrays in place, so property and array mutability on your state or slice interface must match the schema output type (for example `artifacts: string[]` for `z.array(z.string())`, not `readonly string[]`).
-- **Annotate `run.state` as `DeepReadonly<State>`:** [`PipeRun<ReleaseState>["state"]`](/docs/reference/runs/#piperun) is typed as `DeepReadonly<ReleaseState>` (making `artifacts` `readonly string[]` at read sites). In callers and tests, annotate snapshots with `DeepReadonly<ReleaseState>`, `PipeRun<ReleaseState>["state"]`, or [`InferWorkflowState<WorkerServer, "release">`](/docs/reference/pipe-client/#type-inference-helpers) rather than mutable `ReleaseState`.
+- **Annotate `run.state` as `DeepReadonly<State>`:** [`PipeRun<ReleaseState>["state"]`](/docs/reference/runs/#piperun) is typed as `DeepReadonly<ReleaseState>` (making `artifacts` `readonly string[]` at read sites). In callers and tests, annotate snapshots with `DeepReadonly<ReleaseState>`, `PipeRun<ReleaseState>["state"]`, or [`InferWorkflowState<WorkerServer, "release">`](/docs/reference/pipe-client/#type-inference-helpers) rather than mutable `ReleaseState`. When echoing a frozen state array into a mutable step `output`, shallow-spread it first: `return { artifacts: [...state.artifacts] }`.
 
 ### Parameterizing timeouts with a workflow factory
 
@@ -273,6 +275,15 @@ export function createOrderWorkflow(config: { readonly reviewTimeoutMs?: number 
 ```
 
 Production boots `createOrderWorkflow()`, while Vitest tests pass `createOrderWorkflow({ reviewTimeoutMs: 80 })`.
+
+When wiring factory functions in `PipeRegister` or Vitest harnesses, unwrap their return types directly with `ReturnType`:
+
+```ts
+// Context factory in PipeRegister:
+type AppCtx = InferContext<ReturnType<typeof createAppContext>>
+// Workflow factory in Vitest:
+let testServer: TestPipeServer<AppCtx, readonly [ReturnType<typeof createOrderWorkflow>]>
+```
 
 ## 3. Wire `PipeServer` and export `WorkerServer` in `src/server.ts`
 
@@ -310,8 +321,8 @@ export const pipesClient = PipeClient.http<WorkerServer>({
 })
 
 // Workflow IDs, initial state inputs, PipeRun state outputs, and signal payloads are fully typed!
+// `externalKey` is derived automatically by `expenseClaimWorkflow.key({ state })`.
 const { run } = await pipesClient.trigger("expense-claim", {
-  externalKey: "claim-88",
   state: { claimId: "c-88", employeeId: "emp-4", amountCents: 12_500 },
 })
 ```

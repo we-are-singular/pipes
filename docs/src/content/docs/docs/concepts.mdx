@@ -22,7 +22,7 @@ Pipes separates **workflow authoring** from **durable worker execution** and the
 
 Codebases divide cleanly into three runtime roles:
 
-- **Workflow & context definitions ([`defineContext`](/docs/reference/context/), [`defineStep`](/docs/reference/steps/), [`defineWorkflow`](/docs/reference/workflows/)):** Typed state schemas, ordered step handlers, compile-time `goto()` target verification, declarative signal schemas, `concurrencyKey`, and transition limits.
+- **Workflow & context definitions ([`defineContext`](/docs/reference/context/), [`defineStep`](/docs/reference/steps/), [`defineWorkflow`](/docs/reference/workflows/)):** Typed state schemas, ordered step handlers, compile-time `goto()` target verification, declarative signal schemas, `key` + `overlap` policies, and transition limits.
 - **Worker process ([`PipeServer`](/docs/reference/pipe-server/)):** Registers `WorkflowDefinition` values, resolves `ctx`, claims runs from storage, commits state transitions, emits [lifecycle hooks](/docs/reference/hooks/), and exports `export type WorkerServer = typeof server` for remote callers.
 - **Control plane ([`PipeApi`](/docs/reference/pipe-api/) & [`PipeClient`](/docs/reference/pipe-client/)):** Stateless operations (`trigger`, `signal`, `cancel`, `retry`, `getRun`, `listRuns`, `listSteps`, `listHistory`, `waitForRun`) over `server.client`, `PipeClient.open({ workflows, database })`, standalone `PipeApi.open({ workflows, database, auth })`, or remote [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp).
 
@@ -127,7 +127,7 @@ Every [`PipeRun`](/docs/reference/runs/#piperun) has one of seven [`RunStatus`](
   <LinkCard
     title="Workflows & state"
     href="/docs/workflows/"
-    description="Define workflows with structural state slices, linear A.output -> B.input & goto() checking, immutable Immer JSON state, and concurrencyKey."
+    description="Define workflows with structural state slices, linear A.output -> B.input & goto() checking, immutable Immer JSON state, and key/overlap policies."
   />
   <LinkCard
     title="Steps"

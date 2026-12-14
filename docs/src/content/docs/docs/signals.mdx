@@ -28,7 +28,6 @@ const ManagerDecision = z.object({
   approved: z.boolean(),
   note: z.string().max(500).optional(),
 })
-type ManagerDecision = z.infer<typeof ManagerDecision>
 
 const step = defineStep<{ approved: boolean; reviewerNote?: string }>()
 
@@ -52,15 +51,14 @@ export const approve = step({
       })
     }
 
-    // Pipes validates declared signal schemas before resume; narrow unknown for TypeScript.
-    const decision = signalData as ManagerDecision
-    if (!decision.approved) {
-      return fail(decision.note ?? "Declined by manager", {
+    // `signalData` narrows automatically to `{ approved: boolean; note?: string }` from `signals.manager_decision`.
+    if (!signalData.approved) {
+      return fail(signalData.note ?? "Declined by manager", {
         code: "claim_declined",
-        patch: { approved: false, reviewerNote: decision.note ?? "Declined" },
+        patch: { approved: false, reviewerNote: signalData.note ?? "Declined" },
       })
     }
-    return next({ approved: true, reviewerNote: decision.note })
+    return next({ approved: true, reviewerNote: signalData.note })
   },
 })
 ```
@@ -78,7 +76,7 @@ export const approve = step({
 | **`timeoutMs`** | `1_209_600_000` (14 days) | Positive finite duration up to 100 years. Sets `run.waiting.expiresAt`. |
 | **`onTimeout`** | `"fail"` | [`WaitTimeoutPolicy`](/docs/reference/directives/): `"fail"`, `"retry"`, or `{ goto: stepId }` (checked at compile time by `defineWorkflow`). |
 
-While parked, `run.status` is `"waiting"`, `run.waiting` holds [`WaitInfo`](/docs/reference/runs/#piperun) (`{ signal, stepId, waitKey, meta?, requestedAt, expiresAt }`), worker concurrency consumption is zero, and any `concurrencyKey` lock is released.
+While parked, `run.status` is `"waiting"`, `run.waiting` holds [`WaitInfo`](/docs/reference/runs/#piperun) (`{ signal, stepId, waitKey, meta?, requestedAt, expiresAt }`), worker concurrency consumption is zero, and any `overlap: "queue"` entity lock is released.
 
 ## Declarative cross-node signal schemas
 
@@ -88,7 +86,6 @@ Declare signal schemas statically on [`defineWorkflow({ signals })`](/docs/refer
 import { defineWorkflow } from "@we-are-singular/pipes"
 
 const EscalatedDecision = ManagerDecision.extend({ directorId: z.string().min(1) })
-type EscalatedDecision = z.infer<typeof EscalatedDecision>
 
 export const expenseFlow = defineWorkflow({
   id: "expense-claim",
@@ -103,8 +100,8 @@ export const expenseFlow = defineWorkflow({
     step("approve", {
       pipe: ({ signalName, signalData, waitFor, next, fail }) => {
         if (signalName !== "manager_decision") return waitFor("manager_decision")
-        const decision = signalData as ManagerDecision
-        return decision.approved
+        // Narrowed automatically from workflow-level `signals.manager_decision`:
+        return signalData.approved
           ? next({ approved: true })
           : fail("Declined", { code: "claim_declined", patch: { approved: false } })
       },
@@ -117,9 +114,9 @@ export const expenseFlow = defineWorkflow({
       pipe: ({ signalName, signalData, waitFor, next, fail }) => {
         // Always check `signalName`, never `!signalData` — omitted payloads default to `null`.
         if (signalName !== "manager_decision") return waitFor("manager_decision")
-        const decision = signalData as EscalatedDecision
-        return decision.approved
-          ? next({ approved: true })
+        // Narrowed automatically from step-level `EscalatedDecision` (including `signalData.directorId`):
+        return signalData.approved
+          ? next({ approved: true, reviewerNote: `Escalated by ${signalData.directorId}` })
           : fail("Declined on escalation", { code: "claim_declined", patch: { approved: false } })
       },
     }),
@@ -133,7 +130,7 @@ export const expenseFlow = defineWorkflow({
 Why check `signalName` instead of `if (!signalData)`?
 
 - [`client.signal()`](/docs/reference/pipe-client/) defaults omitted `data` to `null`. Checking `if (!signalData)` loops forever on `null`, `false`, `0`, or `""` payloads.
-- [`StepPipeContext`](/docs/reference/steps/) types `signalData` as `unknown` because one step can handle multiple signal names. When a schema is declared under `defineWorkflow({ signals })` or `step({ signals })`, Pipes validates the payload before waking `pipe()`—so handlers that check `signalName` can safely narrow `signalData` (for example, `signalData as ManagerDecision`) without mandatory double-parsing, or call `Schema.parse(signalData)` if you prefer runtime narrowing.
+- When `signals` schemas are declared on the step or enclosing inline workflow (with step schemas overriding workflow schemas for the same signal name), [`StepPipeContext`](/docs/reference/steps/) types `signalName` and `signalData` as a discriminated union. Checking `if (signalName === "manager_decision")` narrows `signalData` automatically in TypeScript with zero casts. Steps with no declared `signals` fall back to `{ signalName: string | undefined; signalData: unknown }`.
 
 Schema lookup order on resume:
 
@@ -240,8 +237,7 @@ const awaitApproval = step({
   signals: { approval: ManagerDecision },
   pipe: ({ signalName, signalData, timedOutSignal, waitFor, next, fail }) => {
     if (signalName === "approval") {
-      const decision = signalData as ManagerDecision
-      return decision.approved
+      return signalData.approved
         ? next({ approved: true })
         : fail("Declined", { code: "claim_declined", patch: { approved: false } })
     }
@@ -273,8 +269,7 @@ const awaitApproval = step({
   signals: { approval: ManagerDecision },
   pipe: ({ signalName, signalData, timedOutSignal, waitFor, next, done }) => {
     if (signalName === "approval") {
-      const decision = signalData as ManagerDecision
-      return decision.approved ? next({ approved: true }) : done({ approved: false })
+      return signalData.approved ? next({ approved: true }) : done({ approved: false })
     }
 
     if (timedOutSignal === "approval") {
@@ -313,6 +308,10 @@ const cooldown = step({
 - `next(patch, { delayMs })` commits `patch`, records `StepAttemptRecord.status = "succeeded"` with the step's validated `output`, sets `run.status = "sleeping"`, frees the worker slot and any entity lock, and advances to `steps[i + 1]` (or completes on the final step) once `delayMs` elapses.
 - Use `goto(target, { delayMs, input?, patch? })` to sleep before jumping to another step, or `retry({ delayMs, input?, patch? })` to sleep before re-running the current step.
 - [`client.cancel(runId)`](/docs/reference/pipe-client/) cancels a `waiting` or `sleeping` run immediately; future signals reject with `410 run_finished` and expired timers do nothing.
+
+<Aside type="note" title="Timer sweep cadence (~1s)">
+  Both `wait_timeout` expiry and `delayMs` wakeups—as well as idle `PipeServer.stop()` drains—follow OpenWorkflow's ~1s background sweep loop. Sub-second timeouts or delays fire on the next ~1s sweep tick rather than with millisecond precision.
+</Aside>
 
 <CardGrid>
   <LinkCard

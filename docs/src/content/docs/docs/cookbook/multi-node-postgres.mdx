@@ -1,6 +1,6 @@
 ---
 title: Multi-node PostgreSQL workers & split API
-description: Walk through deploying stateless PipeApi web nodes separately from N PipeServer worker replicas over PostgreSQL with cross-node concurrencyKey locks, instant cancellation, crash takeover, and connection sizing.
+description: Walk through deploying stateless PipeApi web nodes separately from N PipeServer worker replicas over PostgreSQL with per-workflow key + overlap control, instant cancellation, crash takeover, and connection sizing.
 sidebar:
   label: Multi-node PostgreSQL workers
 ---
@@ -16,7 +16,7 @@ import TopologyDiagram from "../../../../components/docs/TopologyDiagram.astro"
   </div>
 </div>
 
-[PostgreSQL](https://www.postgresql.org/) provides transactional step leases, cross-node `concurrencyKey` mutual exclusion, and `LISTEN`/`NOTIFY` instant cancellation so any number of API and worker pods can coordinate safely without a separate message broker.
+[PostgreSQL](https://www.postgresql.org/) provides transactional step leases, atomic active-key uniqueness / entity locks, and `LISTEN`/`NOTIFY` instant cancellation so any number of API and worker pods can coordinate safely without a separate message broker.
 
 <TopologyDiagram />
 
@@ -24,9 +24,9 @@ Walkthrough of [`examples/postgres-workers`](https://github.com/we-are-singular/
 
 ## Goal
 
-- Author `publishWorkflow` (`PublishRequest` primer `input`, `BuildArtifact`, `PublishReceipt` final `output`, mutable `Publish` `state`, `signals: { released: Release }`, and [`concurrencyKey`](/docs/reference/workflows/)) with [`defineWorkflow()`](/docs/reference/workflows/) in `src/workflows/publish.ts`, and register the per-step worker context with [`defineContext()`](/docs/reference/context/) and `PipeRegister` in `src/worker.ts`.
-- Run `src/api.ts` via [`PipeApi.open()`](/docs/reference/pipe-api/) importing only `publishWorkflow` (zero worker loop or `ctx` dependencies), configure `uniqueExternalKey: "active"` consistently across API and workers, and connect remote server-side callers via [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) with TypeScript `import type`.
-- Run N independent `src/worker.ts` replicas ([`PipeServer`](/docs/reference/pipe-server/) with `handleSignals: true`, enriched `workflowId`/`externalKey` hooks, exporting `export type WorkerServer = typeof server`), claiming steps exclusively and enforcing per-site `concurrencyKey` mutual exclusion across nodes.
+- Author `publishWorkflow` (`PublishRequest` primer `input`, `BuildArtifact`, `PublishReceipt` final `output`, mutable `Publish` `state`, `signals: { released: Release }`, and [`key`](/docs/reference/workflows/) deriving `deploy:<site>` with default `overlap: "reject"`) with [`defineWorkflow()`](/docs/reference/workflows/) in `src/workflows/publish.ts`, and register the per-step worker context with [`defineContext()`](/docs/reference/context/) and `PipeRegister` in `src/worker.ts`.
+- Run `src/api.ts` via [`PipeApi.open()`](/docs/reference/pipe-api/) importing only `publishWorkflow` (zero worker loop or `ctx` dependencies), and connect remote server-side callers via [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) with TypeScript `import type`.
+- Run N independent `src/worker.ts` replicas ([`PipeServer`](/docs/reference/pipe-server/) with `handleSignals: true`, enriched `workflowId`/`externalKey` hooks, exporting `export type WorkerServer = typeof server`), claiming steps exclusively and enforcing one active deployment per site across nodes.
 - Park optional review gates and zero-slot `delayMs` holds in a `pipe`-only `check` step, propagate [`client.cancel(runId)`](/docs/reference/pipe-client/) from API pods to active workers in milliseconds, and recover automatically after `SIGKILL` once `worker.leaseDurationMs` expires.
 
 ## Prerequisites
@@ -89,8 +89,6 @@ export const publishWorkflow = defineWorkflow({
   id: "site-publish",
   state: Publish,
   signals: { released: Release },
-  // Cross-node lock per site: releases automatically while parked on `waitFor` or `delayMs`.
-  concurrencyKey: state => state.site,
   maxTransitions: 12,
   steps: ({ step }) => [
     step("build", {
@@ -128,7 +126,8 @@ export const publishWorkflow = defineWorkflow({
         if (input.needsReview && signalName !== "released") {
           return waitFor("released", { patch: { status: "awaiting_review" } })
         }
-        const releasedBy = signalName === "released" ? Release.parse(signalData).by : undefined
+        // `signalData` narrows automatically to `Release` from `signals: { released: Release }`.
+        const releasedBy = signalName === "released" ? signalData.by : undefined
         // Optionally hold with `delayMs` at zero worker slots before advancing to `release`.
         return next(
           { status: "released", ...(releasedBy ? { releasedBy } : {}) },
@@ -147,6 +146,8 @@ export const publishWorkflow = defineWorkflow({
       pipe: ({ output, next }) => next({ status: "published", publishedBy: output.publishedBy }),
     }),
   ],
+  // One active deployment per site across the cluster (`overlap` defaults to `"reject"` when `key` is set).
+  key: ({ input }) => `deploy:${input.site}`,
 })
 ```
 
@@ -182,7 +183,6 @@ const database: DatabaseConfig = {
 const api = await PipeApi.open({
   workflows: [publishWorkflow],
   database,
-  uniqueExternalKey: "active",
   auth: { type: "bearer", token },
   ...(quiet ? { logger: { level: "silent" as const } } : {}),
 })
@@ -286,9 +286,6 @@ function emit(event: string, fields: object): void {
 const server = new PipeServer({
   workflows: [publishWorkflow],
   database,
-  // Reject overlapping active publishes for the same `(workflowId, externalKey)` with `409 external_key_conflict`,
-  // while permitting a fresh run for the same key once the prior run finishes.
-  uniqueExternalKey: "active",
   ctx: createWorkerContext(node, emit),
   worker: {
     concurrency: Number(process.env.PIPE_CONCURRENCY ?? 2),
@@ -361,7 +358,7 @@ Trigger a review-gated deployment and release it through the [HTTP endpoints](/d
 ```sh
 curl -s -X POST http://127.0.0.1:3000/v1/workflows/site-publish/runs \
   -H 'authorization: Bearer dev-token' -H 'content-type: application/json' \
-  -d '{"input":{"site":"acme.test","commit":"a1b2c3","needsReview":true},"state":{"site":"acme.test"},"externalKey":"deploy:acme.test"}'
+  -d '{"input":{"site":"acme.test","commit":"a1b2c3","needsReview":true},"state":{"site":"acme.test"}}'
 
 curl -s 'http://127.0.0.1:3000/v1/runs?limit=1' -H 'authorization: Bearer dev-token'
 
@@ -387,10 +384,10 @@ DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/postgres npm run smo
 ```
 
 ```text
-ok  the API is serving on its own, with no worker behind it
+ok  the API is serving on its own, exposing overlap: "reject" with no worker behind it
 ok  twelve runs were each built exactly once across two nodes, with enriched hooks and clean step I/O
-ok  runs of one site took turns across the nodes while other sites went ahead
-ok  a signal woke a parked run, and uniqueExternalKey: "active" prevented overlapping runs
+ok  distinct sites built side by side across both worker nodes
+ok  a signal woke a parked run, and workflow key + overlap: "reject" prevented overlapping deploys
 ok  a run slept through its delayMs hold, then was published
 ok  a cancel from the API stopped a build on node a in < 50ms
 ok  node b was killed mid-build; node a finished the run
@@ -401,9 +398,9 @@ ok  the API and the surviving worker stopped cleanly on SIGTERM
 
 <Steps>
 1. **Stateless API and zero-runtime-import HTTP client.** [`PipeApi.open()`](/docs/reference/pipe-api/) validates primer `input` and `state` and serves `/v1/*` with no worker loop or `ctx` instantiation ([`GET /v1/ready`](/docs/reference/http-endpoints/) returns `{ "status": "ready", "worker": null }`), while server-side BFFs, CLIs, and microservices use [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) via `import type`.
-2. **Exclusive claiming, cross-node locks, and `uniqueExternalKey: "active"`.** Multiple [`PipeServer`](/docs/reference/pipe-server/) replicas share one schema so each step runs on one worker at a time. `concurrencyKey: state => state.site` serializes builds per site across nodes (releasing while parked on [`waitFor()`](/docs/reference/directives/) or `delayMs`), while `uniqueExternalKey: "active"` rejects overlapping active publishes for the same `(workflowId, externalKey)` with `409 external_key_conflict` and permits re-triggering once terminal.
-3. **Pure `pipe`-only gates and `delayMs` holds.** `check` has no side effects, so it omits `run` and parks on `waitFor("released")` or holds release via `next(patch, { delayMs: input.holdMs })` at zero worker slots.
-4. **Instant cancel, enriched hooks, and crash takeover.** [`POST /v1/runs/:id/cancel`](/docs/reference/http-endpoints/) marks the run canceled in PostgreSQL and notifies workers immediately (falling back to `worker.cancelCheckMs` polling). `step:before`, `step:transition`, `wait:parked`, and `workflow:complete` all carry `workflowId` and `externalKey`. After `SIGKILL`, a surviving replica takes over once `worker.leaseDurationMs` expires; on `SIGTERM`, `handleSignals: true` drains or yields active steps before re-raising `SIGTERM`.
+2. **Exclusive claiming and per-workflow `key` + `overlap: "reject"`.** Multiple [`PipeServer`](/docs/reference/pipe-server/) replicas share one schema so each step runs on one worker at a time. ``key: ({ input }) => `deploy:${input.site}` `` (with default `overlap: "reject"`) derives `externalKey` on `trigger()` and enforces at most one active publish per site atomically via PostgreSQL's partial unique index (`409 external_key_conflict`), while permitting re-triggers once terminal. Switch to `overlap: "queue"` when you want overlapping deploys for the same site to queue and run sequentially instead of rejecting.
+3. **Pure `pipe`-only gates, automatic signal narrowing, and `delayMs` holds.** `check` has no side effects, so it omits `run`, reads narrowed `signalData.by` directly from `signals: { released: Release }`, and holds release via `next(patch, { delayMs: input.holdMs })` at zero worker slots.
+4. **Instant cancel, enriched hooks, and crash takeover.** [`POST /v1/runs/:id/cancel`](/docs/reference/http-endpoints/) marks the run canceled in PostgreSQL and notifies workers immediately (falling back to `worker.cancelCheckMs` polling). `step:before`, `step:transition`, `wait:parked`, and `workflow:complete` all carry `workflowId` and the derived `externalKey`. After `SIGKILL`, a surviving replica takes over once `worker.leaseDurationMs` expires; on `SIGTERM`, `handleSignals: true` drains or yields active steps before re-raising `SIGTERM`.
 </Steps>
 
 Behind PgBouncer or another transaction pooler, set `database.listenUrl` on [`DatabaseConfig`](/docs/reference/pipe-server/) to a direct session-mode PostgreSQL URL for instant cancels, or set `database.listen: false` to rely on `worker.cancelCheckMs` polling. See [Database & migrations](/docs/deploying/database/) and [PostgreSQL adapter](/docs/adapters/postgresql/).
@@ -415,8 +412,8 @@ Behind PgBouncer or another transaction pooler, set `database.listenUrl` on [`Da
 - **Startup migrations and `runMigrations: false`.** Concurrent replicas boot safely with the default `runMigrations: true`. Pipes ships no standalone migration CLI: for a pre-deploy step, open and close [`PipeClient.open()`](/docs/reference/pipe-client/) once before rolling pods. `database.runMigrations: false` skips only the underlying workflow engine's migrations; Pipes' own store still checks its migration table on startup (see [Database & migrations](/docs/deploying/database/)).
 - **Lease sizing.** Default `worker.leaseDurationMs` is `60_000` ms (renewed automatically while alive). Shorter leases speed up takeover (`PIPE_LEASE_MS=2000` in smoke), while overly short leases risk spurious handoffs during GC pauses.
 
-<Aside type="caution" title="Connection sizing and consistent uniqueExternalKey">
-  Each `PipeApi.open()` and `PipeServer` opens a store pool (`database.maxConnections`, default `10`), an execution-engine pool, and a cancel-notification connection (`PipeServer` holds one dedicated listener connection while `listen: true`). Size `maxConnections` across API + worker replicas to stay below PostgreSQL's `max_connections` — see [Database & migrations](/docs/deploying/database/). Pass the same [`uniqueExternalKey`](/docs/reference/pipe-server/) setting (`"active"`, `true`, or `false`) consistently on every `PipeApi.open()` and `PipeServer` sharing the database.
+<Aside type="caution" title="Connection sizing">
+  Each `PipeApi.open()` and `PipeServer` opens a store pool (`database.maxConnections`, default `10`), an execution-engine pool, and a cancel-notification connection (`PipeServer` holds one dedicated listener connection while `listen: true`). Size `maxConnections` across API + worker replicas to stay below PostgreSQL's `max_connections` — see [Database & migrations](/docs/deploying/database/).
 </Aside>
 
 ## Related docs

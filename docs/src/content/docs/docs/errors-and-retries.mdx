@@ -127,7 +127,7 @@ const charge = step({
 | `attempts_exhausted` | No | Semantic `retry()` exceeded `maxAttempts` with `onExhausted: "fail"` |
 | `cycle_limit_exceeded` | No | `maxVisits` or `maxTransitions` exceeded |
 | `wait_timeout` | No | `waitFor` expired with `onTimeout: "fail"` |
-| `external_key_conflict` | Client `409` | Overlapping active run for `(workflowId, externalKey)` under `uniqueExternalKey: "active"` |
+| `external_key_conflict` | Client `409` | Overlapping active run for `(workflowId, externalKey)` under `workflow.overlap: "reject"` (default when `workflow.key` is defined) |
 
 For all client, HTTP, and runtime `PipeError.code` values and status mappings, see [Errors & error codes](/docs/reference/errors/). For cooperative `AbortSignal` handling, durable `client.cancel()`, and recovering terminal runs with `client.retry()`, see [Cancellation & recovery](/docs/cancellation/).
 

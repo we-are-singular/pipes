@@ -117,13 +117,16 @@ const awaitApproval = step({
     if (signalName !== "manager_decision") {
       return waitFor("manager_decision", { meta: { prompt: "Approve expense?" } })
     }
-    const decision = signalData as Decision
-    return decision.approved
+    // `signalData` narrows automatically from `signals.manager_decision`—no cast needed.
+    return signalData.approved
       ? next({ approved: true })
       : fail("Manager declined claim", { code: "claim_declined", patch: { approved: false } })
   },
 })
 ```
+
+- **Handing off after a `pipe`-only gate:** Because a `pipe`-only step has `output: void`, the step immediately following it should omit `input` and read from `state` (patched by the gate)—or have the gate jump via `goto("next_step", { input: ... })` or include an identity `run: ({ input }) => input`.
+- **Ending mid-array terminal branches:** Any non-final terminal outcome branch in `steps[]` (such as an `approve` step placed before an `escalate` fallback step) must return `done()` explicitly; omitting `pipe` or returning `next()` falls through into the next step in the array.
 
 <Aside type="tip" title="waitFor() wakes directly into pipe() without re-running run()">
   When a step defines both `run` and `pipe` and `pipe` returns `waitFor(...)`, `run()` already completed and persisted its validated `output`. When a signal arrives (or `onTimeout: "retry"` fires), Pipes skips `run()` and re-enters `pipe()` directly with the saved `input`, saved `output`, and `signalName`/`signalData` (or `timedOutSignal`). Chained `waitFor()` calls inside `pipe` continue preserving `input` and `output`. Returning `retry()` from `pipe` re-executes the full step (`run` + `pipe`) on `attempt + 1`.
@@ -169,8 +172,8 @@ Every `run(args)` receives [`StepRunContext`](/docs/reference/steps/), and `pipe
 | `externalKey` | `run`, `pipe` | `string \| null` | Domain key passed to `client.trigger()`, or `null`. |
 | `recordMetrics(metrics)` | `run`, `pipe` | `(m: StepMetrics) => void` | Record additive [`StepMetrics`](/docs/reference/steps/#recording-metrics) counters, spans, and metadata. |
 | `output` | `pipe` only | `TOutput` | Validated return value of `run()` (`undefined` when `run` is omitted). |
-| `signalName` | `pipe` only | `string \| undefined` | Signal name that woke `waitFor(...)`, or `undefined` on normal entry. |
-| `signalData` | `pipe` only | `unknown` | Waking signal payload (validated against declared `signals` schemas before resume; cleared on the next hop). |
+| `signalName` | `pipe` only | Discriminated literal union \| `undefined` (or `string \| undefined`) | Signal name that woke `waitFor(...)`, or `undefined` on normal entry. Narrows `signalData` automatically when `signals` are declared. |
+| `signalData` | `pipe` only | Narrowed per `signalName` (or `unknown` without `signals`) | Waking signal payload validated against declared `signals` schemas (step schemas override workflow schemas); cleared on the next hop. |
 | `timedOutSignal` | `pipe` only | `string \| undefined` | Signal name whose `waitFor(...)` timed out into `onTimeout: "retry"` or `{ goto }`, or `undefined`. |
 | `next`, `goto`, `retry`, `waitFor`, `done`, `fail` | `pipe` only | [Directives](/docs/reference/directives/) | Return a branded control directive to patch state and route. |
 
@@ -267,7 +270,7 @@ Key `ctx` guarantees:
   <LinkCard
     title="Workflows & state"
     href="/docs/workflows/"
-    description="Define workflows, structural state slices, immutable Immer state, JSON guards, and concurrencyKey."
+    description="Define workflows, structural state slices, immutable Immer state, JSON guards, and key/overlap policies."
   />
   <LinkCard
     title="Directives & loops"

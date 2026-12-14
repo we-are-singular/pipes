@@ -118,8 +118,7 @@ try {
       case "unauthorized": // status 401
       case "workflow_not_found": // status 404
       case "run_not_found": // status 404
-      case "external_key_conflict": // status 409 (uniqueExternalKey: "active")
-      case "duplicate_external_key": // status 409 (uniqueExternalKey: true)
+      case "external_key_conflict": // status 409 (workflow.overlap: "reject")
       case "idempotency_conflict": // status 409
       case "run_not_retryable": // status 409
       case "run_finished": // status 410 (signal) or 409 (cancel)

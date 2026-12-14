@@ -56,15 +56,18 @@ const ship = step({
   pipe: ({ output, done }) => done({ trackingCode: output.trackingCode }),
 })
 
+const ApprovalSignal = z.object({ approved: z.boolean(), reviewer: z.string() })
+
 const awaitApproval = step({
   id: "await_approval",
   timeoutMs: 60_000,
   meta: { category: "human" },
   input: z.object({ totalCents: z.number() }),
+  signals: { approval: ApprovalSignal },
   pipe({ input, signalName, signalData, waitFor, goto, fail }) {
     if (signalName !== "approval") return waitFor("approval", { meta: { totalCents: input.totalCents } })
-    const { approved } = signalData as { approved: boolean }
-    return approved
+    // `signalData` narrows automatically to `{ approved: boolean; reviewer: string }`.
+    return signalData.approved
       ? goto("ship", { input, patch: { approved: true } })
       : fail("Order rejected by reviewer", { code: "order_rejected" })
   },
@@ -75,10 +78,11 @@ export const orderWorkflow = defineWorkflow({
   version: "1",
   state: OrderState,
   signals: {
-    approval: z.object({ approved: z.boolean(), reviewer: z.string() }),
+    approval: ApprovalSignal,
   },
   maxTransitions: 25,
-  concurrencyKey: state => `order:${state.orderId}`,
+  key: ({ state }) => `order:${state.orderId}`,
+  overlap: "queue",
   meta: { team: "commerce" },
   steps: [validate, ship, awaitApproval],
 })
@@ -192,20 +196,23 @@ defineWorkflow({
 | `state` | Yes | — | Standard Schema v1 validator (`zod`, `valibot`, `arktype`, etc.) validating initial state on trigger and every patched state transition. Root value must be a plain JSON object. |
 | `steps` | Yes | — | Non-empty tuple/array of `StepDefinition` values (`[a, b]`) or inline builder callback `({ step }) => [...]` (`WorkflowInlineHelpers` / `WorkflowInlineStep`) with unique step IDs matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
 | `maxTransitions` | No | `25` | Positive integer hard cap on total transitions per run. [`PipeServer`](/docs/reference/pipe-server/) rejects values above `300` at startup (`invalid_config`). |
-| `concurrencyKey` | No | `undefined` | `(state) => string \| null`. Derives an entity lock key from initial state to serialize concurrent active runs on the same entity. Released while parked in `"waiting"` or `"sleeping"`. |
-| `signals` | No | `undefined` | Map of signal name to Standard Schema v1 validator (`SignalSchemas`, i.e., `Readonly<Record<string, StandardSchemaV1>>`), validated on resume on any worker node. Keys must be non-empty with no leading or trailing whitespace. |
+| `key` | No | `undefined` | `({ input, state }) => string \| null`. Derives the run's canonical `externalKey` from validated/transformed entry `input` and initial `state`. |
+| `overlap` | No | `"reject"` when `key` is set; `"allow"` when omitted | [`WorkflowOverlap`](#workflowoptions-and-workflowdefaults) (`"reject" \| "queue" \| "allow"`). Controls overlapping active runs for the same key. |
+| `signals` | No | `undefined` | Map of signal name to Standard Schema v1 validator (`SignalSchemas`, i.e., `Readonly<Record<string, StandardSchemaV1>>`), validated on resume on any worker node and narrowed automatically inside inline `step.pipe()`. Keys must be non-empty with no leading or trailing whitespace. |
 | `defaults` | No | `{ maxAttempts: 3, maxVisits: 5, onExhausted: "fail" }` | Default step bounds (`WorkflowDefaults`) inherited by steps that omit them. `maxAttempts` and `maxVisits` must be positive integers; [`onExhausted`](/docs/reference/directives/#exhaustedpolicy) `{ goto }` must name a declared step and `{ waitFor }` must be non-empty after trimming. |
 | `meta` | No | `undefined` | JSON-serializable workflow metadata typed by [`RegisteredWorkflowMeta`](/docs/reference/context/#ambient-typing-with-piperegister), exposed via [`toGraph()`](#workflowgraph) and [`GET /v1/workflows`](/docs/reference/http-endpoints/#3-get-workflows). |
 
-**`concurrencyKey` rules:**
+**`key` and `overlap` (`WorkflowOverlap`) rules:**
 
-- Returning `null` disables entity locking for that run.
-- Returning `""` (empty string) **does** acquire a lock under key `""` — only `null` disables locking.
-- Throwing inside `concurrencyKey(state)` aborts [`trigger()`](/docs/reference/pipe-client/#pipeclient-interface) or [`retry()`](/docs/reference/pipe-client/#pipeclient-interface) before creating a run.
+- **`"reject"` (default when `key` is set):** Rejects overlapping active runs (`pending`, `running`, `waiting`, or `sleeping`) for `(namespaceId, workflowId, key)` at `trigger()` / `retry()` with HTTP `409` ([`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors)). Once prior runs finish (`completed`, `failed`, or `canceled`), a new run with the same key is allowed.
+- **`"queue"`:** Permits overlapping triggers and serializes step execution via `pipes_entity_locks` (namespace-wide across workflows; released while parked in `"waiting"` or `"sleeping"`).
+- **`"allow"` (default when `key` is omitted):** Concurrent runs execute in parallel; `externalKey` acts purely as correlation metadata.
+- **Property ordering tip for inline workflows:** In inline `steps: ({ step }) => [...]` workflows, put `key: ({ input, state }) => ...` **after** `steps` so TypeScript infers `input` from `steps[0].input` (flat `steps: [...]` infers `input` in any property order).
+- **Validation & `trigger()` / `retry()` behavior:** Returning `null` from `key({ input, state })` disables overlap enforcement for that run; returning `""` or throwing inside `key()` rejects with `400 invalid_request`. Passing an explicit non-null `externalKey` to `trigger()` when `workflow.key` is defined rejects with `400 invalid_request` (for normal entry or state-keyed workflows). On `retry()`, `key({ input, state })` re-evaluates against the entry `input` and next `state` when available (preserving `source.externalKey` if no entry input was recorded). Invalid `overlap` values or non-function `key` throw `PipeError` (`code: "definition_error"`) at definition time.
 
 ## `WorkflowDefinition` and inference types
 
-`defineWorkflow(...)` returns a `WorkflowDefinition` carrying `id`, `version`, `state`, `steps` (ordered tuple of step IDs), `stepMap` (read-only map of step ID to [`StepDefinition`](/docs/reference/steps/#stepdefinition)), `maxTransitions`, `concurrencyKey`, `signals`, `defaults`, `meta`, and `toGraph()`. Use `AnyWorkflowDefinition<TAppCtx>` when writing helper functions that accept heterogeneous workflow arrays.
+`defineWorkflow(...)` returns a `WorkflowDefinition` carrying `id`, `version`, `state`, `steps` (ordered tuple of step IDs), `stepMap` (read-only map of step ID to [`StepDefinition`](/docs/reference/steps/#stepdefinition)), `maxTransitions`, `key`, `overlap`, `signals`, `defaults`, `meta`, and `toGraph()`. Use `AnyWorkflowDefinition<TAppCtx>` when writing helper functions that accept heterogeneous workflow arrays.
 
 ```ts
 orderWorkflow.id                // "order-fulfillment"
@@ -254,6 +261,7 @@ const graph = orderWorkflow.toGraph()
 // {
 //   id: "order-fulfillment",
 //   version: "1",
+//   overlap: "queue",
 //   maxTransitions: 25,
 //   meta: { team: "commerce" },
 //   steps: [
@@ -270,7 +278,7 @@ const graph = orderWorkflow.toGraph()
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `id`, `version`, `maxTransitions`, `meta` | `string` / `number` / `RegisteredWorkflowMeta` | Top-level workflow identity, transition budget, and optional typed metadata. |
+| `id`, `version`, `overlap`, `maxTransitions`, `meta` | `string` / `WorkflowOverlap` / `number` / `RegisteredWorkflowMeta` | Top-level workflow identity, overlap policy (`"reject" \| "queue" \| "allow"`), transition budget, and optional typed metadata. |
 | `steps` | `readonly WorkflowGraphNode[]` | Ordered step nodes with `id`, 0-based `index`, and optional `label`, `meta` (`RegisteredStepMeta`), `maxAttempts`, `maxVisits`, and `timeoutMs`. |
 | `edges` | `readonly WorkflowGraphEdge[]` | Sequential `{ kind: "next" }` edges between adjacent steps, plus `{ kind: "exhausted" }` edges for steps configured with `onExhausted: { goto }`. |
 

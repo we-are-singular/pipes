@@ -30,7 +30,6 @@ import { orderWorkflow } from "./workflows/order.ts"
 const client = await PipeClient.open({
   workflows: [orderWorkflow],             // tuple preserved for typed trigger/signal/getRun
   database: process.env.DATABASE_URL!,    // string shorthand or DatabaseConfig (default: ":memory:")
-  uniqueExternalKey: "active",            // false (default) | true | "active"
   logger: { level: "silent" },            // default: { app: "pipes", errorMode: "safe" } (not silent)
   hooks: {
     // Only "workflow:cancel" can emit here because no worker executes steps in this process
@@ -63,7 +62,6 @@ try {
 | --- | --- | --- | --- |
 | `workflows` | Yes | — | Workflow definitions this client may trigger, inspect, signal, and retry (`const TWorkflows` tuple is preserved for compile-time narrowing). |
 | `database` | No | `{ sqlite: ":memory:" }` | [`DatabaseConfig`](/docs/reference/pipe-server/#databaseconfig) string shorthand or SQLite/PostgreSQL config object. |
-| `uniqueExternalKey` | No | `false` | `UniqueExternalKeyMode` (`boolean \| "active"`). See [`uniqueExternalKey` modes](/docs/reference/pipe-server/#uniqueexternalkey-modes). |
 | `logger` | No | `createLogger({ app: "pipes", errorMode: "safe" })` | [`PipeLogger`](/docs/reference/pipe-server/#pipelogger) instance or options. Not silent by default; pass `{ level: "silent" }` to suppress output. |
 | `hooks` | No | `undefined` | Optional [`Partial<PipeHooks>`](/docs/reference/hooks/#pipehooks). Only [`"workflow:cancel"`](/docs/reference/hooks/#split-node-cancel-behavior) can emit on `PipeClient.open()` because no worker executes steps in this process. |
 | `client.ping()` | — | — | Verifies database connectivity and rejects if the store is unreachable. |
@@ -281,17 +279,17 @@ const final = await client.waitForRun(retried.id, { timeoutMs: 30_000 })
 
 | Method | Return value | Key behavior |
 | --- | --- | --- |
-| `listWorkflows()` | [`WorkflowInfo[]`](#workflow-inspection-types) | Lists registered workflows with `id`, `version`, `maxTransitions`, `steps`, [`graph`](/docs/reference/workflows/#workflowgraph), and optional typed `meta`. |
+| `listWorkflows()` | [`WorkflowInfo[]`](#workflow-inspection-types) | Lists registered workflows with `id`, `version`, `overlap`, `maxTransitions`, `steps`, [`graph`](/docs/reference/workflows/#workflowgraph), and optional typed `meta`. |
 | `getWorkflow(workflowId)` | [`WorkflowDetail`](#workflow-inspection-types) | Returns `WorkflowInfo` plus live `counts` (`WorkflowRunCounts`). Throws [`workflow_not_found`](/docs/reference/errors/#client-and-control-plane-errors) (`404`) if unregistered. |
 | `getWorkflowSummary(workflowId)` | [`WorkflowRunCounts`](#workflow-inspection-types) | Counts runs by [`RunStatus`](/docs/reference/runs/#piperun) and active runs per step (most crowded first). Throws `workflow_not_found` (`404`) if unregistered. |
-| `trigger(workflowId, options?)` | [`TriggerResult`](#trigger-options-and-triggerresult) | Derives `input` type from `steps[0].input` (or `steps[startAt].input` when `startAt` is a literal step ID); `state` is optional when `{}` satisfies `workflow.state` (defaulting to `{}`). Supports 1-arg `trigger(workflowId)` when both `input` and `state` are optional. Eagerly validates `state` (`400 state_validation_failed`) and `input` (`400 step_input_missing` / `step_input_invalid`). Replaying `idempotencyKey` with identical canonical `(state, input, startAt, externalKey)` returns `{ run, created: false }`; mismatches throw `409 idempotency_conflict`. |
+| `trigger(workflowId, options?)` | [`TriggerResult`](#trigger-options-and-triggerresult) | Derives `input` type from `steps[0].input` (or `steps[startAt].input` when `startAt` is a literal step ID); `state` is optional when `{}` satisfies `workflow.state` (defaulting to `{}`). Supports 1-arg `trigger(workflowId)` when both `input` and `state` are optional. Eagerly validates `state` (`400 state_validation_failed`) and `input` (`400 step_input_missing` / `step_input_invalid`), evaluates `workflow.key({ input, state })` when defined (rejecting explicit non-null `externalKey` with `400 invalid_request`), and enforces `workflow.overlap` (`409 external_key_conflict` on `"reject"`). Replaying `idempotencyKey` with identical canonical `(state, input, startAt, externalKey)` returns `{ run, created: false }`; mismatches throw `409 idempotency_conflict`. |
 | `getRun(runId)` | [`PipeRun`](/docs/reference/runs/#piperun) | Fetches a single run snapshot including `input` and `output`. Throws `run_not_found` (`404`) if missing. |
 | `listRuns(filter?, page?)` | [`Page<PipeRun>`](/docs/reference/runs/#pagination-and-filtering) | Ordered newest first by `createdAt` descending, then `id` descending. Default `limit: 50`, max `200`. |
 | `listSteps(runId, page?)` | `Page<`[`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord)`>` | Throws `run_not_found` (`404`) if missing. Ordered chronologically by `createdAt` ascending, then `id` ascending. Returns clean user `input` and `output`. |
 | `listHistory(runId, page?)` | `Page<`[`TransitionRecord`](/docs/reference/runs/#transitionrecord)`>` | Throws `run_not_found` (`404`) if missing. Ordered by `seq` ascending. |
 | `signal(runId, name, data?, options?)` | [`SignalReceipt`](#signal-options-and-signalreceipt) | Buffers durably, attempts immediate delivery for up to `200 ms`, and returns `status: "delivered"` (`delivered: true`) if the run woke immediately; otherwise leaves it `"pending"` (`delivered: false`). Throws `run_finished` (`410`) on terminal runs, except idempotent replays of an already-recorded key (which return the original outcome with `duplicate: true`; differing content throws `409 idempotency_conflict`). |
 | `cancel(runId)` | [`PipeRun`](/docs/reference/runs/#piperun) | Durably transitions an active run to `"canceled"`, notifies active workers (locally and over PostgreSQL `LISTEN`/`NOTIFY` when enabled), and emits [`"workflow:cancel"`](/docs/reference/hooks/#split-node-cancel-behavior). Idempotent if already `"canceled"`; throws `run_finished` (`409`) if `"completed"` or `"failed"`. |
-| `retry(runId, options?)` | [`PipeRun`](/docs/reference/runs/#piperun) | Creates a new run with `retriedFromRunId: runId`, cloning `source.state` (optionally patched) and `source.externalKey` from a `"failed"` or `"canceled"` run (throws `409 run_not_retryable` for active or `"completed"` runs). Resolves entry step input from explicit `options.input`, or replays the target step's last recorded input (or `source.input` at `steps[0]`), validating eagerly (`400 step_input_missing` / `step_input_invalid`). |
+| `retry(runId, options?)` | [`PipeRun`](/docs/reference/runs/#piperun) | Creates a new run with `retriedFromRunId: runId`, cloning `source.state` (optionally patched) from a `"failed"` or `"canceled"` run (throws `409 run_not_retryable` for active or `"completed"` runs). Re-evaluates `workflow.key({ input, state })` when defined (or clones `source.externalKey`) and enforces `workflow.overlap`. Resolves entry step input from explicit `options.input`, or replays the target step's last recorded input (or `source.input` at `steps[0]`), validating eagerly (`400 step_input_missing` / `step_input_invalid`). |
 | `waitForRun(runId, options?)` | [`PipeRun`](/docs/reference/runs/#piperun) | Polls until `options.until(run)` returns `true`, or until `status` is `"completed"`, `"failed"`, or `"canceled"` when `until` is omitted. Throws [`PipeError`](/docs/reference/errors/#pipeerror) (`run_wait_timeout`, `details: { runId, timeoutMs, status, currentStep? }`) when the deadline expires. |
 
 <Aside type="caution" title="Important trigger, signal, and retry caveats">
@@ -313,7 +311,7 @@ Use `trigger()` to validate primer `input` and initial `state` eagerly and enque
 const { run, created } = await client.trigger("order-fulfillment", {
   input: { sku: "widget-1", qty: 2 }, // required when entry step declares a required input schema
   state: { orderId: "42" },           // optional when {} satisfies workflow.state
-  externalKey: "order:42",            // optional business correlation key (string | null)
+  externalKey: "order:42",            // optional when workflow.key is omitted (omit when workflow.key is defined)
   startAt: "validate",                // optional step ID; literal startAt narrows input to that step's schema
   idempotencyKey: "checkout-req-1",   // optional deduplication key bound to canonical (state, input, startAt, externalKey)
 })
@@ -353,7 +351,7 @@ if (receipt.delivered) {
 
 ### `retry()` options
 
-Use `retry()` to spawn a fresh run linked via `retriedFromRunId` from a `"failed"` or `"canceled"` run without mutating the failed run's audit history. `retry()` clones `source.state` (optionally corrected with `patch`) and `source.externalKey`, and resolves the target entry step's `input`:
+Use `retry()` to spawn a fresh run linked via `retriedFromRunId` from a `"failed"` or `"canceled"` run without mutating the failed run's audit history. `retry()` clones `source.state` (optionally corrected with `patch`), re-evaluates `workflow.key({ input, state })` when defined (or clones `source.externalKey`), enforces `workflow.overlap`, and resolves the target entry step's `input`:
 
 1. If `options.input` is present (`"input" in options`), Pipes validates it eagerly against the target step's `input` schema (`400 step_input_invalid` / `step_input_missing`).
 2. Otherwise, Pipes replays the target step's last recorded `input` from `pipes_step_attempts` (or `source.input` when restarting a run that never executed its first step).
@@ -395,7 +393,7 @@ const parked = await client.waitForRun(run.id, {
 
 `listWorkflows()`, `getWorkflow(workflowId)`, and `getWorkflowSummary(workflowId)` return static workflow metadata and live queue counts for admin UIs, CLI status screens, and alerting checks — without exposing step handlers or sensitive workflow state:
 
-- **`WorkflowInfo`** (returned by `listWorkflows()`): `{ id, version, maxTransitions, steps, graph, meta? }`, where `graph` is the serializable [`WorkflowGraph`](/docs/reference/workflows/#workflowgraph) and `meta` is typed by [`RegisteredWorkflowMeta`](/docs/reference/context/#ambient-typing-with-piperegister).
+- **`WorkflowInfo`** (returned by `listWorkflows()`): `{ id, version, overlap, maxTransitions, steps, graph, meta? }`, where `overlap` is [`WorkflowOverlap`](/docs/reference/workflows/#workflowoptions-and-workflowdefaults) (`"reject" | "queue" | "allow"`), `graph` is the serializable [`WorkflowGraph`](/docs/reference/workflows/#workflowgraph), and `meta` is typed by [`RegisteredWorkflowMeta`](/docs/reference/context/#ambient-typing-with-piperegister).
 - **`WorkflowRunCounts`** (returned by `getWorkflowSummary()`): `{ status, steps }`, where `status` maps every [`RunStatus`](/docs/reference/runs/#piperun) to its run count and `steps` lists active (non-terminal) runs per `currentStep`, sorted most crowded first.
 - **`WorkflowDetail`** (returned by `getWorkflow()`): combines `WorkflowInfo` with `counts: WorkflowRunCounts` in a single read.
 

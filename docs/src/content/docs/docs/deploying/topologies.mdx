@@ -52,7 +52,6 @@ const server = new PipeServer({
   workflows: [orderWorkflow],
   ctx,
   database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
-  uniqueExternalKey: "active",
   handleSignals: true,
   worker: { concurrency: 8, shutdownMs: 20_000 },
 })
@@ -70,7 +69,6 @@ import { orderWorkflow } from "./workflows/order.ts"
 const api = await PipeApi.open({
   workflows: [orderWorkflow],
   database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
-  uniqueExternalKey: "active",
   auth: { type: "bearer", token: process.env.PIPES_API_TOKEN! },
 })
 await api.listen({ host: "0.0.0.0", port: 8080 })
@@ -95,23 +93,23 @@ Keeping worker dependencies inside `defineContext()` (`ctx.ts`) separate from `d
 - **Scale worker pods** on active run backlog from [`client.getWorkflowSummary(workflowId)`](/docs/reference/pipe-client/) and CPU/memory utilization. Parked runs (`waiting` or `sleeping`) occupy zero worker concurrency slots, so worker capacity scales with actively executing steps rather than total open runs.
 - **Budget PostgreSQL connections per replica:** On PostgreSQL, each `PipeServer` opens **up to 3 separate pools/connections** (the OpenWorkflow engine pool, the `pipes_*` store pool defaulting to `database.maxConnections: 10`, and 1 dedicated `LISTEN` connection when `listen: true`). Size `database.maxConnections` and PgBouncer limits for `(API pods + worker pods)`. See [Database & migrations](/docs/deploying/database/).
 
-## Entity serialization with `concurrencyKey`
+## Entity keying & serialization (`key` + `overlap`)
 
-Declare `concurrencyKey` on [`defineWorkflow()`](/docs/reference/workflows/) when concurrent runs must not mutate the same customer, account, repository, or resource at the same time:
+Declare `key` and `overlap` on [`defineWorkflow()`](/docs/reference/workflows/) when concurrent runs must not mutate the same customer, account, repository, or resource at the same time:
 
 ```ts
 export const accountSync = defineWorkflow({
   id: "account-sync",
   state: SyncState,
-  concurrencyKey: state => `account:${state.accountId}`,
+  key: ({ state }) => `account:${state.accountId}`,
+  overlap: "queue", // "reject" (default when key is set) | "queue" | "allow"
   steps: [fetchStep, waitReviewStep, applyStep],
 })
 ```
 
-- **Evaluated once:** Computed from initial state at [`client.trigger()`](/docs/reference/pipe-client/) or `client.retry()`. Later state mutations do not change the key; returning `null` skips locking for that run.
-- **Namespace-wide scope:** Locks are shared across every workflow in the same `namespace`—always prefix keys by entity type (for example, `` `account:${state.accountId}` ``).
-- **Non-blocking admission:** When another run already holds the key, the contended run yields back to the queue immediately without holding a worker slot or consuming `maxAttempts`, `maxVisits`, or `maxTransitions`.
-- **Released while parked:** Locks release immediately when a run enters `waitFor()`, a `delayMs` sleep on `next()`/`goto()`/`retry()`, infrastructure retry backoff, or a terminal status.
+- **Evaluated at trigger/retry:** `key({ input, state })` computes the canonical key from validated entry `input` and initial `state` at [`client.trigger()`](/docs/reference/pipe-client/) or `client.retry()`. Later state mutations do not change the key; returning `null` skips overlap enforcement for that run.
+- **`overlap: "reject"` (default when `key` is set):** Rejects overlapping active runs (`pending`, `running`, `waiting`, `sleeping`) atomically at the database level with `409 external_key_conflict`, while allowing a new run once prior runs reach a terminal status.
+- **`overlap: "queue"` (entity serialization):** Locks are shared namespace-wide across every workflow in the same `namespace`—always prefix keys by entity type (for example, `` `account:${state.accountId}` ``). When another run already holds the key, the contended run yields back to the queue immediately without holding a worker slot or consuming `maxAttempts`, `maxVisits`, or `maxTransitions`, and locks release immediately when a run enters `waitFor()`, a `delayMs` sleep on `next()`/`goto()`/`retry()`, infrastructure retry backoff, or a terminal status.
 
 ## Crash takeover (`leaseDurationMs`)
 

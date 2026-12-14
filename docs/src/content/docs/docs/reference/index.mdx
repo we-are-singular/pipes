@@ -1,6 +1,6 @@
 ---
 title: Reference index
-description: Package exports map, Node 26+ ESM requirements, optional peer dependencies, and v0.3 API index for @we-are-singular/pipes.
+description: Package exports map, Node 26+ ESM requirements, optional peer dependencies, and API index for @we-are-singular/pipes.
 ---
 
 import { Aside } from "@astrojs/starlight/components"
@@ -25,7 +25,7 @@ Public APIs, dependency injection, strict `run` + `pipe` steps, six branded dire
       <code>Workflows</code>
       <span>Authoring</span>
     </div>
-    <p><code>defineWorkflow</code>, structural state slices, linear <code>A.output -&gt; B.input</code> and <code>goto()</code> input checks, <code>WorkflowGraph</code>, and <code>InferWorkflowInput</code> / <code>InferWorkflowOutput</code>.</p>
+    <p><code>defineWorkflow</code>, structural state slices, linear <code>A.output -&gt; B.input</code> and <code>goto()</code> input checks, <code>key</code> + <code>overlap</code> (<code>WorkflowOverlap</code>), <code>WorkflowGraph</code>, and <code>InferWorkflowInput</code> / <code>InferWorkflowOutput</code>.</p>
     <strong><a href="/docs/reference/workflows/">Open Workflows →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -33,7 +33,7 @@ Public APIs, dependency injection, strict `run` + `pipe` steps, six branded dire
       <code>Steps</code>
       <span>Authoring</span>
     </div>
-    <p><code>defineStep</code>, strict <code>run</code> (<code>StepRunContext</code>) and optional <code>pipe</code> (<code>StepPipeContext</code>), <code>input</code>/<code>output</code> schemas, <code>history.last</code>/<code>all</code>, <code>recordMetrics()</code>, and <code>StepRetryPolicy</code>.</p>
+    <p><code>defineStep</code>, strict <code>run</code> (<code>StepRunContext</code>) and optional <code>pipe</code> (<code>StepPipeContext</code> with automatic <code>signalData</code> narrowing), <code>input</code>/<code>output</code> schemas, <code>history.last</code>/<code>all</code>, <code>recordMetrics()</code>, and <code>StepRetryPolicy</code>.</p>
     <strong><a href="/docs/reference/steps/">Open Steps →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -62,7 +62,7 @@ Public APIs, dependency injection, strict `run` + `pipe` steps, six branded dire
       <code>PipeServer</code>
       <span>Worker runtime</span>
     </div>
-    <p><code>PipeServer</code>, <code>uniqueExternalKey</code> (<code>boolean | "active"</code>), worker defaults, context wiring, graceful shutdown, <code>DatabaseConfig</code>, and <code>PipeLogger</code>.</p>
+    <p><code>PipeServer</code>, worker defaults, context wiring, graceful shutdown, <code>DatabaseConfig</code>, and <code>PipeLogger</code>.</p>
     <strong><a href="/docs/reference/pipe-server/">Open PipeServer →</a></strong>
   </div>
   <div class="api-reference-card">
@@ -107,7 +107,7 @@ Public APIs, dependency injection, strict `run` + `pipe` steps, six branded dire
       <code>HTTP /v1 endpoints</code>
       <span>REST contract</span>
     </div>
-    <p>All 12 <code>/v1</code> routes with v0.3 JSON request/response payloads (<code>input</code>, <code>output</code>, typed <code>meta</code>), headers, query parameters, and error codes.</p>
+    <p>All 12 <code>/v1</code> routes with JSON request/response payloads (<code>input</code>, <code>output</code>, <code>overlap</code>, typed <code>meta</code>), headers, query parameters, and error codes.</p>
     <strong><a href="/docs/reference/http-endpoints/">Open HTTP /v1 endpoints →</a></strong>
   </div>
 </div>
@@ -126,7 +126,7 @@ Public APIs, dependency injection, strict `run` + `pipe` steps, six branded dire
 </div>
 
 <Aside type="note" title="Looking for database operations?">
-  Table inventory (`pipes_*` and OpenWorkflow), PostgreSQL role privileges, `runMigrations`, retention, and `uniqueExternalKey` index safety live under [Database & migrations](/docs/deploying/database/).
+  Table inventory (`pipes_*` and OpenWorkflow), PostgreSQL role privileges, `runMigrations`, immutable migrations `v1`–`v4`, and active-key uniqueness index safety live under [Database & migrations](/docs/deploying/database/).
 </Aside>
 
 ## Package exports map
@@ -151,11 +151,11 @@ Every runtime export from `@we-are-singular/pipes` and its companion types, grou
 | Page | Runtime exports | Main types |
 | --- | --- | --- |
 | [Context](/docs/reference/context/) | `defineContext` | `PipeRegister`, `RegisteredAppCtx`, `RegisteredWorkflowMeta`, `RegisteredStepMeta`, `InferContext`, `PipeContextDefinition`, `PipeContextInput`, `PipeCtxFactory`, `PipeCtxInfo` |
-| [Workflows](/docs/reference/workflows/) | `defineWorkflow`, `DEFAULT_MAX_ATTEMPTS`, `DEFAULT_MAX_VISITS`, `DEFAULT_MAX_TRANSITIONS`, `DEFAULT_WAIT_TIMEOUT_MS` | `WorkflowDefinition`, `AnyWorkflowDefinition`, `WorkflowOptions`, `WorkflowDefaults`, `WorkflowInlineHelpers`, `WorkflowInlineStep`, `WorkflowGraph`, `WorkflowGraphNode`, `WorkflowGraphEdge`, `SignalSchemas`, `WorkflowInputOf`, `WorkflowOutputOf`, `WorkflowStepInputOf`, `InferWorkflowInput`, `InferWorkflowOutput` |
-| [Steps](/docs/reference/steps/) | `defineStep`, `DEFAULT_STEP_RETRY_POLICY` | `StepDefinition`, `AnyStepDefinition`, `BoundStateStep`, `StepBaseConfig`, `RunStepConfig`, `SchemaRunStepConfig`, `PipeOnlyStepConfig`, `StepRunContext`, `StepPipeContext`, `StepExecutionPhase`, `StepHistory`, `StepHistoryEntry`, `StepRef`, `StepRetryPolicy`, `StepMetrics`, `RunMetrics`, `StepSpan` |
+| [Workflows](/docs/reference/workflows/) | `defineWorkflow`, `DEFAULT_MAX_ATTEMPTS`, `DEFAULT_MAX_VISITS`, `DEFAULT_MAX_TRANSITIONS`, `DEFAULT_WAIT_TIMEOUT_MS` | `WorkflowDefinition`, `AnyWorkflowDefinition`, `WorkflowOptions`, `WorkflowOverlap`, `WorkflowDefaults`, `WorkflowInlineHelpers`, `WorkflowInlineStep`, `WorkflowGraph`, `WorkflowGraphNode`, `WorkflowGraphEdge`, `SignalSchemas`, `WorkflowInputOf`, `WorkflowOutputOf`, `WorkflowStepInputOf`, `InferWorkflowInput`, `InferWorkflowOutput` |
+| [Steps](/docs/reference/steps/) | `defineStep`, `DEFAULT_STEP_RETRY_POLICY` | `StepDefinition`, `AnyStepDefinition`, `BoundStateStep`, `StepBaseConfig`, `RunStepConfig`, `SchemaRunStepConfig`, `PipeOnlyStepConfig`, `StepRunContext`, `StepPipeContext`, `StepPipeSignalFields`, `StepExecutionPhase`, `StepHistory`, `StepHistoryEntry`, `StepRef`, `StepRetryPolicy`, `StepMetrics`, `RunMetrics`, `StepSpan` |
 | [Directives](/docs/reference/directives/) | `isPipeDirective` | `StepHelpers`, `StepDirective`, `StepDirectiveKind`, `NextDirective`, `GotoDirective`, `RetryDirective`, `WaitDirective`, `DoneDirective`, `FailDirective`, `StatePatch`, `SliceStatePatch`, `ExhaustedPolicy`, `WaitTimeoutPolicy` |
 | [Errors](/docs/reference/errors/) | `PipeError`, `NonRetriableError`, `isNonRetriableError` | `PipeError`, `NonRetriableError`, `PipeErrorCode` |
-| [PipeServer](/docs/reference/pipe-server/) | `PipeServer` | `PipeServerOptions`, `PipeServerBaseOptions`, `PipeServerCtxValue`, `UniqueExternalKeyMode`, `DatabaseConfig`, `PipeLogger` |
+| [PipeServer](/docs/reference/pipe-server/) | `PipeServer` | `PipeServerOptions`, `PipeServerBaseOptions`, `PipeServerCtxValue`, `DatabaseConfig`, `PipeLogger` |
 | [PipeClient](/docs/reference/pipe-client/) | `PipeClient` (`PipeClient.open`, `PipeClient.http`) | `PipeClient`, `PipeClientOptions`, `OwnedPipeClient`, `HttpPipeClientOptions`, `ExtractWorkflows`, `InferWorkflowInput`, `InferWorkflowOutput`, `InferWorkflowStateInput`, `InferWorkflowState`, `InferSignalPayload`, `InferSignalOptions`, `InferRetryOptions`, `WorkflowInfo`, `WorkflowDetail`, `WorkflowRunCounts`, `TriggerOptions`, `TriggerOptionsFor`, `TriggerResult`, `SignalOptions`, `SignalOptionsFor`, `SignalPayloadFor`, `SignalReceipt`, `RetryOptions`, `RetryOptionsFor`, `WaitForRunOptions`, `ListRunsFilterFor`, `RunForWorkflow`, `WorkflowIdArg` |
 | [Runs & history](/docs/reference/runs/) | — | `PipeRun`, `DeepReadonly`, `RunStatus`, `WaitInfo`, `RunError`, `StepAttemptRecord`, `TransitionRecord`, `Page`, `PageRequest`, `ListRunsFilter` |
 | [Lifecycle hooks](/docs/reference/hooks/) | — | `PipeHooks`, `PipeHookName`, `PipeHookRegistry`, `RunEvent`, `StepEvent`, `TransitionEvent`, `WaitParkedEvent`, `WaitResolvedEvent`, `WaitTimeoutEvent` |

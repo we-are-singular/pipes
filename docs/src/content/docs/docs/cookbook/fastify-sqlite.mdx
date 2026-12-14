@@ -32,9 +32,9 @@ Walkthrough of [`examples/fastify-sqlite`](https://github.com/we-are-singular/pi
 ## Goal
 
 - Register the per-step claim context project-wide with [`defineContext()`](/docs/reference/context/) and `PipeRegister` in `src/server.ts`, forwarding nested gateway cleanup via `[Symbol.asyncDispose]`.
-- Separate primer `ClaimSubmission` `input` from mutable `Claim` `state`, declare linear step `input`/`output` schemas (`ClaimSubmission -> ScreeningResult -> PaymentOrder -> PaymentAttempt -> NotificationReceipt`), and configure `signals: { manager_decision: Decision }` and per-employee [`concurrencyKey`](/docs/reference/workflows/) in `src/workflows/claim.ts`.
+- Separate primer `ClaimSubmission` `input` from mutable `Claim` `state`, declare linear step `input`/`output` schemas (`ClaimSubmission -> ScreeningResult -> PaymentOrder -> PaymentAttempt -> NotificationReceipt`), configure `signals: { manager_decision: Decision }` (plus step-scoped `signals: { payment_resumed: z.unknown() }` on `pay`) for automatic `signalData` narrowing, and declare [`key: ({ input }) => input.id`](/docs/reference/workflows/) (default `overlap: "reject"`) in `src/workflows/claim.ts`.
 - Combine compile-time-checked auto-approval shortcuts ([`goto("pay", { input })`](/docs/reference/directives/)), direct-to-`pipe` human waits ([`waitFor("manager_decision")`](/docs/reference/directives/)), Immer draft patches, bounded payment [`retry()`](/docs/reference/directives/) (`maxAttempts: 3` -> `onExhausted: { waitFor: "payment_resumed" }`), and atomic [`fail()`](/docs/reference/directives/) rejections.
-- Validate `ClaimSubmission` on `POST /claims` (passing `input` and only `{ employeeId }` as initial `state`), validate decisions at the HTTP edge for `400` responses, map [`PipeError`](/docs/reference/errors/) to HTTP error envelopes, and mount [`pipesFastifyPlugin`](/docs/adapters/fastify/) alongside domain routes.
+- Validate `ClaimSubmission` on `POST /claims` (passing `input` directly with `key` deriving `externalKey`), validate decisions at the HTTP edge for `400` responses, map [`PipeError`](/docs/reference/errors/) to HTTP error envelopes, and mount [`pipesFastifyPlugin`](/docs/adapters/fastify/) alongside domain routes.
 
 ## Prerequisites
 
@@ -102,9 +102,8 @@ export const NotificationReceipt = z.object({
   status: z.string(),
 })
 
-/** Mutable workflow state: tracks employee lock key and derived lifecycle fields. */
+/** Mutable workflow state: tracks derived lifecycle fields, manager decisions, and payment attempts. */
 export const Claim = z.object({
-  employeeId: z.string(),
   status: z.enum(["screening", "awaiting_approval", "approved", "rejected", "declined", "paid"]).default("screening"),
   decisions: z.array(Decision).default([]),
   paymentAttempts: z.number().int().nonnegative().default(0),
@@ -117,8 +116,6 @@ export const claimWorkflow = defineWorkflow({
   id: "expense-claim",
   state: Claim,
   signals: { manager_decision: Decision },
-  // Serialize active claims per employee; releases automatically while parked on `waitFor`.
-  concurrencyKey: state => state.employeeId,
   maxTransitions: 20,
   steps: ({ step }) => [
     step("screen", {
@@ -170,14 +167,14 @@ export const claimWorkflow = defineWorkflow({
             meta: { summary: output.summary },
           })
         }
-        const decision = Decision.parse(signalData)
-        logger.info("Manager decided", { by: decision.by, approved: decision.approved })
+        // `signalData` narrows automatically to `Decision` from `signals: { manager_decision: Decision }`.
+        logger.info("Manager decided", { by: signalData.by, approved: signalData.approved })
         const recorded = {
-          by: decision.by,
-          approved: decision.approved,
-          ...(decision.note ? { note: decision.note } : {}),
+          by: signalData.by,
+          approved: signalData.approved,
+          ...(signalData.note ? { note: signalData.note } : {}),
         }
-        return decision.approved
+        return signalData.approved
           ? next(draft => {
               draft.status = "approved"
               draft.decisions.push(recorded)
@@ -191,6 +188,7 @@ export const claimWorkflow = defineWorkflow({
     step("pay", {
       input: PaymentOrder,
       output: PaymentAttempt,
+      signals: { payment_resumed: z.unknown() },
       maxAttempts: 3,
       onExhausted: { waitFor: "payment_resumed" },
       run: async ({ input, ctx, signal, recordMetrics }) => {
@@ -273,6 +271,9 @@ export const claimWorkflow = defineWorkflow({
       },
     }),
   ],
+  // Derive `externalKey` from the validated claim ID. Defaults to `overlap: "reject"`, so two active
+  // runs for the same claim cannot run at once; once terminal, retrying or re-triggering is permitted.
+  key: ({ input }) => input.id,
 })
 ```
 
@@ -370,10 +371,9 @@ export async function startApp(options: AppOptions): Promise<ExpenseApp> {
         return reply.code(400).send({ error: { code: "invalid_claim", message: parsed.error.issues[0]?.message } })
       }
       try {
+        // `claimWorkflow.key` derives `externalKey` from `input.id` (with default `overlap: "reject"`).
         const { run, created } = await client.trigger(claimWorkflow.id, {
           input: parsed.data,
-          state: { employeeId: parsed.data.employeeId },
-          externalKey: parsed.data.id,
           idempotencyKey: `claim:${parsed.data.id}`,
         })
         return reply.code(created ? 201 : 200).send({ id: parsed.data.id, runId: run.id, status: run.state.status })
@@ -483,7 +483,7 @@ curl -s 'http://127.0.0.1:3000/pipes/v1/runs?externalKey=c-1' -H 'authorization:
 Run `npm run smoke` to verify every path over HTTP and [`PipeClient.http()`](/docs/reference/pipe-client/#pipeclienthttp):
 
 ```text
-ok  the control plane wants the bearer token; /health does not
+ok  the control plane wants the bearer token, exposes overlap: 'reject', and /health is public
 ok  a large claim waited for a manager (`run` ran once), then was paid with clean ledger payloads
 ok  a small claim skipped the approval step, ignored spoofed fields, and mapped PipeError
 ok  a payroll policy violation committed its state patch atomically via fail()
@@ -492,23 +492,23 @@ ok  a rejected claim completed without paying
 ok  two failed payments were retried, then the third went through
 ok  a declined payment failed atomically via fail(); retry replayed pay's last input
 ok  a canceled claim was retried and then paid
-ok  claims of one employee took turns while another employee's went ahead
-ok  the eight paid claims were announced; every payment session was closed
+ok  workflow key + overlap: "reject" blocked overlapping active runs, then permitted re-trigger
+ok  the seven paid claims were announced; every payment session was closed
 ```
 
 ## Key takeaways
 
 <Steps>
-1. **Clean `run`/`pipe` split and direct `waitFor()` wakeups.** `approve.run()` runs once to compute `PaymentOrder` and record `approvalRequests: 1`. When `manager_decision` arrives, Pipes wakes directly into `approve.pipe()` with the saved `output` without re-running `run()`. Returning [`fail()`](/docs/reference/directives/) from `screen.pipe()` or `pay.pipe()` commits the state patch atomically while keeping `output` on the attempt ledger.
+1. **Clean `run`/`pipe` split, automatic signal narrowing, and direct `waitFor()` wakeups.** `approve.run()` runs once to compute `PaymentOrder` and record `approvalRequests: 1`. When `manager_decision` arrives, Pipes wakes directly into `approve.pipe()` with the saved `output` and automatically narrowed `signalData` without re-running `run()`. Returning [`fail()`](/docs/reference/directives/) from `screen.pipe()` or `pay.pipe()` commits the state patch atomically while keeping `output` on the attempt ledger.
 2. **UI-ready `PipeRun` and `StepAttemptRecord` payloads.** `GET /pipes/v1/runs/:id` exposes immutable `run.input` (`ClaimSubmission`) and final `run.output` (`NotificationReceipt`), while `GET /pipes/v1/runs/:id/steps` returns clean user `input` and `output` per attempt without leaking internal crash-adoption fields.
 3. **Two layers of signal validation and race-free early decisions.** `POST /claims/:id/decisions` validates bodies with `Decision.safeParse(request.body)` at the HTTP edge for crisp `400` responses before calling [`client.signal()`](/docs/reference/pipe-client/), while `signals: { manager_decision: Decision }` guards the worker on resume. If a decision arrives before `approve` parks, Pipes buffers it durably and drains it immediately on `waitFor()`.
-4. **In-process routes, per-employee serialization, and ordered shutdown.** Domain routes call `server.client` with zero network hop, [`server.api({ auth })`](/docs/reference/pipe-api/) serves `/pipes/v1/*` via `pipesFastifyPlugin`, `concurrencyKey: state => state.employeeId` serializes active claims per employee (releasing while parked), and `expense.close()` closes Fastify before draining `server.stop()`.
+4. **In-process routes, active-key protection, and ordered shutdown.** Domain routes call `server.client` with zero network hop, [`server.api({ auth })`](/docs/reference/pipe-api/) serves `/pipes/v1/*` via `pipesFastifyPlugin`, `key: ({ input }) => input.id` (default `overlap: "reject"`) derives `externalKey` and rejects overlapping active runs for the same claim with `409 external_key_conflict`, and `expense.close()` closes Fastify before draining `server.stop()`.
 </Steps>
 
 ## Failure and security notes
 
-- **Preventing state spoofing.** `POST /claims` parses `ClaimSubmission` as `input` and passes only `{ employeeId: parsed.data.employeeId }` as initial `state`, so callers cannot forge `status`, `decisions`, or `paymentAttempts`.
-- **Unique business keys vs. newest-first lookup.** `runOf(id)` queries [`listRuns({ workflowId: "expense-claim", externalKey: id })`](/docs/reference/pipe-client/), which returns newest-first so retried runs (`retriedFromRunId`) become the active target automatically. `POST /claims` deduplicates via `idempotencyKey: "claim:" + id`; if other callers trigger without the same key, set [`uniqueExternalKey: true`](/docs/reference/pipe-server/) (one initial run per key) or `uniqueExternalKey: "active"` (no overlapping active runs) on `PipeServer`.
+- **Preventing state spoofing.** `POST /claims` parses `ClaimSubmission` as `input` and omits `state` (every `Claim` field has a default), so callers cannot forge `status`, `decisions`, or `paymentAttempts`.
+- **Workflow `key` + `overlap` vs. newest-first lookup.** `runOf(id)` queries [`listRuns({ workflowId: "expense-claim", externalKey: id })`](/docs/reference/pipe-client/), which returns newest-first so retried runs (`retriedFromRunId`) become the active target automatically. `claimWorkflow` declares `key: ({ input }) => input.id` (defaulting `overlap` to `"reject"`), rejecting overlapping active runs for the same claim with `409 external_key_conflict` while permitting re-triggers and retries once terminal; `POST /claims` also passes `idempotencyKey: "claim:" + id` so duplicate retries return the existing run (`200`).
 - **Authenticate domain routes.** `pipesFastifyPlugin` enforces bearer auth on `/pipes/v1/*` (exempting `/health` and `/ready`), while `/claims` routes omit end-user auth for brevity. Add user/manager authz before production.
 - **SQLite single-process limit.** WAL SQLite supports one Node process per file. Move to PostgreSQL for multiple replicas or split API/worker processes — see [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/).
 

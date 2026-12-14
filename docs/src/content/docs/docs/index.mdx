@@ -61,7 +61,7 @@ export const reviewWorkflow = defineWorkflow({
 | [Quick Start](/docs/getting-started/) | Build a durable two-step workflow on SQLite `:memory:`, pause for a signal, and expose `/v1` HTTP routes. |
 | [Recommended project layout](/docs/project-layout/) | Register ambient context once, organize single-file or multi-file workflows, and connect remote callers via `import type`. |
 | [Core concepts](/docs/concepts/) | Understand execution roles, `defineContext()` lifecycles, deterministic replay, and the stateless HTTP control plane. |
-| [Workflows & state](/docs/workflows/) | Define workflows with structural state slices, linear `A.output -> B.input` & `goto()` checking, immutable Immer JSON state, `uniqueExternalKey: "active"`, and `concurrencyKey`. |
+| [Workflows & state](/docs/workflows/) | Define workflows with structural state slices, linear `A.output -> B.input` & `goto()` checking, immutable Immer JSON state, and declarative `key` + `overlap` (`"reject"` \| `"queue"` \| `"allow"`). |
 | [Steps](/docs/steps/) | Author strict `run` + optional `pipe` steps with typed `input`/`output`, `history.last`/`all`, and disposable `defineContext()` dependencies. |
 | [Directives & loops](/docs/directives/) | Control transitions with `next`, `goto`, `retry` (all with durable `delayMs`), `waitFor`, `done`, `fail`, Immer patches, and bounded loops. |
 | [Signals & human-in-the-loop](/docs/signals/) | Park runs at zero worker slots with declarative signal schemas, race-free buffering, and direct `pipe()` wakeup without re-running `run()`. |

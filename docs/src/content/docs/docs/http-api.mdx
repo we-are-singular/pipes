@@ -63,7 +63,6 @@ import { orderWorkflow } from "./workflows/order.ts"
 const api = await PipeApi.open({
   workflows: [orderWorkflow],
   database: { postgresUrl: process.env.DATABASE_URL! },
-  uniqueExternalKey: "active",
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
 })
 
@@ -116,8 +115,8 @@ Responses use `{ "data": ... }`, `{ "data": [...], "pagination": { "next": "<cur
 | --- | --- | --- | --- |
 | `GET` | `/health` | `200` | Liveness probe (auth-exempt) |
 | `GET` | `/ready` | `200` (`503` if unhealthy) | Database + worker readiness probe (auth-exempt) |
-| `GET` | `/workflows` | `200` | `client.listWorkflows()` (includes `meta` & counts) |
-| `GET` | `/workflows/:workflowId` | `200` | `client.getWorkflow(id)` (includes `meta` & `graph.steps[].meta`) |
+| `GET` | `/workflows` | `200` | `client.listWorkflows()` (includes `overlap`, `meta` & counts) |
+| `GET` | `/workflows/:workflowId` | `200` | `client.getWorkflow(id)` (includes `overlap`, `meta` & `graph.steps[].meta`) |
 | `POST` | `/workflows/:workflowId/runs` | `201` (`200` on replay) | `client.trigger(id, { input?, state?, externalKey?, startAt? })` |
 | `GET` | `/runs` | `200` | `client.listRuns(filter, page)` |
 | `GET` | `/runs/:runId` | `200` | `client.getRun(runId)` |

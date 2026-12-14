@@ -121,14 +121,14 @@ const verificationWorkflow = defineWorkflow({
         if (signalName !== "vendor_webhook") {
           return waitFor("vendor_webhook", { patch: { status: "awaiting_webhook" } })
         }
-        const event = VendorWebhook.parse(signalData)
-        if (!event.approved) {
+        // `signalData` narrows automatically to `VendorWebhook` output from `signals.vendor_webhook`.
+        if (!signalData.approved) {
           return fail("Vendor verification rejected.", {
             code: "vendor_rejected",
-            patch: { status: "rejected", verificationRef: event.verificationRef },
+            patch: { status: "rejected", verificationRef: signalData.verificationRef },
           })
         }
-        return next({ status: "verified", verificationRef: event.verificationRef })
+        return next({ status: "verified", verificationRef: signalData.verificationRef })
       },
     }),
     step("finalize", {
@@ -141,6 +141,9 @@ const verificationWorkflow = defineWorkflow({
       pipe: ({ done }) => done({ status: "fulfilled" }),
     }),
   ],
+  // Placed after inline `steps` so TypeScript infers `input` from `startCheck.input`.
+  // Defaults `overlap` to `"reject"`, blocking overlapping active runs with `409 external_key_conflict`.
+  key: ({ input }) => input.orderId,
 })
 
 // 3. Inbound HMAC webhook handler (Web Standard Request/Response)
@@ -221,9 +224,6 @@ const server = new PipeServer({
   workflows: [verificationWorkflow],
   ctx,
   database: { sqlite: ":memory:" },
-  // Block overlapping active runs per `(workflowId, externalKey)` with `409 external_key_conflict`,
-  // while allowing a fresh verification run after a prior run completes or fails.
-  uniqueExternalKey: "active",
   logger: { level: "silent" },
   hooks: {
     // Pipes awaits promises returned from hook handlers before advancing to the next step.
@@ -272,9 +272,8 @@ try {
   )
   console.info(`edge checks -> bad signature: ${badSig.status}, invalid payload: ${badBody.status}`)
 
-  // Path B: Valid signed webhook + duplicate vendor retry
+  // Path B: Valid signed webhook + duplicate vendor retry (`externalKey` is derived by `verificationWorkflow.key`)
   const { run } = await server.client.trigger("vendor-verification", {
-    externalKey: "ord-100",
     input: { orderId: "ord-100" },
   })
   const webhookReq = buildWebhookRequest(
@@ -311,7 +310,7 @@ hooks captured -> 6 non-blocking events
 
 <Steps>
 1. **Raw-body HMAC, then edge validation.** `handleVendorWebhook` hashes `await request.text()` before parsing JSON and validates with `VendorWebhook.safeParse(body)` prior to [`client.signal()`](/docs/reference/pipe-client/), returning HTTP `400` to malformed callers instead of waking the worker and failing the run with [`signal_validation_failed`](/docs/reference/errors/).
-2. **Idempotent webhook delivery and active-key uniqueness.** Forwarding `x-vendor-delivery-id` as `idempotencyKey` makes vendor retries safe: replays return a [`SignalReceipt`](/docs/reference/pipe-client/) with `{ duplicate: true }`, while reusing a delivery ID with a different body throws `409` [`idempotency_conflict`](/docs/reference/errors/). Setting `uniqueExternalKey: "active"` blocks overlapping verification runs for the same order while allowing a fresh run after a prior run completes or fails.
+2. **Idempotent webhook delivery and active-key uniqueness.** Forwarding `x-vendor-delivery-id` as `idempotencyKey` makes vendor retries safe: replays return a [`SignalReceipt`](/docs/reference/pipe-client/) with `{ duplicate: true }`, while reusing a delivery ID with a different body throws `409` [`idempotency_conflict`](/docs/reference/errors/). Declaring `key: ({ input }) => input.orderId` on `defineWorkflow()` defaults `overlap` to `"reject"`, blocking overlapping active verification runs for the same order with `409 external_key_conflict` while allowing a fresh run after a prior run completes or fails.
 3. **Pure wait steps with `pipe` only.** `awaitWebhook` has no side effects before parking, so it omits `run` and puts [`waitFor()`](/docs/reference/directives/), [`fail()`](/docs/reference/directives/), and `next()` in `pipe`. Early webhooks buffer durably and drain automatically when `waitFor()` executes.
 4. **Non-blocking enriched [`PipeHooks`](/docs/reference/hooks/).** Hooks fire **after** the matching transition commits (on the node that committed it), and Pipes awaits promises returned by hook handlers before advancing to the next step. `step:transition`, `workflow:complete`, and `workflow:fail` all carry `workflowId` and `externalKey`; fire-and-forget async I/O (`void pushNotification(...).catch(...)`) keeps downstream webhook or Slack latency off the workflow critical path.
 </Steps>

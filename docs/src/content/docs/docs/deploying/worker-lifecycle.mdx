@@ -31,7 +31,6 @@ const server = new PipeServer({
   workflows: [orderWorkflow],
   ctx,
   database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
-  uniqueExternalKey: "active",
   handleSignals: true,
   worker: {
     concurrency: 8,
@@ -110,7 +109,7 @@ If in-flight steps do not yield before `worker.shutdownMs` elapses, Pipes logs a
 | Option | Default | Behavior |
 | --- | --- | --- |
 | `worker.concurrency` | `4` | Max active runs executing concurrently on this node. Parked (`waiting`/`sleeping`) runs consume `0` slots. |
-| `worker.leaseDurationMs` | `60_000` | Run lease and `concurrencyKey` lock expiry window (ms) before another node takes over after a hard crash. |
+| `worker.leaseDurationMs` | `60_000` | Run lease and `overlap: "queue"` entity lock expiry window (ms) before another node takes over after a hard crash. |
 | `worker.stepTimeoutMs` | `300_000` | Default per-attempt timeout (ms). Set `0` to disable; overridden per step by `step.timeoutMs`. |
 | `worker.cancelCheckMs` | `15_000` | Fallback database poll interval (ms) for durable cancellations if `LISTEN`/`NOTIFY` is unavailable or disabled. |
 | `worker.shutdownMs` | `30_000` | Maximum drain time (ms) `server.stop()` waits for aborted steps to yield before closing connections. |

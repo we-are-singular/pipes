@@ -152,7 +152,7 @@ Key mechanics:
 
 - **`run` does the work; `pipe` mutates state and routes:** `run` receives validated `input`, frozen read-only `state`, `ctx`, and `history`, and returns validated `output`. It never receives directives. Optional `pipe` (defaulting to `next()`) receives `output` plus the six [directives](/docs/reference/directives/) (`next`, `goto`, `retry`, `waitFor`, `done`, `fail`).
 - **Typed step handoffs & `goto()` checks:** `defineWorkflow` verifies at compile time that `draft.output` matches `review.input` and that every `goto()` target matches a step ID in the workflow. Cross-step loops are bounded by `maxVisits` (default `5`, set to `3` above) and `maxTransitions`; same-step [`retry()`](/docs/reference/directives/) loops are bounded by `maxAttempts` (default `3`).
-- **Terminal completion:** [`next(patch)`](/docs/reference/directives/) advances to the next step and completes the run on the final step (`review`), persisting `review`'s `output` onto `run.output`. [`done(patch)`](/docs/reference/directives/) completes immediately from any step, and [`fail(message, { code?, patch?, note? })`](/docs/reference/directives/) fails terminally with an atomic state patch.
+- **Terminal completion:** [`next(patch)`](/docs/reference/directives/) advances to the next step and completes the run on the final step (`review`), persisting `review`'s `output` onto `run.output`. [`done(patch)`](/docs/reference/directives/) completes immediately from any step—always return `done()` explicitly on non-final terminal branch steps in `steps[]` so implicit `next()` does not fall through into later steps. [`fail(message, { code?, patch?, note? })`](/docs/reference/directives/) fails terminally with an atomic state patch.
 
 ## 3. Run the workflow and inspect its audit trail
 
@@ -173,7 +173,8 @@ await server.start()
 
 try {
   const { run } = await server.client.trigger("support-triage", {
-    // Domain lookup key for listRuns({ externalKey }) (non-unique by default; set uniqueExternalKey: "active" to reject overlapping runs).
+    // Domain lookup key for listRuns({ externalKey }) (overlap defaults to "allow" when workflow.key is omitted;
+    // set `key` + `overlap` on defineWorkflow to reject or queue overlapping runs).
     // Use idempotencyKey instead to deduplicate retried trigger() calls.
     externalKey: "ticket-42",
     input: { id: "t-42", subject: "Resetting MFA" },
@@ -265,9 +266,8 @@ const approvalFlow = defineWorkflow({
             timeoutMs: 60_000,
           })
         }
-        // Pipes validates declared signal schemas before resume; narrow unknown for TypeScript.
-        const { advice } = signalData as z.infer<typeof SpecialistHelpSchema>
-        return done({ resolution: advice })
+        // `signalData` narrows automatically to `{ advice: string }` from `signals.specialist_help`.
+        return done({ resolution: signalData.advice })
       },
     }),
   ],
@@ -297,7 +297,7 @@ try {
 }
 ```
 
-When `specialist_help` arrives, Pipes validates the payload against `SpecialistHelpSchema` before resuming and enters `await_approval`'s `pipe()` directly with `signalName` and `signalData` set on [`StepPipeContext`](/docs/reference/steps/).
+When `specialist_help` arrives, Pipes validates the payload against `SpecialistHelpSchema` before resuming and enters `await_approval`'s `pipe()` directly with `signalName` and narrowed `signalData` set on [`StepPipeContext`](/docs/reference/steps/).
 
 ## 5. Expose the HTTP control plane
 
