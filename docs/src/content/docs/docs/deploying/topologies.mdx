@@ -91,7 +91,7 @@ Keeping worker dependencies inside `defineContext()` (`ctx.ts`) separate from `d
 
 - **Scale API pods** on HTTP request rate and latency. API pods stay lightweight because they never bundle AI SDKs, browser drivers, or heavy step dependencies.
 - **Scale worker pods** on active run backlog from [`client.getWorkflowSummary(workflowId)`](/docs/reference/pipe-client/) and CPU/memory utilization. Parked runs (`waiting` or `sleeping`) occupy zero worker concurrency slots, so worker capacity scales with actively executing steps rather than total open runs.
-- **Budget PostgreSQL connections per replica:** On PostgreSQL, each `PipeServer` opens **up to 3 separate pools/connections** (the OpenWorkflow engine pool, the `pipes_*` store pool defaulting to `database.maxConnections: 10`, and 1 dedicated `LISTEN` connection when `listen: true`). Size `database.maxConnections` and PgBouncer limits for `(API pods + worker pods)`. See [Database & migrations](/docs/deploying/database/).
+- **Budget PostgreSQL connections per replica:** On PostgreSQL, each `PipeServer` opens **up to 3 separate pools/connections** (the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) engine pool, the `pipes_*` store pool defaulting to `database.maxConnections: 10`, and 1 dedicated `LISTEN` connection when `listen: true`). Size `database.maxConnections` and PgBouncer limits for `(API pods + worker pods)`. See [Database & migrations](/docs/deploying/database/).
 
 ## Entity keying & serialization (`key` + `overlap`)
 
@@ -115,7 +115,7 @@ export const accountSync = defineWorkflow({
 
 If a worker pod is `SIGKILL`ed, OOM-killed, or partitioned from the network, another worker takes over cleanly once `worker.leaseDurationMs` (default `60_000ms`) expires:
 
-- Both the OpenWorkflow run lease and the `pipes_entity_locks` row expire together after `leaseDurationMs`.
+- Both the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) run lease and the `pipes_entity_locks` row expire together after `leaseDurationMs`.
 - PostgreSQL evaluates lease expiry using server-side `clock_timestamp()`, so clock skew between worker hosts cannot steal active leases or stall takeover.
 - Takeover increments a monotonic fencing token on `pipes_entity_locks`. If the original worker is still alive after a GC pause or network blip, its lease renewal fails, Pipes aborts its `AbortSignal` (`code: "run_aborted"`), and any late writes are fenced and discarded.
 

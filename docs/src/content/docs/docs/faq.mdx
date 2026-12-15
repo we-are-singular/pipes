@@ -5,16 +5,20 @@ description: Direct answers to common architectural questions about Pipes, keys,
 
 import { CardGrid, LinkCard } from "@astrojs/starlight/components"
 
-## How does Pipes relate to OpenWorkflow?
+## What does Pipes add on top of OpenWorkflow?
 
-Pipes builds on [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) internally for durable execution, worker polling, lease heartbeats, and crash recovery. You never call OpenWorkflow APIs directly.
+Pipes is built on top of [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) for durable execution, worker polling, lease heartbeats, timer wakeups, and crash recovery over SQLite and PostgreSQL. Running durable workers reliably is hard to get right, and OpenWorkflow solves those underlying execution problems cleanly. Instead of reinventing the wheel, Pipes intentionally extends [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) with an opinionated application layer—full credit to the OpenWorkflow team for an awesome foundation. You never have to call OpenWorkflow APIs directly.
 
-Pipes provides the application-level workflow model:
+What Pipes adds on top (and why):
 
-- **Typed `run` + `pipe` steps & JSON state:** Strict separation between work (`run`: validated `input` -> validated `output`, read-only `state`, `history.last`/`all`) and state mutation / routing (optional `pipe`, defaulting to `next()`), with structural state slices, Immer patches, and Standard Schema v1 validation.
-- **Explicit [control directives](/docs/reference/directives/):** Six branded directives (`next`, `goto`, `retry` with durable `delayMs`, `waitFor` resuming directly into `pipe`, `done`, `fail`) with compile-time linear `A.output -> B.input` and `goto()` target/input checking and hard loop bounds (`maxAttempts`, `maxVisits`, `maxTransitions`).
-- **Queryable operations** via [`PipeClient`](/docs/reference/pipe-client/) for filtering runs, inspecting clean UI-ready step `input`/`output` and transition ledgers, buffering early signals, and serializing active work per entity.
-- **Stateless HTTP control plane** ([`PipeApi`](/docs/reference/pipe-api/)) and zero-runtime-import remote [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp).
+- **Declarative `run` + `pipe` state machine:** Separates side-effecting work (`run`: validated `input` -> validated `output`, read-only `state`, `history.last`/`all`) from state mutation and routing (optional `pipe`, defaulting to `next()`), with compile-time checking of linear `A.output -> B.input` flow, structural state slices, and `goto()` targets and inputs.
+- **Immutable validated state & audit diffs:** Freezes JSON state with Immer and validates every transition against any Standard Schema v1 library (Zod, Valibot, ArkType), recording RFC-6902 state patches so every state change is inspectable in logs and admin UIs.
+- **Explicit [control directives](/docs/reference/directives/) & bounded loops:** Six branded directives (`next`, `goto`, `retry`, `waitFor`, `done`, `fail`) with durable `delayMs`, hard ceilings (`maxAttempts`, `maxVisits`, `maxTransitions`), and `onExhausted` escalation so misbehaving steps or LLM loops cannot run forever.
+- **Race-free buffered signals:** Signals arriving before a workflow parks are buffered FIFO with idempotency, optional state patches, and step overrides, and resume directly into `pipe()` without re-running `run()`.
+- **Per-workflow `key` & `overlap` policies:** Declarative `"reject"`, `"queue"`, and `"allow"` policies prevent duplicate active runs or serialize work per entity without occupying worker slots while parked.
+- **Active cross-node cancellation & safer retry defaults:** Propagates `AbortSignal` into running steps across worker nodes, defaults uncaught step retries to `maximumAttempts: 1` (preventing accidental double-billing on paid APIs or LLMs), and adds `NonRetriableError` alongside semantic `retry()` loops.
+- **Typed dependency injection with cleanup:** [`defineContext()`](/docs/reference/context/) wires static, per-step, or two-tier memoized dependencies with automatic `[Symbol.asyncDispose]` cleanup.
+- **Queryable ops & stateless HTTP control plane:** Filterable runs, clean UI-ready step `input`/`output` and transition ledgers via [`PipeClient`](/docs/reference/pipe-client/), fail-closed `/v1` HTTP adapters ([`PipeApi`](/docs/reference/pipe-api/)), and a zero-runtime-import remote [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp).
 
 For table operations, see [Database & migrations](/docs/deploying/database/). For internal mechanics, see [How Pipes works internally](/docs/extending/architecture/).
 

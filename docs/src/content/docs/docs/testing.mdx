@@ -118,7 +118,7 @@ Key `TestPipeServer` helpers: `trigger`, `runUntilDone`, `runUntilWaiting`, `sig
 
 ### Faster suites with a shared server
 
-Idle `PipeServer.stop()` drains, `wait_timeout` expiry, and `delayMs` wakeups follow OpenWorkflow's ~1s background sweep loop. Sharing **one** `createTestServer` per `describe` block in `beforeAll`/`afterAll` (and resetting mutable fake stubs behind `defineContext()` in `beforeEach`) avoids paying that ~1s stop cadence on every test:
+Idle `PipeServer.stop()` drains, `wait_timeout` expiry, and `delayMs` wakeups follow [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s ~1s background sweep loop. Sharing **one** `createTestServer` per `describe` block in `beforeAll`/`afterAll` (and resetting mutable fake stubs behind `defineContext()` in `beforeEach`) avoids paying that ~1s stop cadence on every test:
 
 ```ts
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
@@ -162,7 +162,7 @@ describe("support-triage (shared server)", () => {
 When reusing a server across tests, use unique keys/`idempotencyKey` values per test and pass `{ after: testServer.events.length }` to `waitForHook()`.
 
 <Aside type="caution" title="Do not use fake timers with createTestServer">
-  `TestPipeServer` and Pipes' worker loop rely on real Node timers (`setTimeout` / `setInterval`). Never call `vi.useFakeTimers()` in tests using `createTestServer`. Pass short `timeoutMs` or `delayMs` values (`50`–`150ms`) in fixtures instead, and keep `waitForEnd` timeouts at `2_000ms` or higher—both `wait_timeout` expiry and early buffered-signal sweeps follow OpenWorkflow's ~1s background sweep cadence.
+  `TestPipeServer` and Pipes' worker loop rely on real Node timers (`setTimeout` / `setInterval`). Never call `vi.useFakeTimers()` in tests using `createTestServer`. Pass short `timeoutMs` or `delayMs` values (`50`–`150ms`) in fixtures instead, and keep `waitForEnd` timeouts at `2_000ms` or higher—both `wait_timeout` expiry and early buffered-signal sweeps follow [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s ~1s background sweep cadence.
 </Aside>
 
 ## Testing `waitFor`, signals, and hooks

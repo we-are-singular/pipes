@@ -107,7 +107,7 @@ Move directives commit an optional [`StatePatch`](#statepatch), mark the current
 - `delayMs` must be a non-negative finite number; `NaN`, `Infinity`, or `< 0` throws [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) (`code: "invalid_directive"`).
 - Omitting `delayMs` or passing `delayMs: 0` advances immediately without parking in `"sleeping"`.
 - When `delayMs > 0`, the worker releases its execution slot and any `overlap: "queue"` entity lock while `PipeRun.status` is `"sleeping"`.
-- Both `delayMs` wakeups and `wait_timeout` expiry (as well as idle `PipeServer.stop()` drains) follow OpenWorkflow's ~1s background sweep loop, so sub-second durations fire on the next ~1s tick.
+- Both `delayMs` wakeups and `wait_timeout` expiry (as well as idle `PipeServer.stop()` drains) follow [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s ~1s background sweep loop, so sub-second durations fire on the next ~1s tick.
 
 ## `StepDirective` and `StepDirectiveKind`
 

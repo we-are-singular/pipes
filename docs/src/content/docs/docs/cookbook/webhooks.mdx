@@ -318,7 +318,7 @@ hooks captured -> 6 non-blocking events
 ## Failure and security notes
 
 - **Edge validation vs. worker signal validation.** `signals: { vendor_webhook: VendorWebhook }` on [`defineWorkflow()`](/docs/reference/workflows/) guards the worker on resume (failing the run with `signal_validation_failed` on bad payloads from any caller). Keep edge validation in your webhook route so bad third-party payloads return `400` without harming the active run.
-- **At-least-once hook delivery.** Hooks fire **after** the matching transition commits (on the node that committed it), so a worker crash before the enclosing OpenWorkflow step finishes can replay a hook. Key downstream alerts by `(runId, transitionSeq)` or `(runId, stepId, signal)`.
+- **At-least-once hook delivery.** Hooks fire **after** the matching transition commits (on the node that committed it), so a worker crash before the enclosing [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) step finishes can replay a hook. Key downstream alerts by `(runId, transitionSeq)` or `(runId, stepId, signal)`.
 - **Handling `410 run_finished`.** Late webhooks arriving after completion throw [`PipeError`](/docs/reference/errors/) (`status: 410`, `code: "run_finished"`). Return `200` if you want the vendor to stop retrying, or surface `410` for ops alerting.
 - **Adding SLA timers to webhook waits.** Need automatic reminders or escalation if the vendor never calls back? Pair this handler with `waitFor()` timeouts in [Delays & SLA timeouts](/docs/cookbook/delays-and-timeouts/).
 

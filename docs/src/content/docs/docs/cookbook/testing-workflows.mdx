@@ -556,7 +556,7 @@ npx vitest run tests/article-workflow.test.ts
 ## Scope notes
 
 - **Use real short durations, not fake timers.** [`TestPipeServer`](/docs/reference/testing/) polls on real timers — pass short durations (such as `reviewTimeoutMs: 80`) instead of `vi.useFakeTimers()`.
-- **Share a server across independent tests when optimizing teardown time.** `harness.stop()` waits up to ~1s for OpenWorkflow's schedule-loop tick to exit cleanly even when idle. In suites with dozens of fast tests that do not need per-test hook resets, open one `createTestServer` in `beforeAll` and close it in `afterAll` (isolating runs by unique `externalKey`). See [Testing workflows](/docs/testing/) and [Testing reference](/docs/reference/testing/).
+- **Share a server across independent tests when optimizing teardown time.** `harness.stop()` waits up to ~1s for [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s background sweep tick to exit cleanly even when idle. In suites with dozens of fast tests that do not need per-test hook resets, open one `createTestServer` in `beforeAll` and close it in `afterAll` (isolating runs by unique `externalKey`). See [Testing workflows](/docs/testing/) and [Testing reference](/docs/reference/testing/).
 - **SQLite vs. multi-node PostgreSQL tests.** `createTestServer` proves control flow, schemas, signals, retries, cancellation, and hook ordering on single-process SQLite. Cover multi-worker claiming and cross-node cancellation with PostgreSQL — see [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/).
 
 ## Related docs

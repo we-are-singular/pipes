@@ -126,7 +126,7 @@ Public APIs, dependency injection, strict `run` + `pipe` steps, six branded dire
 </div>
 
 <Aside type="note" title="Looking for database operations?">
-  Table inventory (`pipes_*` and OpenWorkflow), PostgreSQL role privileges, `runMigrations`, immutable migrations `v1`–`v4`, and active-key uniqueness index safety live under [Database & migrations](/docs/deploying/database/).
+  Table inventory (`pipes_*` and [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)), PostgreSQL role privileges, `runMigrations`, immutable migrations `v1`–`v4`, and active-key uniqueness index safety live under [Database & migrations](/docs/deploying/database/).
 </Aside>
 
 ## Package exports map
@@ -183,7 +183,7 @@ Core runtime dependencies install automatically with `@we-are-singular/pipes`:
 | `hono` | Web Standard router powering `PipeApi` and `@we-are-singular/pipes/http/hono`. |
 | `hookable` | Typed lifecycle hook registry (`PipeServer.hooks`). |
 | `immer` | Immutable state freezing and RFC-6902 patch recording. |
-| `openworkflow` | Durable execution, replay, leasing, and timer/signal engine. |
+| [`openworkflow`](https://github.com/openworkflowdev/openworkflow) | Durable execution, replay, leasing, and timer/signal engine. |
 
 Install optional peer dependencies only when using the matching backend or HTTP adapter:
 

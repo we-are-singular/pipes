@@ -49,7 +49,7 @@ export async function GET({ site }: APIContext): Promise<Response> {
 
   const content = `# ${siteMeta.name}
 
-> Embeddable TypeScript durable workflow orchestrator with immutable Immer state, Standard Schema v1 validation, bounded step transitions, race-free signals, and a fail-closed HTTP control plane over SQLite or PostgreSQL.
+> Embeddable TypeScript durable workflow orchestrator built on [OpenWorkflow](https://github.com/openworkflowdev/openworkflow), with immutable Immer state, Standard Schema v1 validation, bounded step transitions, race-free signals, and a fail-closed HTTP control plane over SQLite or PostgreSQL.
 
 - Website: ${url()}
 - Documentation: ${url("docs/")}

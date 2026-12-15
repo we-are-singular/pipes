@@ -1,8 +1,8 @@
 ---
 title: Pipes documentation
-description: Embeddable TypeScript durable workflow orchestrator with immutable JSON state, Standard Schema validation, race-free signals, and a stateless HTTP control plane.
+description: Embeddable TypeScript durable workflow orchestrator built on OpenWorkflow, with immutable JSON state, Standard Schema validation, race-free signals, and a stateless HTTP control plane.
 hero:
-  tagline: Durable TypeScript workflows with immutable JSON state, bounded step transitions, race-free signals, and a stateless HTTP control plane.
+  tagline: Durable TypeScript workflows built on OpenWorkflow, with immutable JSON state, bounded step transitions, race-free signals, and a stateless HTTP control plane.
   actions:
     - text: Quick Start
       link: ./getting-started/
@@ -14,7 +14,7 @@ hero:
 
 import ArchitectureMap from "../../../components/docs/ArchitectureMap.astro"
 
-`@we-are-singular/pipes` is an embeddable TypeScript durable workflow orchestrator for Node.js 26+. Model workflows as typed steps over immutable JSON state validated by any [Standard Schema v1](https://standardschema.dev/) library (Zod, Valibot, or ArkType). Each step separates pure work (`run`: validated `input` + frozen `state` -> validated `output`) from state mutation and routing (optional `pipe`, defaulting to `next()`, returning one of six [control directives](/docs/reference/directives/): `next`, `goto`, `retry`, `waitFor`, `done`, or `fail`), and [`PipeServer`](/docs/reference/pipe-server/) executes runs durably on SQLite or PostgreSQL.
+`@we-are-singular/pipes` is an embeddable TypeScript durable workflow orchestrator for Node.js 26+, built on top of [OpenWorkflow](https://github.com/openworkflowdev/openworkflow). Model workflows as typed steps over immutable JSON state validated by any [Standard Schema v1](https://standardschema.dev/) library (Zod, Valibot, or ArkType). Each step separates pure work (`run`: validated `input` + frozen `state` -> validated `output`) from state mutation and routing (optional `pipe`, defaulting to `next()`, returning one of six [control directives](/docs/reference/directives/): `next`, `goto`, `retry`, `waitFor`, `done`, or `fail`), and [`PipeServer`](/docs/reference/pipe-server/) executes runs durably on SQLite or PostgreSQL.
 
 Pipes stays framework-agnostic: wire AI SDKs, agent runtimes, browsers, or HTTP services once through [`defineContext()`](/docs/reference/context/) with static, per-step, or two-tier memoized lifecycles and automatic `[Symbol.asyncDispose]` cleanup.
 

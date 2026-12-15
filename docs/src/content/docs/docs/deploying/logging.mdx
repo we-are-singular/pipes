@@ -11,7 +11,7 @@ Pipes ships with structured logging powered by `@we-are-singular/logger`. Pass p
 
 Omitting `logger` or passing plain `LoggerOptions` merges over `{ app: "pipes", errorMode: "safe" }`:
 
-- **`errorMode: "safe"` by default:** Strips raw error messages and stack traces from log records—including errors bridged from the OpenWorkflow worker engine (which emit only error `type` and `code`)—so SQL fragments, database URLs, and bearer tokens stay out of log aggregators.
+- **`errorMode: "safe"` by default:** Strips raw error messages and stack traces from log records—including errors bridged from the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) worker engine (which emit only error `type` and `code`)—so SQL fragments, database URLs, and bearer tokens stay out of log aggregators.
 - **Workflow `state`, `input`, and `output` are never auto-logged:** Pipes omits `state`, step `input`, and step `output` from all default log bindings so PII and sensitive payloads never spill into log sinks automatically. Log explicit, non-sensitive identifiers instead.
 
 <Aside type="caution" title='errorMode: "safe" applies to logs only'>

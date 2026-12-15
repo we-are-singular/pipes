@@ -100,7 +100,7 @@ const remote = PipeClient.http<typeof harness.server>({
 | `recordedHooks` | `(name?) => readonly HookEvent[]` | Returns every recorded lifecycle hook delivery so far, or narrows to a single hook name (`HookEvent<K>[]`) when `name` is provided. |
 | `hooksOf` | `(name) => readonly HookEvent<K>[]` | Alias for `recordedHooks(name)`: returns every delivery of hook `name` recorded so far, oldest first, with narrowed `args` tuple typing. |
 | `waitForHook` | `(name, options?) => Promise<HookEvent>` | Resolves immediately with the first recorded delivery of `name` with `index >= after`, or waits for the next matching delivery. Options: `{ after?: number, timeoutMs?: number }` (defaults: `after: 0`, `timeoutMs: 5_000`). |
-| `stop` | `() => Promise<void>` | Stops the underlying `PipeServer` and rejects pending `waitForHook()` promises so tests fail fast instead of hanging. Always call in `afterEach`, `afterAll`, or `try ... finally`. Waits up to ~1s for OpenWorkflow's background schedule loop even when idle; share one server in `beforeAll`/`afterAll` for faster suites (see [Faster suites with a shared server](/docs/testing/#faster-suites-with-a-shared-server)). |
+| `stop` | `() => Promise<void>` | Stops the underlying `PipeServer` and rejects pending `waitForHook()` promises so tests fail fast instead of hanging. Always call in `afterEach`, `afterAll`, or `try ... finally`. Waits up to ~1s for [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s background sweep loop even when idle; share one server in `beforeAll`/`afterAll` for faster suites (see [Faster suites with a shared server](/docs/testing/#faster-suites-with-a-shared-server)). |
 
 ## Recorded hook events
 

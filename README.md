@@ -2,7 +2,7 @@
 
 <img src="assets/logo.jpg" alt="Pipes logo" width="760" />
 
-Embeddable TypeScript durable workflow orchestrator with immutable Immer state, Standard Schema validation, bounded step transitions, OpenWorkflow execution, and framework-agnostic HTTP control APIs. The core is 100% agent-framework-agnostic: plug in AML, Vercel AI SDK, OpenCode SDK, Playwright, or plain services through `defineContext()`.
+Embeddable TypeScript durable workflow orchestrator built on top of [OpenWorkflow](https://github.com/openworkflowdev/openworkflow), adding immutable Immer state, Standard Schema validation, bounded step transitions, race-free signals, overlap policies, and framework-agnostic HTTP control APIs. The core is 100% agent-framework-agnostic: plug in AML, Vercel AI SDK, OpenCode SDK, Playwright, or plain services through `defineContext()`.
 
 **Documentation:** [pipes.wearesingular.com](https://pipes.wearesingular.com) · **Changelog:** [Release notes](https://pipes.wearesingular.com/docs/changelog/) · **License:** MIT ([LICENSE](LICENSE)) · **Contributor guide:** [AGENTS.md](AGENTS.md)
 
@@ -12,8 +12,23 @@ Embeddable TypeScript durable workflow orchestrator with immutable Immer state, 
 - **Immutable JSON state & typed step I/O:** Every step reads frozen `DeepReadonly<TState>` and validated `input` in `run`, returning validated `output`. Optional `pipe` (defaulting to `next()`) owns all state mutations via partial objects or void-only Immer draft recipes and all routing, verified for JSON/JSONB serializability and validated against any Standard Schema v1 library (Zod, Valibot, ArkType).
 - **Explicit control flow:** `pipe` returns six branded control directives grouped into Move (`next`, `goto`, `retry` — all supporting durable `delayMs`), Pause (`waitFor`, resuming directly into `pipe` without re-running `run`), and Terminate (`done`, `fail`). Ordinary thrown errors follow `step.retryPolicy`, while `NonRetriableError` skips retries immediately.
 - **Generic telemetry & UI-ready ledgers:** `StepMetrics` records duration, additive numeric `counters`, `spans`, and `meta`; `RunMetrics` rolls up `durationMs`, `stepCount`, and `counters` without hardcoding AI fields. Runs and step attempts persist clean `input`, `output`, `state`, and RFC-6902 patch ledgers ready for admin UIs.
-- **Durable execution (`src/runtime/`):** `PipeServer` runs workflows on OpenWorkflow over PostgreSQL or SQLite with declarative per-workflow `key` and `overlap` (`"reject"` | `"queue"` | `"allow"`) control. Several servers can share one database, each run is handed to exactly one of them, and a cancel reaches the node executing it over `LISTEN`/`NOTIFY`. `defineContext()` wires static dependencies, per-step factories, or two-tier memoized server/step closures with `[Symbol.asyncDispose]` cleanup.
+- **Durable execution (`src/runtime/`):** `PipeServer` runs workflows on [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) over PostgreSQL or SQLite with declarative per-workflow `key` and `overlap` (`"reject"` | `"queue"` | `"allow"`) control. Several servers can share one database, each run is handed to exactly one of them, and a cancel reaches the node executing it over `LISTEN`/`NOTIFY`. `defineContext()` wires static dependencies, per-step factories, or two-tier memoized server/step closures with `[Symbol.asyncDispose]` cleanup.
 - **A control plane apart (`src/http/`, `src/client/`):** `PipeApi` is a stateless Web Standard handler with fail-closed auth exposing complete `input`, `output`, `state`, `metrics`, and typed workflow/step `meta`. Serve it from a `PipeServer`, from `node:http`, Fastify, Express, or Hono, and reach it from any server-side caller with `PipeClient.http<WorkerServer>()`, which shares the exact interface and error model of `server.client` and `PipeClient.open()`.
+
+## Built on OpenWorkflow
+
+Pipes is built on top of [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) for durable execution, worker polling, lease heartbeats, timer wakeups, and crash recovery over SQLite and PostgreSQL. Running durable workers reliably is hard to get right, and OpenWorkflow solves those core execution problems cleanly. Instead of reinventing the wheel, Pipes extends OpenWorkflow with a higher-level workflow model and operational control plane—full credit to the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) team for an awesome foundation.
+
+### What Pipes adds on top of OpenWorkflow
+
+- **Declarative `run` + `pipe` state machine:** Separates side-effecting work (`run`) from state updates and routing (`pipe`), with compile-time checking of linear `A.output -> B.input` pipelines, structural state slices, and `goto()` targets and inputs.
+- **Immutable validated state & audit diffs:** Deep-freezes JSON state with Immer and validates every transition against any Standard Schema v1 library (Zod, Valibot, ArkType), recording RFC-6902 state patches for debugging and admin UIs.
+- **Explicit directives & bounded loops:** Six branded directives (`next`, `goto`, `retry`, `waitFor`, `done`, `fail`) with durable `delayMs`, hard ceilings (`maxAttempts`, `maxVisits`, `maxTransitions`), and `onExhausted` escalation so misbehaving steps or LLM loops cannot run forever.
+- **Race-free buffered signals:** Signals arriving before a workflow parks are buffered FIFO with idempotency, optional state patches, and step overrides, waking directly into `pipe()` without re-running `run()`.
+- **Per-workflow `key` and `overlap` policies:** Declarative `"reject"`, `"queue"`, and `"allow"` policies prevent duplicate active runs or serialize work per entity without holding worker slots while parked.
+- **Active cross-node cancellation & safe retry defaults:** Propagates `AbortSignal` into running steps across worker nodes, defaults uncaught step retries to `maximumAttempts: 1` (preventing accidental double-billing on paid APIs or LLMs), and adds `NonRetriableError` alongside semantic `retry()` loops.
+- **Typed dependency injection with cleanup:** `defineContext()` wires static, per-step, or two-tier memoized dependencies with automatic `[Symbol.asyncDispose]` cleanup.
+- **Stateless HTTP control plane & typed remote client:** Queryable runs, clean step inputs/outputs, transition history, fail-closed `/v1` HTTP adapters (Node, Fastify, Express, Hono), and zero-runtime-import `PipeClient.http<WorkerServer>()`.
 
 ## Prerequisites
 

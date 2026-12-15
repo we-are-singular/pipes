@@ -40,6 +40,18 @@ const { homeHref = withBase() } = Astro.props
         GitHub
       </a>
       <span aria-hidden="true">·</span>
+      <span>
+        Built on{" "}
+        <a
+          href={siteMeta.openworkflow}
+          target="_blank"
+          rel="noreferrer"
+          class="font-semibold text-[var(--home-ink)] no-underline hover:underline hover:underline-offset-4"
+        >
+          OpenWorkflow
+        </a>
+      </span>
+      <span aria-hidden="true">·</span>
       <a
         href={withBase("docs/changelog/")}
         class="font-semibold text-[var(--home-ink)] no-underline hover:underline hover:underline-offset-4"

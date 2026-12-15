@@ -1,5 +1,5 @@
 ---
-import { withBase } from "../../config/site"
+import { siteMeta, withBase } from "../../config/site"
 import { highlightCode } from "./highlight"
 
 const installCommand = "npm install @we-are-singular/pipes"
@@ -100,8 +100,14 @@ const highlightedParts = await Promise.all(
       </h1>
 
       <p class="mt-3.5 max-w-2xl text-[1.05rem] leading-[1.55] text-[var(--home-ink-soft)] sm:text-[1.15rem]">
-        Write typed async steps that do the work in <code>run</code> and route in <code>pipe</code>. Pipes handles
-        frozen Immer state, replay, bounded loops, signals, and an embeddable HTTP API.
+        Built on top of{" "}
+        <a
+          href={siteMeta.openworkflow}
+          target="_blank"
+          rel="noreferrer"
+          class="font-semibold text-[var(--home-ink)] underline decoration-[var(--home-rule-strong)] underline-offset-4 hover:text-[var(--home-link)]"
+        >OpenWorkflow</a>. Write typed async steps that do the work in <code>run</code> and route in <code>pipe</code>—Pipes
+        adds frozen Immer state, bounded loops, buffered signals, overlap policies, and an embeddable HTTP API.
       </p>
 
       <div class="mt-5 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">

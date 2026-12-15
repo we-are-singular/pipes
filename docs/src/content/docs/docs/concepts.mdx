@@ -101,7 +101,7 @@ When a run wakes from a `delayMs` sleep, receives a signal after [`waitFor()`](/
 2. **`waitFor()` wakes directly into `pipe()` without re-running `run()`.** Because `waitFor()` is returned from `pipe` after `run` already completed and persisted its validated `output`, a signal wakeup (or `onTimeout: "retry"`) skips `run()`, preserves `input` and `output`, and enters `pipe()` with `signalName` and `signalData` (or `timedOutSignal`) set. Chained `waitFor()` calls keep preserving `input` and `output`.
 3. **Stale workers cannot overwrite newer state.** If a worker crashes after committing a transition, the next worker adopts it. If a slow worker loses its lease or a run is canceled mid-step, its late commit is discarded.
 
-Curious how replay, leases, and the OpenWorkflow bridge work under the hood? See [How Pipes works internally](/docs/extending/architecture/).
+Curious how replay, leases, and the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) bridge work under the hood? See [How Pipes works internally](/docs/extending/architecture/).
 
 <Aside type="caution" title="Keep external side effects idempotent">
   Replay skips committed steps, and `waitFor()` never re-runs `run()`, but a crash *during* an external HTTP or database call—before commit—can re-run that attempt after lease expiry. Derive idempotency keys for external APIs from `runId`, `stepId`, `visit`, and `attempt` (or `externalKey`).

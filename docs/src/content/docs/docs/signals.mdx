@@ -310,7 +310,7 @@ const cooldown = step({
 - [`client.cancel(runId)`](/docs/reference/pipe-client/) cancels a `waiting` or `sleeping` run immediately; future signals reject with `410 run_finished` and expired timers do nothing.
 
 <Aside type="note" title="Timer sweep cadence (~1s)">
-  Both `wait_timeout` expiry and `delayMs` wakeups—as well as idle `PipeServer.stop()` drains—follow OpenWorkflow's ~1s background sweep loop. Sub-second timeouts or delays fire on the next ~1s sweep tick rather than with millisecond precision.
+  Both `wait_timeout` expiry and `delayMs` wakeups—as well as idle `PipeServer.stop()` drains—follow [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s ~1s background sweep loop. Sub-second timeouts or delays fire on the next ~1s sweep tick rather than with millisecond precision.
 </Aside>
 
 <CardGrid>

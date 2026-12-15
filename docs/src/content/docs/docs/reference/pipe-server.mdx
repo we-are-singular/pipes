@@ -142,12 +142,12 @@ database: {
 | Field | Validation & behavior |
 | --- | --- |
 | String shorthand | `postgres://` or `postgresql://` selects PostgreSQL with defaults. Any non-empty string without a URL scheme selects SQLite (`":memory:"` or file path). Other URL schemes throw `invalid_config`. |
-| `schema` | PostgreSQL schema holding Pipes tables and OpenWorkflow companion tables. Must match `/^[a-zA-Z_][a-zA-Z0-9_]*$/` and fit within 63 UTF-8 bytes. Default: `"pipes"`. |
+| `schema` | PostgreSQL schema holding Pipes tables and [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) companion tables. Must match `/^[a-zA-Z_][a-zA-Z0-9_]*$/` and fit within 63 UTF-8 bytes. Default: `"pipes"`. |
 | `namespace` | Logical multi-tenant isolation key inside one database. Must match `/^[a-z0-9][a-z0-9._-]{0,99}$/i`. Default: `"default"`. |
-| `runMigrations` | Controls OpenWorkflow's own DDL migrations (default: `true`). Pipes' `pipes_*` migrations always run idempotently on open under a PostgreSQL advisory lock. |
+| `runMigrations` | Controls [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s own DDL migrations (default: `true`). Pipes' `pipes_*` migrations always run idempotently on open under a PostgreSQL advisory lock. |
 | `listen` | Enables real-time PostgreSQL `LISTEN`/`NOTIFY` cancel propagation across worker nodes (default: `true`). Set `false` behind PgBouncer transaction pooling, or supply `listenUrl`. |
 | `listenUrl` | Optional direct, unpooled PostgreSQL URL used exclusively for `LISTEN`/`NOTIFY` cancel notifications. |
-| `maxConnections` | Pool size for Pipes' store pool (`1`–`1000`, default: `10`). OpenWorkflow maintains its own pool. |
+| `maxConnections` | Pool size for Pipes' store pool (`1`–`1000`, default: `10`). [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) maintains its own pool. |
 
 See [SQLite](/docs/adapters/sqlite/), [PostgreSQL](/docs/adapters/postgresql/), and [Database & migrations](/docs/deploying/database/) for connection budgeting, PgBouncer setup, and role privileges.
 

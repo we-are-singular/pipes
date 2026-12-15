@@ -8,12 +8,12 @@ import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 This guide covers what operators and DBAs need to provision, migrate, size, and maintain a database for `@we-are-singular/pipes`. For driver installation and connection strings, see [SQLite](/docs/adapters/sqlite/), [PostgreSQL](/docs/adapters/postgresql/), and [`DatabaseConfig`](/docs/reference/pipe-server/). For internal storage mechanics, see [How Pipes works internally](/docs/extending/architecture/).
 
 <Aside type="danger" title="Never read or mutate Pipes tables directly">
-  Treat all `pipes_*` tables and OpenWorkflow companion tables as internal storage owned by Pipes. Direct SQL `INSERT`, `UPDATE`, or `DELETE` statements bypass schema validation, idempotency checks, entity locks, and durable replay guarantees, and can corrupt active runs. Always inspect and mutate runs through [`PipeClient`](/docs/reference/pipe-client/) or [`PipeApi`](/docs/reference/pipe-api/).
+  Treat all `pipes_*` tables and [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) companion tables as internal storage owned by Pipes. Direct SQL `INSERT`, `UPDATE`, or `DELETE` statements bypass schema validation, idempotency checks, entity locks, and durable replay guarantees, and can corrupt active runs. Always inspect and mutate runs through [`PipeClient`](/docs/reference/pipe-client/) or [`PipeApi`](/docs/reference/pipe-api/).
 </Aside>
 
 ## Table inventory
 
-Pipes manages five `pipes_*` tables plus `pipes_migrations`. The underlying **OpenWorkflow** execution engine manages its own companion tables in the **same SQLite database or PostgreSQL schema** (default schema `"pipes"`).
+Pipes manages five `pipes_*` tables plus `pipes_migrations`. The underlying **[OpenWorkflow](https://github.com/openworkflowdev/openworkflow)** execution engine manages its own companion tables in the **same SQLite database or PostgreSQL schema** (default schema `"pipes"`).
 
 | Table | Owner | Operational role |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ Pipes manages five `pipes_*` tables plus `pipes_migrations`. The underlying **Op
 | `pipes_signal_buffer` | Pipes | Durable FIFO queue holding early or unconsumed signals until a parked run consumes them or they expire. |
 | `pipes_entity_locks` | Pipes | Active lease table serializing concurrent runs for workflows with [`overlap: "queue"`](/docs/reference/workflows/). |
 | `pipes_migrations` | Pipes | Tracks applied Pipes schema migration version numbers. |
-| *OpenWorkflow tables* | OpenWorkflow | Durable workflow queue, step memoization, worker leases, scheduled timers, and signal wakeups in the same database/schema. |
+| *OpenWorkflow tables* | [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) | Durable workflow queue, step memoization, worker leases, scheduled timers, and signal wakeups in the same database/schema. |
 
 ### Dialect and scoping overview
 
@@ -39,7 +39,7 @@ Pipes manages five `pipes_*` tables plus `pipes_migrations`. The underlying **Op
 
 - **`pipes_*` migrations auto-run safely on every open:** `PipeServer.start()`, `PipeClient.open()`, and `PipeApi.open()` check `pipes_migrations` automatically. On PostgreSQL, migrations acquire `pg_advisory_xact_lock` before any DDL so concurrent replicas never race on `CREATE SCHEMA` or `CREATE TABLE`. On SQLite, migrations run inside an immediate transaction. Steady-state startups perform only a lightweight read check.
 - **Schema version immutability (`v1`–`v4`):** Shipped migrations `v1`, `v2`, `v3` (`003_inputs_outputs_and_outcome`, adding `pipes_runs.input`, `pipes_runs.output`, `pipes_step_attempts.input`, and `pipes_step_attempts.outcome`), and `v4` (`004_workflow_unique_key`, adding `pipes_runs.unique_key` and partial unique index `pipes_runs_unique_active_key_idx`) in `pipesMigrations()` are immutable and locked by SHA-256 digests in `tests/unit/runtime/schema.test.ts`. Applied version numbers in `pipes_migrations` are never rewritten; upgrades only append new versions.
-- **What `DatabaseConfig.runMigrations: false` controls:** Setting `runMigrations: false` skips **OpenWorkflow's** DDL migrations on startup (useful when a dedicated deploy job initializes OpenWorkflow tables ahead of application pods). It does **not** skip Pipes' `pipes_*` migration check.
+- **What `DatabaseConfig.runMigrations: false` controls:** Setting `runMigrations: false` skips **[OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s** DDL migrations on startup (useful when a dedicated deploy job initializes OpenWorkflow tables ahead of application pods). It does **not** skip Pipes' `pipes_*` migration check.
 
 ### Separate migrator job vs application boot
 
@@ -70,7 +70,7 @@ Grant the role used by [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.o
 
 - **Schema creation (first boot or auto-migration):** If Pipes creates the configured schema (default `"pipes"`), the role needs `CREATE` on the database. In hardened environments, pre-create the schema as a DBA and grant `USAGE, CREATE` on that schema so Pipes can create tables and indexes without database-level `CREATE`.
 - **Tables and indexes (DDL):** `CREATE` on the target schema to apply migrations (`v1`–`v4`).
-- **Steady-state operations (DML):** `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on all `pipes_*` and OpenWorkflow tables in the target schema.
+- **Steady-state operations (DML):** `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on all `pipes_*` and [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) tables in the target schema.
 - **Advisory locks:** Permission to execute `pg_advisory_xact_lock(...)` (enabled by default for standard PostgreSQL roles) to serialize concurrent migrations, signal claims, and `overlap: "queue"` entity locks across pods.
 - **Real-time cancel notifications (`LISTEN`/`NOTIFY`):** `LISTEN` and `NOTIFY` permissions when `listen: true` (default).
 
@@ -78,7 +78,7 @@ Grant the role used by [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.o
 
 On SQLite, `PipeServer` opens a single embedded connection. On **PostgreSQL**, each `PipeServer` opens **up to 3 separate pools/connections**:
 
-1. **OpenWorkflow engine pool:** Claims runs, extends leases, and writes memoized step outcomes.
+1. **[OpenWorkflow](https://github.com/openworkflowdev/openworkflow) engine pool:** Claims runs, extends leases, and writes memoized step outcomes.
 2. **Pipes store pool:** Serves `pipes_*` reads and writes, sized by `database.maxConnections` (default `10`, valid `1`–`1000`).
 3. **Dedicated `LISTEN` connection:** One persistent session-mode connection for instant cross-node cancellation when `database.listen` is `true` (the default).
 
@@ -118,7 +118,7 @@ See [PostgreSQL adapter](/docs/adapters/postgresql/) for TLS parameters and conn
 **Operational recommendations:**
 
 - Keep workflow `state` and step `input`/`output` payloads lean: store IDs, hashes, and object-storage URIs instead of large blobs, documents, or full HTTP transcripts.
-- Monitor table and PostgreSQL TOAST growth on `pipes_runs`, `pipes_step_attempts`, `pipes_transitions`, and OpenWorkflow's companion tables.
+- Monitor table and PostgreSQL TOAST growth on `pipes_runs`, `pipes_step_attempts`, `pipes_transitions`, and [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s companion tables.
 - Schedule periodic archival or pruning of old **terminal** runs (`status` in `'completed'`, `'failed'`, `'canceled'`) and their associated attempts, transitions, and signal rows during maintenance windows, strictly outside your idempotency replay window.
 - Tune PostgreSQL autovacuum for `pipes_signal_buffer` and `pipes_entity_locks` under high signal or lock churn.
 
