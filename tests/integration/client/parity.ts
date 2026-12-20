@@ -363,6 +363,7 @@ export function defineClientParitySuite(harness: ClientHarness): void {
         "metrics",
         "output",
         "retriedFromRunId",
+        "scheduleId",
         "startedAt",
         "state",
         "status",

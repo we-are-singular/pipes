@@ -21,6 +21,8 @@ const LOCKED_SQLITE_MIGRATION_HASHES: readonly string[] = [
   "fabb10731ec9103f1527a95988e7e8026d20913a6193b0ba7cc4af5cd737b295",
   // Version 4
   "1a251863affadd9e59c0cbf942a871169aa0c53c210a4418e09e157924d9e8ec",
+  // Version 5
+  "606d478cb135495a5ea70419af31373724b64b710be0b354eaf3f0396281702a",
 ]
 
 const LOCKED_POSTGRES_MIGRATION_HASHES: readonly string[] = [
@@ -32,6 +34,8 @@ const LOCKED_POSTGRES_MIGRATION_HASHES: readonly string[] = [
   "5bc425963ac53aa580988a2e811cd874fcb68c610b9ffde39092546211ff114a",
   // Version 4
   "75313b1030f603aef1b11951d6bca92b0392d829654085bd96e49318ca740105",
+  // Version 5
+  "b555a5d490ca283c49a3b738432efac7ebfe8b1449ca29f23adbc72173efd7d6",
 ]
 
 function sha256Statements(statements: readonly string[]): string {
@@ -69,5 +73,19 @@ describe("pipesMigrations immutability", () => {
     expect(postgresV4[1]).toContain('ON "pipes"."pipes_runs"')
     expect(postgresV4[1]).toContain('"unique_key" IS NOT NULL')
     expect(postgresV4[1]).toContain(`"status" IN ('pending', 'running', 'waiting', 'sleeping')`)
+  })
+
+  it("qualifies migration v5 schedule_id column and partial index per dialect", () => {
+    const sqliteV5 = pipesMigrations(SQLITE_DIALECT)[4]!
+    const postgresV5 = pipesMigrations(POSTGRES_DIALECT)[4]!
+    expect(sqliteV5[0]).toBe('ALTER TABLE "pipes_runs" ADD COLUMN "schedule_id" TEXT')
+    expect(sqliteV5[1]).toContain('"pipes_runs_schedule_created_idx"')
+    expect(sqliteV5[1]).toContain('ON "pipes_runs"')
+    expect(sqliteV5[1]).toContain('"schedule_id" IS NOT NULL')
+
+    expect(postgresV5[0]).toBe('ALTER TABLE "pipes"."pipes_runs" ADD COLUMN "schedule_id" TEXT')
+    expect(postgresV5[1]).toContain('"pipes_runs_schedule_created_idx"')
+    expect(postgresV5[1]).toContain('ON "pipes"."pipes_runs"')
+    expect(postgresV5[1]).toContain('"schedule_id" IS NOT NULL')
   })
 })

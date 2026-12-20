@@ -80,7 +80,7 @@ describePostgres("PostgresPipeStore", () => {
 
     const versions =
       await pool`SELECT version FROM ${pool.identifier("pipes_concurrent_bootstrap", "pipes_migrations")} ORDER BY version`
-    expect(versions.map(row => row.version)).toEqual([1, 2, 3, 4])
+    expect(versions.map(row => row.version)).toEqual([1, 2, 3, 4, 5])
     await pool`DROP SCHEMA ${pool.identifier("pipes_concurrent_bootstrap")} CASCADE`
   })
 
@@ -118,7 +118,7 @@ describePostgres("PostgresPipeStore", () => {
     await upgraded.migrate()
 
     const versions = await pool`SELECT version FROM ${pool.identifier(schema, MIGRATIONS_TABLE)} ORDER BY version`
-    expect(versions.map(row => row.version)).toEqual([1, 2, 3, 4])
+    expect(versions.map(row => row.version)).toEqual([1, 2, 3, 4, 5])
     const [consumedIdx] = await pool`SELECT to_regclass(${`"${schema}"."${SIGNAL_CONSUMED_BY_INDEX}"`}) AS "name"`
     expect(consumedIdx?.name).not.toBeNull()
     const [uniqueKeyIdx] = await pool`SELECT to_regclass(${`"${schema}"."${UNIQUE_ACTIVE_KEY_INDEX}"`}) AS "name"`

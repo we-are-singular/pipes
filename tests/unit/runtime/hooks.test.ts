@@ -69,6 +69,7 @@ describe("runtime/hooks", () => {
       workflowId: "wf",
       externalKey: null,
       retriedFromRunId: null,
+      scheduleId: null,
       status: "running",
       currentStep: "a",
       state: {},
@@ -181,6 +182,7 @@ describe("runtime/hooks", () => {
       workflowVersion: "1",
       externalKey: "ext-42",
       retriedFromRunId: null,
+      scheduleId: "wf-1:daily",
       entityKey: null,
       idempotencyHash: null,
       status: "completed",
@@ -203,6 +205,7 @@ describe("runtime/hooks", () => {
       runId: "run-42",
       workflowId: "wf-1",
       externalKey: "ext-42",
+      scheduleId: "wf-1:daily",
       input: { seed: 7 },
       output: { total: 49 },
     })

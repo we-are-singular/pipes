@@ -87,6 +87,8 @@ export interface NewRun {
   /** Per-workflow active uniqueness key (`overlap: "reject"`), or `null` when active collisions are not rejected. */
   readonly uniqueKey?: string | null
   readonly retriedFromRunId: string | null
+  /** OpenWorkflow schedule ID when triggered by a cron schedule, or `null` for manual/retried runs. */
+  readonly scheduleId?: string | null
   /** Entity key used to serialize overlapping runs (`overlap: "queue"`), or `null` when the run is not serialized. */
   readonly entityKey: string | null
   readonly idempotencyKey: string | null
@@ -110,6 +112,7 @@ export interface ListRunsFilter {
   readonly status?: RunStatus
   readonly step?: string
   readonly externalKey?: string
+  readonly scheduleId?: string
 }
 
 export interface WorkflowRunCounts {

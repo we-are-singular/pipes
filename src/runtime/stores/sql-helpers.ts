@@ -48,7 +48,7 @@ export type CancelOutcome =
   | { readonly kind: "finished"; readonly status: RunStatus }
 
 export interface RunFilterEntry {
-  readonly column: "workflow_id" | "status" | "current_step" | "external_key"
+  readonly column: "workflow_id" | "status" | "current_step" | "external_key" | "schedule_id"
   readonly value: string
 }
 
@@ -103,6 +103,7 @@ export function runFilterEntries(filter: ListRunsFilter): RunFilterEntry[] {
   if (filter.status !== undefined) entries.push({ column: "status", value: filter.status })
   if (filter.step !== undefined) entries.push({ column: "current_step", value: filter.step })
   if (filter.externalKey !== undefined) entries.push({ column: "external_key", value: filter.externalKey })
+  if (filter.scheduleId !== undefined) entries.push({ column: "schedule_id", value: filter.scheduleId })
   return entries
 }
 

@@ -182,7 +182,7 @@ export class PostgresPipeStore implements PipeStore {
         await tx`INSERT INTO ${tx.unsafe(this.#runs)} ("namespace_id", "idempotency_key", "unique_key", ${tx.unsafe(RUN_COLUMNS)})
           VALUES (
             ${this.namespace}, ${run.idempotencyKey}, ${run.uniqueKey ?? null}, ${run.runId}, ${run.workflowId}, ${run.workflowVersion},
-            ${run.externalKey}, ${run.retriedFromRunId}, ${run.entityKey}, ${run.idempotencyHash ?? null}, 'pending',
+            ${run.externalKey}, ${run.retriedFromRunId}, ${run.scheduleId ?? null}, ${run.entityKey}, ${run.idempotencyHash ?? null}, 'pending',
             ${run.startStep}, ${tx.json(run.state)}, ${jsonbOrNull(tx, run.input)}, NULL, NULL, NULL,
             ${tx.json(createEmptyRunMetrics())}, ${tx.json({ [run.startStep]: 1 })}, 0, 0, ${options.createdAt},
             ${options.createdAt}, NULL, NULL

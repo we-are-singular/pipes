@@ -28,6 +28,7 @@ import type {
   WorkflowDefinition,
   WorkflowInputOf,
   WorkflowInputOutputOf,
+  WorkflowScheduleEntry,
   WorkflowStepInputOf,
 } from "../core/workflow.js"
 import { openControlBus } from "./control-bus.js"
@@ -57,6 +58,26 @@ const SIGNAL_WAKE_RETRY_MS = 20
 /** Default ceiling for `waitForRun()` polling (5 minutes). */
 export const DEFAULT_WAIT_RUN_TIMEOUT_MS = 300_000
 const DEFAULT_WAIT_RUN_POLL_MS = 100
+/**
+ * Priority `available_at` timestamp (Unix epoch) assigned to cron-triggered runs so OpenWorkflow's
+ * `(status = 'pending', available_at, created_at)` claim ordering puts them next in line ahead of
+ * queued regular runs.
+ */
+const SCHEDULED_RUN_AVAILABLE_AT = new Date(0)
+/** Package-internal symbol granting `PipeServer` access to schedule-attributed priority triggers. */
+const TRIGGER_SCHEDULED = Symbol("pipes/trigger-scheduled")
+
+interface InternalTriggerContext {
+  readonly scheduleId: string
+  readonly availableAt: Date
+}
+
+export interface ScheduledTriggerParams {
+  readonly workflowId: string
+  readonly entry: WorkflowScheduleEntry
+  /** OpenWorkflow run ID of the hidden schedule tick, used as deterministic idempotency key. */
+  readonly scheduleRunId: string
+}
 
 /** What `GET /workflows` lists about one registered workflow. Carries no step handlers. */
 export interface WorkflowInfo {
@@ -355,6 +376,7 @@ export type ListRunsFilterFor<
               : StepIdsOfWorkflow<TWorkflows[number]>
             : StepIdsOfWorkflow<TWorkflows[number]>
         readonly externalKey?: string
+        readonly scheduleId?: string
       }
 
 type SignalSchemaFromMap<TMap, TSignal extends string> =
@@ -879,6 +901,29 @@ class RunService implements PipeClient {
   }
 
   async trigger(workflowId: string, options: TriggerOptions = {}): Promise<TriggerResult> {
+    return this.#trigger(workflowId, options)
+  }
+
+  /** Internal server-only entrypoint for OpenWorkflow schedule closures. */
+  [TRIGGER_SCHEDULED](params: ScheduledTriggerParams): Promise<TriggerResult> {
+    const { workflowId, entry, scheduleRunId } = params
+    const options: TriggerOptions = {
+      ...(entry.state !== undefined ? { state: entry.state } : {}),
+      ...(entry.input !== undefined ? { input: entry.input } : {}),
+      ...(entry.externalKey !== null ? { externalKey: entry.externalKey } : {}),
+      idempotencyKey: `schedule:${scheduleRunId}`,
+    }
+    return this.#trigger(workflowId, options, {
+      scheduleId: entry.id,
+      availableAt: SCHEDULED_RUN_AVAILABLE_AT,
+    })
+  }
+
+  async #trigger(
+    workflowId: string,
+    options: TriggerOptions = {},
+    internal?: InternalTriggerContext
+  ): Promise<TriggerResult> {
     const spec = this.#spec(workflowId)
     const { state, input: rawInput, startAt = null } = options
     if (state !== undefined && !isPlainObject(state)) {
@@ -925,8 +970,10 @@ class RunService implements PipeClient {
     }
     const { uniqueKey, entityKey } = deriveOverlapKeys(spec.overlap, externalKey)
 
+    // Internal `schedule:<owRunId>` keys are unique per tick UUID, so skip payload fingerprinting so
+    // crash-recovery replays with time- or UUID-based state defaults/keys always return the existing run.
     const idempotencyHash =
-      idempotencyKey !== null
+      idempotencyKey !== null && internal === undefined
         ? triggerFingerprint({
             state: normalizedState,
             input: normalizedInput,
@@ -939,16 +986,20 @@ class RunService implements PipeClient {
     if (idempotencyKey !== null) {
       const existing = await this.#store.getRunByIdempotencyKey(spec.id, idempotencyKey)
       if (existing) {
-        this.#assertTriggerIdempotency(existing, spec.id, idempotencyKey, idempotencyHash!)
+        if (idempotencyHash !== null) {
+          this.#assertTriggerIdempotency(existing, spec.id, idempotencyKey, idempotencyHash)
+        }
         return { run: toPipeRun(existing), created: false }
       }
     }
 
+    const scheduleId = internal?.scheduleId ?? null
     const runInput: RunInput = {
       workflowId: spec.id,
       workflowVersion: spec.version,
       externalKey,
       retriedFromRunId: null,
+      scheduleId,
       state: normalizedState,
       ...(normalizedInput !== undefined ? { input: normalizedInput } : {}),
       inputValidated: true,
@@ -960,11 +1011,13 @@ class RunService implements PipeClient {
       externalKey,
       uniqueKey,
       retriedFromRunId: null,
+      scheduleId,
       entityKey,
       idempotencyKey,
       idempotencyHash,
       startStep,
       note: null,
+      availableAt: internal?.availableAt ?? null,
     })
   }
 
@@ -979,11 +1032,13 @@ class RunService implements PipeClient {
     readonly externalKey: string | null
     readonly uniqueKey: string | null
     readonly retriedFromRunId: string | null
+    readonly scheduleId: string | null
     readonly entityKey: string | null
     readonly idempotencyKey: string | null
     readonly idempotencyHash: string | null
     readonly startStep: string
     readonly note: string | null
+    readonly availableAt?: Date | null
   }): Promise<TriggerResult> {
     const {
       spec,
@@ -991,13 +1046,20 @@ class RunService implements PipeClient {
       externalKey,
       uniqueKey,
       retriedFromRunId,
+      scheduleId,
       entityKey,
       idempotencyKey,
       idempotencyHash,
       startStep,
       note,
+      availableAt = null,
     } = params
-    const engineRun = await this.#engine.createRun({ workflowId: spec.id, version: spec.version, input })
+    const engineRun = await this.#engine.createRun({
+      workflowId: spec.id,
+      version: spec.version,
+      input,
+      availableAt,
+    })
     const discard = (): Promise<void> =>
       // Never leave an engine run that no projection will ever describe. A crash right here is still
       // cleaned up later: workers cancel engine runs that never receive a projection.
@@ -1014,6 +1076,7 @@ class RunService implements PipeClient {
           externalKey,
           uniqueKey,
           retriedFromRunId,
+          scheduleId,
           entityKey,
           idempotencyKey,
           idempotencyHash,
@@ -1293,6 +1356,7 @@ class RunService implements PipeClient {
         workflowVersion: spec.version,
         externalKey,
         retriedFromRunId: source.id,
+        scheduleId: null,
         state: initialState,
         ...(normalizedInput !== undefined ? { input: normalizedInput } : {}),
         inputValidated: true,
@@ -1301,6 +1365,7 @@ class RunService implements PipeClient {
       externalKey,
       uniqueKey,
       retriedFromRunId: source.id,
+      scheduleId: null,
       entityKey,
       idempotencyKey: null,
       idempotencyHash: null,
@@ -1385,6 +1450,42 @@ export function assertWorkflowSet(workflows: readonly AnyWorkflowDefinition<any>
     ids.add(workflow.id)
     assertTransitionBudget(workflow)
   }
+}
+
+/** Validate every declared schedule's `state` and `input` against workflow schemas before `PipeServer` boots. */
+// oxlint-disable-next-line typescript/no-explicit-any
+export async function validateWorkflowSchedules(workflows: readonly AnyWorkflowDefinition<any>[]): Promise<void> {
+  for (const workflow of workflows) {
+    const entryStep = workflow.stepMap[workflow.steps[0]!]
+    for (const entry of workflow.schedules) {
+      try {
+        await validated(() => validateInitialState(workflow.state, entry.state === undefined ? {} : entry.state))
+        if (entryStep) {
+          await validated(() => validateStepInput(entryStep, entry.input))
+        }
+      } catch (error) {
+        const message = getErrorMessage(error)
+        throw new PipeError(
+          `Workflow "${workflow.id}" schedule "${entry.id}" has invalid initial state or input: ${message}`,
+          {
+            code: "definition_error",
+            details: { workflowId: workflow.id, scheduleId: entry.id },
+            cause: error,
+          }
+        )
+      }
+    }
+  }
+}
+
+/** Package-internal helper invoked by `PipeServer`'s hidden schedule dispatcher. */
+export function triggerScheduledRun(
+  // oxlint-disable-next-line typescript/no-explicit-any
+  client: PipeClient<any>,
+  params: ScheduledTriggerParams
+): Promise<TriggerResult> {
+  const service = client as unknown as RunService
+  return service[TRIGGER_SCHEDULED](params)
 }
 
 /**

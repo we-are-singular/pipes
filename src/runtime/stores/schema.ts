@@ -186,5 +186,10 @@ export function pipesMigrations(d: StoreDialect): readonly (readonly string[])[]
       `ALTER TABLE ${runs} ADD COLUMN "unique_key" TEXT`,
       `CREATE UNIQUE INDEX IF NOT EXISTS "${UNIQUE_ACTIVE_KEY_INDEX}" ON ${runs} ("namespace_id", "workflow_id", "unique_key") WHERE "unique_key" IS NOT NULL AND "status" IN ('pending', 'running', 'waiting', 'sleeping')`,
     ],
+    [
+      // Version 5 (005_run_schedule_id): persist originating OpenWorkflow schedule ID on scheduled runs.
+      `ALTER TABLE ${runs} ADD COLUMN "schedule_id" TEXT`,
+      `CREATE INDEX IF NOT EXISTS "pipes_runs_schedule_created_idx" ON ${runs} ("namespace_id", "schedule_id", "created_at", "run_id") WHERE "schedule_id" IS NOT NULL`,
+    ],
   ]
 }

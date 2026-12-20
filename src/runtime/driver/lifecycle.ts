@@ -17,6 +17,8 @@ export interface RunInput {
   readonly workflowVersion: string
   readonly externalKey: string | null
   readonly retriedFromRunId: string | null
+  /** OpenWorkflow schedule ID when triggered by a cron schedule, or `null`/omitted for manual runs. */
+  readonly scheduleId?: string | null
   /** Validated initial state. */
   readonly state: Record<string, unknown>
   /** Optional validated primer input passed at trigger/retry time. */
@@ -111,6 +113,7 @@ export function runEventOfMachine(runId: string, run: RunInput, current: Machine
     workflowId: run.workflowId,
     externalKey: run.externalKey,
     retriedFromRunId: run.retriedFromRunId,
+    scheduleId: run.scheduleId ?? null,
     ...projectionOf(current),
     input: run.input === undefined ? null : run.input,
     output: current.status === "completed" ? (current.finalOutput === undefined ? null : current.finalOutput) : null,

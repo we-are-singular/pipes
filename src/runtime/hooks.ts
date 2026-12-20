@@ -19,6 +19,7 @@ export function runEventOf(record: RunRecord): RunEvent {
     workflowId: record.workflowId,
     externalKey: record.externalKey,
     retriedFromRunId: record.retriedFromRunId,
+    scheduleId: record.scheduleId,
     status: record.status,
     currentStep: record.currentStep,
     state: record.state,

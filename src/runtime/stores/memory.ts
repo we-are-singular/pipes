@@ -150,6 +150,7 @@ export class MemoryPipeStore implements PipeStore {
       workflowVersion: run.workflowVersion,
       externalKey: run.externalKey,
       retriedFromRunId: run.retriedFromRunId,
+      scheduleId: run.scheduleId ?? null,
       entityKey: run.entityKey,
       idempotencyHash: run.idempotencyHash ?? null,
       status: "pending",
@@ -213,6 +214,7 @@ export class MemoryPipeStore implements PipeStore {
           (filter.status === undefined || r.status === filter.status) &&
           (filter.step === undefined || r.currentStep === filter.step) &&
           (filter.externalKey === undefined || r.externalKey === filter.externalKey) &&
+          (filter.scheduleId === undefined || r.scheduleId === filter.scheduleId) &&
           (cursor === null || isBeforeKeyset(r, cursor))
       )
       .sort((a, b) => compareOldestFirst(b, a))

@@ -111,5 +111,6 @@ export function runFilter(c: Context): ListRunsFilter {
     status,
     step: queryString(c.req.query("step")),
     externalKey: queryString(c.req.query("externalKey")),
+    scheduleId: queryString(c.req.query("scheduleId")),
   }
 }

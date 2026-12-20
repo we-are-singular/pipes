@@ -1,14 +1,20 @@
 import type { LoggerClass } from "@we-are-singular/logger"
 import { defineWorkflow as defineEngineWorkflow, Worker, type Workflow as EngineWorkflow } from "openworkflow"
-import type { SerializedError } from "openworkflow/backend"
+import type { Backend, SerializedError } from "openworkflow/backend"
 import type { PipeContextDefinition, PipeContextInput, RegisteredAppCtx } from "../core/context.js"
 import { getErrorMessage, PipeError } from "../core/errors.js"
 import type { RunError } from "../core/types.js"
-import type { AnyWorkflowDefinition, WorkflowCtxCarrier } from "../core/workflow.js"
+import type { AnyWorkflowDefinition, WorkflowCtxCarrier, WorkflowScheduleEntry } from "../core/workflow.js"
 import { PipeApi, type PipeApiAddress, type PipeApiListenOptions, type PipeApiOptions } from "../http/api.js"
 import { AbortRegistry } from "./abort-registry.js"
 import { RunAdmissionController } from "./admission.js"
-import { assertWorkflowSet, createPipeClient, type PipeClient } from "./client.js"
+import {
+  assertWorkflowSet,
+  createPipeClient,
+  triggerScheduledRun,
+  validateWorkflowSchedules,
+  type PipeClient,
+} from "./client.js"
 import { openControlBus, PostgresNotifyControlBus, type ControlBus } from "./control-bus.js"
 import { parseDatabaseConfig, type DatabaseConfig, type ResolvedDatabaseConfig } from "./database.js"
 import { ContextLifecycle, createRunDriver, type AnyWorkflow, type RunInput, type RunResult } from "./driver/index.js"
@@ -16,10 +22,12 @@ import {
   connectionEngine,
   guardBackend,
   openPipeConnection,
+  openScheduleBackend,
   SINGLE_ATTEMPT_POLICY,
   type EngineGuard,
   type PipeConnection,
   type RunEngine,
+  type ScheduleConnection,
 } from "./engine/index.js"
 import { fail } from "./errors.js"
 import { createPipeHooks, emitHook, runEventOf, type PipeHookRegistry, type PipeHooks } from "./hooks.js"
@@ -99,6 +107,14 @@ const SIGNAL_SWEEP_MS = 1_000
 /** A signal younger than this is still being woken by its sender; leave it to them. */
 const SIGNAL_SWEEP_MIN_AGE_MS = 500
 const SIGNAL_SWEEP_BATCH = 100
+/** Bounded retries for the hidden schedule trigger closure; safe because `trigger` uses `schedule:<runId>` idempotency. */
+const SCHEDULE_TRIGGER_RETRY_POLICY = {
+  initialInterval: "1s",
+  backoffCoefficient: 2,
+  maximumInterval: "10s",
+  maximumAttempts: 3,
+} as const
+const SCHEDULE_RECONCILE_PAGE_SIZE = 100
 
 const SHUTDOWN_SIGNALS = ["SIGINT", "SIGTERM"] as const
 
@@ -152,6 +168,8 @@ export class PipeServer<
   #connection: PipeConnection | null = null
   #engine: RunEngine | null = null
   #worker: Worker | null = null
+  #scheduleConnection: ScheduleConnection | null = null
+  #scheduleWorker: Worker | null = null
   #bus: ControlBus | null = null
   #client: PipeClient<TWorkflows> | null = null
   #api: PipeApi<TWorkflows> | null = null
@@ -299,7 +317,12 @@ export class PipeServer<
     let connection: PipeConnection | null = null
     let bus: ControlBus | null = null
     let worker: Worker | null = null
+    let scheduleConnection: ScheduleConnection | null = null
+    let scheduleWorker: Worker | null = null
     try {
+      const hasSchedules = this.#options.workflows.some(workflow => workflow.schedules.length > 0)
+      if (hasSchedules) await validateWorkflowSchedules(this.#options.workflows)
+
       connection = await openPipeConnection(this.#config, {
         logger: this.logger,
       })
@@ -321,6 +344,16 @@ export class PipeServer<
       worker = this.#createWorker(connection)
       this.#worker = worker
       await worker.start()
+      if (hasSchedules) {
+        // Isolate OpenWorkflow schedule metadata and trigger closures in `<namespace>:__schedules` so
+        // cron ticks never wait behind queued user runs and never pollute the main OpenWorkflow workspace.
+        scheduleConnection = await openScheduleBackend(this.#config, { logger: this.logger })
+        this.#scheduleConnection = scheduleConnection
+        await this.#reconcileSchedules(scheduleConnection.backend)
+        scheduleWorker = this.#createScheduleWorker(scheduleConnection.backend)
+        this.#scheduleWorker = scheduleWorker
+        await scheduleWorker.start()
+      }
       // The HTTP server binds last: it is the step most likely to fail (a taken port), and by then there
       // is a worker, a bus, and a connection to roll back.
       let api: PipeApi<TWorkflows> | null = null
@@ -348,6 +381,7 @@ export class PipeServer<
       for (const tracked of [...this.#apis]) {
         await this.#quietly("HTTP server close failed during rollback", () => tracked.close())
       }
+      await this.#drainWorker(scheduleWorker)
       this.#aborts.abortAll("shutdown")
       await this.#drainWorker(worker)
       if (worker) {
@@ -355,6 +389,7 @@ export class PipeServer<
           this.#ctxLifecycle.close({ disposeStatic: false })
         )
       }
+      await this.#quietly("Schedule backend close failed during rollback", () => scheduleConnection?.close())
       await this.#quietly("Control bus close failed during rollback", () => bus?.close())
       await this.#quietly("Connection close failed during rollback", () => connection?.close())
       this.#forgetResources()
@@ -366,6 +401,8 @@ export class PipeServer<
   async #stop(): Promise<void> {
     const connection = this.#connection
     const worker = this.#worker
+    const scheduleWorker = this.#scheduleWorker
+    const scheduleConnection = this.#scheduleConnection
     const bus = this.#bus
     const apis = [...this.#apis]
     if (!connection || (this.#state !== "running" && this.#state !== "stopping")) {
@@ -376,11 +413,14 @@ export class PipeServer<
     this.#stopping = true
     this.#clearTimers()
     this.#removeSignalHandlers()
-    // Stop taking requests on every API created from this server before draining the worker or closing DB.
+    // Stop taking requests on every API created from this server before draining workers or closing DB.
     for (const api of apis) {
       await this.#quietly("HTTP server close failed", () => api.close())
     }
     await emitHook(this.hooks, this.logger, "server:stopping")
+
+    // Drain the schedule dispatcher before aborting active runs so no new cron ticks fire during teardown.
+    await this.#drainWorker(scheduleWorker)
 
     // Steps see `shutdown` on their AbortSignal and yield; the run is parked and resumed later.
     const aborted = this.#aborts.abortAll("shutdown")
@@ -388,6 +428,7 @@ export class PipeServer<
     await this.#drainWorker(worker)
     await this.#quietly("Context disposal failed", () => this.#ctxLifecycle.close())
 
+    await this.#quietly("Schedule backend close failed", () => scheduleConnection?.close())
     await this.#quietly("Control bus close failed", () => bus?.close())
     await this.#quietly("Connection close failed", () => connection.close())
     this.#forgetResources()
@@ -405,6 +446,8 @@ export class PipeServer<
     this.#apis.clear()
     this.#api = null
     this.#bus = null
+    this.#scheduleWorker = null
+    this.#scheduleConnection = null
     this.#worker = null
     this.#engine = null
     this.#client = null
@@ -480,6 +523,122 @@ export class PipeServer<
       backend: guardBackend(connection.backend, guard),
       workflows: workflows as unknown as EngineWorkflow<unknown, unknown, unknown>[],
       concurrency: this.#workerOptions.concurrency,
+      leaseDurationMs: this.#workerOptions.leaseDurationMs,
+      logger: toEngineLogger(this.logger),
+    })
+  }
+
+  /**
+   * Delete stale schedules in `<namespace>:__schedules` for workflows registered on this server so removed
+   * or renamed schedules do not trigger infinite `MISSING_DEFINITION_RETRY_POLICY` retries in OpenWorkflow.
+   * Schedules belonging to workflows not registered on this server are left untouched.
+   */
+  async #reconcileSchedules(scheduleBackend: Backend): Promise<void> {
+    const registeredWorkflowIds = new Set(this.#options.workflows.map(workflow => workflow.id))
+    const activeScheduleIds = new Set(
+      this.#options.workflows.flatMap(workflow => workflow.schedules.map(entry => entry.id))
+    )
+    let after: string | undefined
+    for (;;) {
+      const page = await scheduleBackend.listWorkflowSchedules({
+        limit: SCHEDULE_RECONCILE_PAGE_SIZE,
+        ...(after !== undefined ? { after } : {}),
+      })
+      for (const existing of page.data) {
+        if (registeredWorkflowIds.has(existing.workflowName) && !activeScheduleIds.has(existing.id)) {
+          await scheduleBackend.deleteWorkflowSchedule({ workflowScheduleId: existing.id })
+        }
+      }
+      if (!page.pagination.next) break
+      after = page.pagination.next
+    }
+  }
+
+  /**
+   * Lightweight OpenWorkflow schedule dispatcher running on `<namespace>:__schedules`.
+   * Each tick only calls `triggerScheduledRun()`, putting the real Pipes run at the front of the main queue.
+   */
+  #createScheduleWorker(scheduleBackend: Backend): Worker {
+    type ScheduleTickInput = { readonly scheduleId: string }
+    type ScheduleTickOutput = { readonly runId: string | null; readonly skipped?: boolean }
+
+    // Register every workflow on this server (including 0-schedule workflows, which upsert nothing) so
+    // any residual in-flight tick enqueued before a workflow dropped its schedules terminates cleanly.
+    const scheduleWorkflows = this.#options.workflows.map(workflow => {
+      const entriesById = new Map<string, WorkflowScheduleEntry>(
+        workflow.schedules.map(entry => [entry.id, entry] as const)
+      )
+      return defineEngineWorkflow<ScheduleTickInput, ScheduleTickOutput, ScheduleTickInput>(
+        {
+          name: workflow.id,
+          retryPolicy: SCHEDULE_TRIGGER_RETRY_POLICY,
+          schedules: workflow.schedules.map(entry => ({
+            id: entry.id,
+            cron: entry.cron,
+            timezone: entry.timezone,
+            input: { scheduleId: entry.id },
+          })),
+        },
+        async ({ input, step, run }) =>
+          // Pass `SCHEDULE_TRIGGER_RETRY_POLICY` to `step.run` directly: OpenWorkflow enforces retries on
+          // the step's retry policy when a step throws, ignoring the workflow-level policy once exhausted.
+          step.run({ name: "trigger", retryPolicy: SCHEDULE_TRIGGER_RETRY_POLICY }, async () => {
+            const entry = entriesById.get(input.scheduleId)
+            if (!entry) {
+              // During rolling deploys, an older pod may claim a tick for a newly added/renamed schedule;
+              // only complete as skipped once the schedule row is actually gone from `workflow_schedules`.
+              const persisted = await scheduleBackend.getWorkflowSchedule({ workflowScheduleId: input.scheduleId })
+              if (persisted !== null) {
+                throw new PipeError(
+                  `Schedule "${input.scheduleId}" for workflow "${workflow.id}" is not registered on this node.`,
+                  { code: "workflow_not_found" }
+                )
+              }
+              this.logger.info("Skipping removed schedule tick", {
+                workflowId: workflow.id,
+                scheduleId: input.scheduleId,
+              })
+              return { runId: null, skipped: true }
+            }
+            const client = this.#client
+            if (!client) {
+              throw new PipeError("PipeServer client is unavailable during scheduled trigger.", {
+                code: "server_not_started",
+              })
+            }
+            try {
+              const result = await triggerScheduledRun(client, {
+                workflowId: workflow.id,
+                entry,
+                scheduleRunId: run.id,
+              })
+              return { runId: result.run.id }
+            } catch (error) {
+              if (error instanceof PipeError && error.code === "external_key_conflict") {
+                const externalKey =
+                  (error.details as { readonly externalKey?: unknown } | undefined)?.externalKey ?? entry.externalKey
+                this.logger.info("Scheduled run skipped due to overlap conflict", {
+                  workflowId: workflow.id,
+                  scheduleId: entry.id,
+                  externalKey,
+                })
+                return { runId: null, skipped: true }
+              }
+              this.logger.error("Scheduled workflow trigger failed", {
+                workflowId: workflow.id,
+                scheduleId: entry.id,
+                error: getErrorMessage(error),
+              })
+              throw error
+            }
+          })
+      )
+    })
+
+    return new Worker({
+      backend: scheduleBackend,
+      workflows: scheduleWorkflows as unknown as EngineWorkflow<unknown, unknown, unknown>[],
+      concurrency: 1,
       leaseDurationMs: this.#workerOptions.leaseDurationMs,
       logger: toEngineLogger(this.logger),
     })

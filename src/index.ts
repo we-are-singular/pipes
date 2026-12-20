@@ -64,6 +64,7 @@ export type {
   WorkflowGraphEdge,
   WorkflowGraphNode,
   WorkflowOverlap,
+  WorkflowScheduleInfo,
 } from "./core/types.js"
 export {
   DEFAULT_MAX_TRANSITIONS,
@@ -79,6 +80,9 @@ export {
   type WorkflowInputOutputOf,
   type WorkflowOptions,
   type WorkflowOutputOf,
+  type WorkflowScheduleConfig,
+  type WorkflowScheduleEntry,
+  type WorkflowScheduleInput,
   type WorkflowStepInputOf,
 } from "./core/workflow.js"
 

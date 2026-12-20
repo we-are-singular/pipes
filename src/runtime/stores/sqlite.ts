@@ -150,7 +150,7 @@ export class SqlitePipeStore implements PipeStore {
 
         this.#execute(
           `INSERT INTO "pipes_runs" ("namespace_id", "idempotency_key", "unique_key", ${RUN_COLUMNS})
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, NULL, NULL, ?, ?, 0, 0, ?, ?, NULL, NULL)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, NULL, NULL, ?, ?, 0, 0, ?, ?, NULL, NULL)`,
           this.namespace,
           run.idempotencyKey,
           run.uniqueKey ?? null,
@@ -159,6 +159,7 @@ export class SqlitePipeStore implements PipeStore {
           run.workflowVersion,
           run.externalKey,
           run.retriedFromRunId,
+          run.scheduleId ?? null,
           run.entityKey,
           run.idempotencyHash ?? null,
           run.startStep,

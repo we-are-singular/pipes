@@ -11,6 +11,8 @@ export interface RunEngine {
     readonly workflowId: string
     readonly version: string
     readonly input: RunInput
+    /** Optional earliest claim timestamp; `new Date(0)` prioritizes scheduled runs ahead of queued work. */
+    readonly availableAt?: Date | null
   }): Promise<{ readonly id: string }>
   /** Cancel the engine run so no worker claims it. Resolves when it is already gone or finished. */
   cancelRun(runId: string): Promise<void>
@@ -26,7 +28,7 @@ export interface RunEngine {
 export function connectionEngine(connection: Pick<PipeConnection, "backend">): RunEngine {
   const backend = connection.backend
   return {
-    async createRun({ workflowId, version, input }) {
+    async createRun({ workflowId, version, input, availableAt = null }) {
       const run = await backend.createWorkflowRun({
         workflowName: workflowId,
         version,
@@ -37,7 +39,7 @@ export function connectionEngine(connection: Pick<PipeConnection, "backend">): R
         input: input as unknown as JsonValue,
         parentStepAttemptNamespaceId: null,
         parentStepAttemptId: null,
-        availableAt: null,
+        availableAt,
         deadlineAt: null,
       })
       return { id: run.id }

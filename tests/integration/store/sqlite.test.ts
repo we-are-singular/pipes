@@ -129,6 +129,7 @@ describe("SqlitePipeStore", () => {
       { version: 2 },
       { version: 3 },
       { version: 4 },
+      { version: 5 },
     ])
     inspector.close()
   })
@@ -238,6 +239,7 @@ describe("SqlitePipeStore", () => {
       { version: 2 },
       { version: 3 },
       { version: 4 },
+      { version: 5 },
     ])
     const runColumns = (inspector.prepare("PRAGMA table_info('pipes_runs')").all() as { name: string }[]).map(
       col => col.name
@@ -336,6 +338,7 @@ describe("SqlitePipeStore", () => {
       { version: 2 },
       { version: 3 },
       { version: 4 },
+      { version: 5 },
     ])
     expect(
       inspector.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?").get(UNIQUE_ACTIVE_KEY_INDEX)
@@ -447,6 +450,7 @@ describe("SqlitePipeStore", () => {
       { version: 2 },
       { version: 3 },
       { version: 4 },
+      { version: 5 },
     ])
     const runColumns = (inspector.prepare("PRAGMA table_info('pipes_runs')").all() as { name: string }[]).map(
       col => col.name

@@ -1,4 +1,5 @@
 import type { StandardSchemaV1 } from "@standard-schema/spec"
+import { CronExpressionParser } from "cron-parser"
 import type { RegisteredAppCtx, RegisteredWorkflowMeta } from "./context.js"
 import type {
   CanDirectiveDone,
@@ -8,6 +9,7 @@ import type {
   StepDirective,
 } from "./directives.js"
 import { PipeError } from "./errors.js"
+import { assertJsonSerializable, assertJsonValueSerializable, isPlainObject } from "./state.js"
 import {
   ID_RE,
   createStepDefinition,
@@ -44,6 +46,7 @@ import type {
   WorkflowGraphEdge,
   WorkflowGraphNode,
   WorkflowOverlap,
+  WorkflowScheduleInfo,
 } from "./types.js"
 
 export const DEFAULT_MAX_TRANSITIONS = 25
@@ -77,6 +80,78 @@ export interface WorkflowDefaults<TStepId extends string = string> {
   readonly onExhausted: ExhaustedPolicy<TStepId>
 }
 
+type IsAny<T> = 0 extends 1 & T ? true : false
+
+type ScheduleStateField<TStateIn> =
+  IsAny<TStateIn> extends true
+    ? // oxlint-disable-next-line typescript/no-explicit-any
+      { readonly state?: any }
+    : Record<string, never> extends TStateIn
+      ? { readonly state?: TStateIn }
+      : { readonly state: TStateIn }
+
+type ScheduleInputField<TInput> =
+  IsAny<TInput> extends true
+    ? // oxlint-disable-next-line typescript/no-explicit-any
+      { readonly input?: any }
+    : [TInput] extends [never]
+      ? { readonly input: never }
+      : [TInput] extends [void]
+        ? { readonly input?: undefined }
+        : undefined extends TInput
+          ? { readonly input?: Exclude<TInput, void> | undefined }
+          : { readonly input: TInput }
+
+type AllowsBareScheduleString<TStateIn, TInput> = (
+  IsAny<TStateIn> extends true ? true : Record<string, never> extends TStateIn ? true : false
+) extends true
+  ? IsAny<TInput> extends true
+    ? true
+    : [TInput] extends [never]
+      ? false
+      : [TInput] extends [void]
+        ? true
+        : undefined extends TInput
+          ? true
+          : false
+  : false
+
+/** Declarative cron schedule object accepted by `defineWorkflow({ schedule })`. */
+export type WorkflowScheduleConfig<
+  TStateIn = Record<string, unknown>,
+  TInput = unknown,
+> = ScheduleStateField<TStateIn> &
+  ScheduleInputField<TInput> & {
+    /** Optional per-workflow schedule name (namespaced as `<workflowId>:<id>` in OpenWorkflow). */
+    readonly id?: string
+    /** Standard 5-field or 6-field (seconds) cron expression without randomized `H` tokens. */
+    readonly cron: string
+    /** IANA timezone (default: `"UTC"`). */
+    readonly timezone?: string
+    /** Optional static `externalKey` passed to `trigger()` (disallowed when `workflow.key()` is defined). */
+    readonly externalKey?: string | null
+  }
+
+type WorkflowScheduleItem<TStateIn, TInput> =
+  AllowsBareScheduleString<TStateIn, TInput> extends true
+    ? string | WorkflowScheduleConfig<TStateIn, TInput>
+    : WorkflowScheduleConfig<TStateIn, TInput>
+
+/** Single cron schedule or readonly list accepted by `defineWorkflow({ schedule })`. */
+export type WorkflowScheduleInput<TStateIn = Record<string, unknown>, TInput = unknown> =
+  | WorkflowScheduleItem<TStateIn, TInput>
+  | readonly WorkflowScheduleItem<TStateIn, TInput>[]
+
+/** Normalized schedule entry stored on `WorkflowDefinition.schedules`. */
+export interface WorkflowScheduleEntry {
+  readonly id: string
+  readonly cron: string
+  readonly timezone: string
+  readonly state?: Record<string, unknown>
+  readonly input?: unknown
+  readonly externalKey: string | null
+}
+
 /** Executable workflow definition registered on `PipeServer`, `PipeApi`, and `PipeClient`. */
 export interface WorkflowDefinition<
   TStateOut extends object = Record<string, unknown>,
@@ -107,6 +182,8 @@ export interface WorkflowDefinition<
   readonly key?: (args: { readonly input: TInputOut; readonly state: DeepReadonly<TStateOut> }) => string | null
   /** Overlap policy for concurrent runs sharing `(namespaceId, workflowId, externalKey)`. */
   readonly overlap: WorkflowOverlap
+  /** Normalized declarative cron schedules registered when this workflow runs on `PipeServer`. */
+  readonly schedules: readonly WorkflowScheduleEntry[]
   readonly signals?: TSignals
   readonly defaults: WorkflowDefaults<TStepIds[number]>
   readonly meta?: RegisteredWorkflowMeta
@@ -509,9 +586,12 @@ type ValidateWorkflowState<TStateOut extends object> = 0 extends 1 & NoInfer<TSt
     ? unknown
     : Readonly<Record<"Workflow state must be a plain JSON object, not an array", never>>
 
-/** Structural carrier capturing `steps[0]`'s validated input type while preserving tuple inference and empty-array checks. */
-type EntryStepInputCarrier<TInputOut> = readonly [
-  { readonly [PIPE_STEP_INPUT_BRAND]?: readonly [TInputOut] }?,
+/** Structural carrier capturing `steps[0]`'s validated and raw input types while preserving tuple inference and empty-array checks. */
+type EntryStepInputCarrier<TInputOut, TRawInput = unknown> = readonly [
+  {
+    readonly [PIPE_STEP_INPUT_BRAND]?: readonly [TInputOut]
+    readonly [PIPE_STEP_RAW_INPUT_BRAND]?: readonly [TRawInput]
+  }?,
   ...unknown[],
 ]
 
@@ -531,6 +611,7 @@ export interface WorkflowOptions<
   TDefaultExhaustedGoto extends string = never,
   TInlineSteps extends readonly AnyStepDefinition[] = TSteps,
   TKeyInput = InferStepsWorkflowInputOutput<NoInfer<TSteps>>,
+  TScheduleRawInput = InferStepsWorkflowInput<NoInfer<TSteps>>,
 > {
   readonly id: TId
   /** Workflow schema/logic version passed to OpenWorkflow (default: `"1"`). */
@@ -544,7 +625,7 @@ export interface WorkflowOptions<
     | TSteps
     | ((
         helpers: WorkflowInlineHelpers<NoInfer<TStateOut>, RegisteredAppCtx, NoInfer<TSignals>>
-      ) => TInlineSteps & EntryStepInputCarrier<TKeyInput>)
+      ) => TInlineSteps & EntryStepInputCarrier<TKeyInput, TScheduleRawInput>)
   /** Hard safety cap on total transitions across one run (default: `25`). */
   readonly maxTransitions?: number
   /**
@@ -562,6 +643,16 @@ export interface WorkflowOptions<
    * Defaults to `"reject"` when `key` is defined, or `"allow"` when `key` is omitted.
    */
   readonly overlap?: WorkflowOverlap
+  /**
+   * Optional declarative cron schedule(s) executed by `PipeServer` via OpenWorkflow's schedule engine.
+   * Bare cron strings compile only when both `state` and `steps[0].input` are optional.
+   */
+  readonly schedule?: WorkflowScheduleInput<
+    NoInfer<TStateIn>,
+    IsUninferredFlatSteps<NoInfer<TSteps>> extends true
+      ? NoInfer<TScheduleRawInput>
+      : InferStepsWorkflowInput<NoInfer<TSteps>>
+  >
   /** Declarative signal payload schemas keyed by signal name, validated deterministically on any worker node. */
   readonly signals?: TSignals
   readonly defaults?: Partial<WorkflowDefaults<TDefaultExhaustedGoto>>
@@ -569,9 +660,142 @@ export interface WorkflowOptions<
 }
 
 const VALID_OVERLAPS: ReadonlySet<string> = new Set<WorkflowOverlap>(["reject", "queue", "allow"])
+const RANDOMIZED_CRON_TOKEN_RE = /\bH\b/i
 
 function defError(message: string): PipeError {
   return new PipeError(message, { code: "definition_error" })
+}
+
+/** Validate cron syntax, IANA timezone, and future occurrence eagerly using `cron-parser` (matching OpenWorkflow). */
+function parseScheduleTiming(
+  cron: unknown,
+  timezone: unknown,
+  owner: string
+): { readonly cron: string; readonly timezone: string } {
+  if (typeof cron !== "string") {
+    throw defError(`${owner} cron must be a 5-field or 6-field cron expression string.`)
+  }
+  const trimmed = cron.trim()
+  const fields = trimmed === "" ? [] : trimmed.split(/\s+/)
+  // OpenWorkflow rejects 7-field crons and Jenkins-style randomized `H` tokens that `cron-parser` accepts.
+  if ((fields.length !== 5 && fields.length !== 6) || RANDOMIZED_CRON_TOKEN_RE.test(trimmed)) {
+    throw defError(`${owner} cron "${cron}" must have 5 or 6 fields without randomized "H" tokens.`)
+  }
+  if (typeof timezone !== "string" || timezone.trim() === "") {
+    throw defError(`${owner} timezone must be a non-empty IANA timezone string.`)
+  }
+  let resolvedTimezone: string
+  try {
+    resolvedTimezone = new Intl.DateTimeFormat("en-US", { timeZone: timezone }).resolvedOptions().timeZone
+  } catch {
+    throw defError(`${owner} timezone "${timezone}" is not a valid IANA timezone.`)
+  }
+  try {
+    // Reject syntax errors (e.g. "99 99 * * *") and impossible dates (e.g. Feb 31) at definition time.
+    CronExpressionParser.parse(trimmed, { tz: resolvedTimezone }).next()
+  } catch (error) {
+    throw defError(`${owner} has invalid cron "${cron}": ${(error as Error).message}`)
+  }
+  return { cron: trimmed, timezone: resolvedTimezone }
+}
+
+/** Normalize and statically validate `defineWorkflow({ schedule })` entries before any server boots. */
+function normalizeSchedules(
+  workflowId: string,
+  rawSchedule: unknown,
+  hasKeyFn: boolean
+): readonly WorkflowScheduleEntry[] {
+  if (rawSchedule === undefined) return []
+  const rawItems: readonly unknown[] = Array.isArray(rawSchedule) ? rawSchedule : [rawSchedule]
+  if (rawItems.length === 0) return []
+
+  const entries: WorkflowScheduleEntry[] = []
+  const seenIds = new Set<string>()
+
+  for (let index = 0; index < rawItems.length; index += 1) {
+    const raw = rawItems[index]
+    const owner = `Workflow "${workflowId}" schedule[${index}]`
+
+    if (typeof raw === "string") {
+      const id = rawItems.length === 1 ? workflowId : `${workflowId}:${index}`
+      if (seenIds.has(id)) throw defError(`Workflow "${workflowId}" has duplicate schedule id "${id}".`)
+      seenIds.add(id)
+      const timing = parseScheduleTiming(raw, "UTC", owner)
+      entries.push({
+        id,
+        cron: timing.cron,
+        timezone: timing.timezone,
+        externalKey: null,
+      })
+      continue
+    }
+
+    if (!isPlainObject(raw)) {
+      throw defError(`${owner} must be a cron string or schedule object.`)
+    }
+
+    let id: string
+    if (raw.id !== undefined) {
+      if (typeof raw.id !== "string" || !ID_RE.test(raw.id)) {
+        throw defError(`${owner} has invalid id ${JSON.stringify(raw.id)}.`)
+      }
+      // Namespace explicit IDs per workflow so two workflows declaring `id: "daily"` never collide in OpenWorkflow.
+      id = `${workflowId}:${raw.id}`
+    } else {
+      id = rawItems.length === 1 ? workflowId : `${workflowId}:${index}`
+    }
+    if (seenIds.has(id)) throw defError(`Workflow "${workflowId}" has duplicate schedule id "${id}".`)
+    seenIds.add(id)
+
+    const timing = parseScheduleTiming(raw.cron, raw.timezone ?? "UTC", owner)
+    const cron = timing.cron
+    const timezone = timing.timezone
+
+    let state: Record<string, unknown> | undefined
+    if (raw.state !== undefined) {
+      if (!isPlainObject(raw.state)) {
+        throw defError(`${owner} state must be a plain JSON object.`)
+      }
+      try {
+        state = assertJsonSerializable(raw.state, "$.state")
+      } catch (error) {
+        throw defError(`${owner} state is not JSON-serializable: ${(error as Error).message}`)
+      }
+    }
+
+    let input: unknown
+    if (raw.input !== undefined) {
+      try {
+        input = assertJsonValueSerializable(raw.input, "$.input")
+      } catch (error) {
+        throw defError(`${owner} input is not JSON-serializable: ${(error as Error).message}`)
+      }
+    }
+
+    let externalKey: string | null = null
+    if (raw.externalKey !== undefined && raw.externalKey !== null) {
+      if (hasKeyFn) {
+        throw defError(
+          `${owner} cannot specify externalKey because workflow "${workflowId}" defines a declarative key() function.`
+        )
+      }
+      if (typeof raw.externalKey !== "string" || raw.externalKey.trim() === "") {
+        throw defError(`${owner} externalKey must be a non-empty string or null.`)
+      }
+      externalKey = raw.externalKey
+    }
+
+    entries.push({
+      id,
+      cron,
+      timezone,
+      ...(state !== undefined ? { state } : {}),
+      ...(input !== undefined ? { input } : {}),
+      externalKey,
+    })
+  }
+
+  return entries
 }
 
 function validateExhaustedPolicy(
@@ -595,6 +819,7 @@ function buildWorkflowGraph(
     readonly maxTransitions: number
     readonly overlap: WorkflowOverlap
     readonly steps: readonly string[]
+    readonly schedules: readonly WorkflowScheduleEntry[]
     readonly meta?: RegisteredWorkflowMeta
   },
   stepMap: Readonly<Record<string, StepBaseConfig<string>>>
@@ -623,6 +848,9 @@ function buildWorkflowGraph(
     }
   }
 
+  const schedules: readonly WorkflowScheduleInfo[] | undefined =
+    spec.schedules.length > 0 ? spec.schedules.map(({ id, cron, timezone }) => ({ id, cron, timezone })) : undefined
+
   return {
     id: spec.id,
     version: spec.version,
@@ -630,6 +858,7 @@ function buildWorkflowGraph(
     overlap: spec.overlap,
     steps,
     edges,
+    ...(schedules ? { schedules } : {}),
     ...(spec.meta ? { meta: spec.meta } : {}),
   }
 }
@@ -644,6 +873,7 @@ export function defineWorkflow<
   const TId extends string = string,
   TSignals extends SignalSchemas | undefined = undefined,
   TKeyInput = unknown,
+  TScheduleRawInput = unknown,
   const TFlatSteps extends readonly AnyStepDefinition[] = readonly AnyStepDefinition[],
   const TInlineSteps extends readonly AnyStepDefinition[] = readonly AnyStepDefinition[],
   const TDefaultExhaustedGoto extends string = never,
@@ -656,7 +886,8 @@ export function defineWorkflow<
     TFlatSteps,
     TDefaultExhaustedGoto,
     TInlineSteps,
-    TKeyInput
+    TKeyInput,
+    TScheduleRawInput
   > &
     ValidateWorkflowState<TStateOut> &
     ValidateNonEmptySteps<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>> &
@@ -734,6 +965,7 @@ export function defineWorkflow<
     )
   }
   const overlap = rawOverlap as WorkflowOverlap
+  const schedules = normalizeSchedules(options.id, options.schedule, options.key !== undefined)
 
   const defaults: WorkflowDefaults<StepIdsOfTuple<TResolvedSteps>[number]> = {
     maxAttempts: options.defaults?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
@@ -783,12 +1015,13 @@ export function defineWorkflow<
         }
       : {}),
     overlap,
+    schedules,
     ...(options.signals !== undefined ? { signals: { ...options.signals } } : {}),
     defaults,
     ...(options.meta ? { meta: { ...options.meta } } : {}),
     toGraph: () =>
       buildWorkflowGraph(
-        { id: options.id, version, maxTransitions, overlap, steps: stepIds, meta: options.meta },
+        { id: options.id, version, maxTransitions, overlap, steps: stepIds, schedules, meta: options.meta },
         stepMap
       ),
   }

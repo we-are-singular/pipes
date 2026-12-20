@@ -119,6 +119,8 @@ export interface PipeRun<
   readonly workflowVersion: string
   readonly externalKey: string | null
   readonly retriedFromRunId: string | null
+  /** OpenWorkflow schedule ID when triggered by a cron schedule, or `null` for manual/retried runs. */
+  readonly scheduleId: string | null
   readonly status: RunStatus
   readonly currentStep: TStepId | null
   readonly state: DeepReadonly<TState>
@@ -274,6 +276,13 @@ export interface WorkflowGraphEdge {
   readonly kind: "next" | "exhausted"
 }
 
+/** Read-only schedule metadata exposed on `WorkflowGraph` (never carries `input` or `state` payloads). */
+export interface WorkflowScheduleInfo {
+  readonly id: string
+  readonly cron: string
+  readonly timezone: string
+}
+
 export interface WorkflowGraph {
   readonly id: string
   readonly version: string
@@ -281,6 +290,7 @@ export interface WorkflowGraph {
   readonly overlap: WorkflowOverlap
   readonly steps: readonly WorkflowGraphNode[]
   readonly edges: readonly WorkflowGraphEdge[]
+  readonly schedules?: readonly WorkflowScheduleInfo[]
   readonly meta?: RegisteredWorkflowMeta
 }
 

@@ -13,6 +13,16 @@ import { SqlitePipeStore } from "../stores/sqlite.js"
 const POOL_END_TIMEOUT_SECONDS = 5
 /** Nothing is waited for on a pool whose open failed: whatever is queued there is abandoned. */
 const FAILED_OPEN_END_TIMEOUT_SECONDS = 0
+/** Tiny pool cap for the hidden OpenWorkflow schedule dispatcher (poll + enqueue + trigger closure). */
+const SCHEDULE_POOL_MAX_CONNECTIONS = 2
+
+/**
+ * Internal OpenWorkflow namespace isolating cron schedule metadata and trigger closures from user runs.
+ * Guaranteed collision-free because user-configured namespaces disallow `:`.
+ */
+export function scheduleNamespace(namespace: string): string {
+  return `${namespace}:__schedules`
+}
 
 export interface PipeConnectionOptions {
   readonly logger: LoggerClass
@@ -42,6 +52,70 @@ export async function openPipeConnection(
 ): Promise<PipeConnection> {
   const channel = controlChannel(config.kind === "postgres" ? config.schema : "", config.namespace)
   return config.kind === "sqlite" ? openSqlite(config, channel) : openPostgres(config, options, channel)
+}
+
+/** Owned OpenWorkflow schedule backend handle with bounded resource teardown. */
+export interface ScheduleConnection {
+  readonly backend: Backend
+  close(): Promise<void>
+}
+
+/**
+ * Open an isolated OpenWorkflow backend scoped to `<namespace>:__schedules` for cron metadata and trigger
+ * closures. Reuses the already-migrated OpenWorkflow tables on file SQLite and PostgreSQL so scheduled
+ * ticks never wait behind queued user runs in the main namespace.
+ */
+export async function openScheduleBackend(
+  config: ResolvedDatabaseConfig,
+  options: PipeConnectionOptions
+): Promise<ScheduleConnection> {
+  const namespaceId = scheduleNamespace(config.namespace)
+  if (config.kind === "sqlite") {
+    try {
+      const backend = BackendSqlite.connect(config.path, {
+        namespaceId,
+        // `:memory:` opens a private in-memory database solely for OpenWorkflow's schedule loop; file SQLite
+        // shares the main database file which was already migrated by `openPipeConnection`.
+        runMigrations: config.path === ":memory:",
+      })
+      return {
+        backend,
+        close: () => backend.stop(),
+      }
+    } catch (error) {
+      throw new PipeError(`Failed to open SQLite schedule backend at "${config.path}".`, {
+        code: "database_unavailable",
+        cause: error,
+      })
+    }
+  }
+
+  const [{ BackendPostgres }, { default: postgres }] = await Promise.all([
+    import("openworkflow/postgres"),
+    import("postgres"),
+  ])
+  let pool: ReturnType<typeof postgres> | undefined
+  try {
+    const ownedPool = postgres(config.url, {
+      max: SCHEDULE_POOL_MAX_CONNECTIONS,
+      // OpenWorkflow's PostgreSQL backend expects camelCased columns from postgres.js.
+      transform: { column: { from: postgres.toCamel } },
+      onnotice: (notice: Notice) => options.logger.debug("Postgres schedule notice", { notice: notice.message }),
+    })
+    pool = ownedPool
+    const backend = BackendPostgres.fromPool(ownedPool, { namespaceId, schema: config.schema })
+    return {
+      backend,
+      // Close the caller-owned pool directly with a bounded timeout instead of relying on `fromPool().stop()`.
+      close: () => ownedPool.end({ timeout: POOL_END_TIMEOUT_SECONDS }),
+    }
+  } catch (error) {
+    await pool?.end({ timeout: FAILED_OPEN_END_TIMEOUT_SECONDS }).catch(() => {})
+    throw new PipeError(`Failed to open PostgreSQL schedule backend for schema "${config.schema}".`, {
+      code: "database_unavailable",
+      cause: error,
+    })
+  }
 }
 
 async function openSqlite(
