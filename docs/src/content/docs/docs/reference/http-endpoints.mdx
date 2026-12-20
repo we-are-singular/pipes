@@ -199,6 +199,7 @@ curl -s "http://127.0.0.1:3000/v1/runs?workflowId=support-triage&status=complete
       "workflowVersion": "1",
       "externalKey": "ticket:t-1",
       "retriedFromRunId": null,
+      "scheduleId": null,
       "status": "completed",
       "currentStep": "send",
       "state": { "ticketId": "t-1", "priority": "high", "sentMessageId": "msg_99" },
@@ -225,6 +226,7 @@ curl -s "http://127.0.0.1:3000/v1/runs?workflowId=support-triage&status=complete
   - `status` ([`RunStatus`](/docs/reference/runs/#piperun)) — one of `pending`, `running`, `waiting`, `sleeping`, `completed`, `failed`, `canceled`.
   - `step` (`string`) — filter by `currentStep`.
   - `externalKey` (`string`) — exact match on business correlation key.
+  - `scheduleId` (`string`) — exact match on normalized cron schedule ID (for example `usage-digest:daily`).
   - `limit` (`1`–`200`, default `50`) — page size.
   - `cursor` — opaque base64url token from a previous response's `pagination.next`.
 - **Status:** `200`, `400` ([`invalid_request`](/docs/reference/errors/#http-and-request-guard-errors), [`invalid_cursor`](/docs/reference/errors/#http-and-request-guard-errors)).
@@ -247,6 +249,7 @@ curl -s http://127.0.0.1:3000/v1/runs/run_01JXYZ \
     "workflowVersion": "1",
     "externalKey": "ticket:t-1",
     "retriedFromRunId": null,
+    "scheduleId": null,
     "status": "completed",
     "currentStep": "send",
     "state": { "ticketId": "t-1", "priority": "high", "sentMessageId": "msg_99" },

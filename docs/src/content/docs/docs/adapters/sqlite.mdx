@@ -48,7 +48,7 @@ Omitting `database` or passing `":memory:"` / `{ sqlite: ":memory:" }` starts an
 Passing a file path opens SQLite in **WAL (Write-Ahead Logging)** mode with a **5-second `busy_timeout`** and serialized immediate writes.
 
 - **Create parent directories first:** `node:sqlite` does not auto-create missing folders. Passing `.pipes/pipes.db` when `.pipes/` does not exist fails startup with [`PipeError`](/docs/reference/errors/) `database_unavailable` (`SQLITE_CANTOPEN`). Either store the file in an existing folder (such as `./pipes.db`) or call `mkdirSync(".pipes", { recursive: true })` before `server.start()`.
-- **Migrations run automatically (immutable `v1`–`v4`):** Pipes initializes and migrates the engine and `pipes_*` schema automatically on open, including migration `v3` (`003_inputs_outputs_and_outcome`) and migration `v4` (`004_workflow_unique_key`, adding `pipes_runs.unique_key` and partial unique index `pipes_runs_unique_active_key_idx`). Shipped versions `v1`–`v4` are immutable and SHA-256 locked (see [Database & migrations](/docs/deploying/database/)).
+- **Migrations run automatically (immutable `v1`–`v5`):** Pipes initializes and migrates the engine and `pipes_*` schema automatically on open, including migration `v3` (`003_inputs_outputs_and_outcome`), migration `v4` (`004_workflow_unique_key`, adding `pipes_runs.unique_key` and partial unique index `pipes_runs_unique_active_key_idx`), and migration `v5` (`005_run_schedule_id`, adding `pipes_runs.schedule_id` and `pipes_runs_schedule_created_idx`). Shipped versions `v1`–`v5` are immutable and SHA-256 locked (see [Database & migrations](/docs/deploying/database/)).
 
 ## Configuration options and validation
 

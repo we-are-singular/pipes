@@ -126,7 +126,7 @@ Public APIs, dependency injection, strict `run` + `pipe` steps, six branded dire
 </div>
 
 <Aside type="note" title="Looking for database operations?">
-  Table inventory (`pipes_*` and [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)), PostgreSQL role privileges, `runMigrations`, immutable migrations `v1`–`v4`, and active-key uniqueness index safety live under [Database & migrations](/docs/deploying/database/).
+  Table inventory (`pipes_*` and [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)), PostgreSQL role privileges, `runMigrations`, immutable migrations `v1`–`v5`, and active-key uniqueness index safety live under [Database & migrations](/docs/deploying/database/).
 </Aside>
 
 ## Package exports map
@@ -151,7 +151,7 @@ Every runtime export from `@we-are-singular/pipes` and its companion types, grou
 | Page | Runtime exports | Main types |
 | --- | --- | --- |
 | [Context](/docs/reference/context/) | `defineContext` | `PipeRegister`, `RegisteredAppCtx`, `RegisteredWorkflowMeta`, `RegisteredStepMeta`, `InferContext`, `PipeContextDefinition`, `PipeContextInput`, `PipeCtxFactory`, `PipeCtxInfo` |
-| [Workflows](/docs/reference/workflows/) | `defineWorkflow`, `DEFAULT_MAX_ATTEMPTS`, `DEFAULT_MAX_VISITS`, `DEFAULT_MAX_TRANSITIONS`, `DEFAULT_WAIT_TIMEOUT_MS` | `WorkflowDefinition`, `AnyWorkflowDefinition`, `WorkflowOptions`, `WorkflowOverlap`, `WorkflowDefaults`, `WorkflowInlineHelpers`, `WorkflowInlineStep`, `WorkflowGraph`, `WorkflowGraphNode`, `WorkflowGraphEdge`, `SignalSchemas`, `WorkflowInputOf`, `WorkflowOutputOf`, `WorkflowStepInputOf`, `InferWorkflowInput`, `InferWorkflowOutput` |
+| [Workflows](/docs/reference/workflows/) | `defineWorkflow`, `DEFAULT_MAX_ATTEMPTS`, `DEFAULT_MAX_VISITS`, `DEFAULT_MAX_TRANSITIONS`, `DEFAULT_WAIT_TIMEOUT_MS` | `WorkflowDefinition`, `AnyWorkflowDefinition`, `WorkflowOptions`, `WorkflowOverlap`, `WorkflowDefaults`, `WorkflowScheduleInput`, `WorkflowScheduleConfig`, `WorkflowScheduleEntry`, `WorkflowScheduleInfo`, `WorkflowInlineHelpers`, `WorkflowInlineStep`, `WorkflowGraph`, `WorkflowGraphNode`, `WorkflowGraphEdge`, `SignalSchemas`, `WorkflowInputOf`, `WorkflowOutputOf`, `WorkflowStepInputOf`, `InferWorkflowInput`, `InferWorkflowOutput` |
 | [Steps](/docs/reference/steps/) | `defineStep`, `DEFAULT_STEP_RETRY_POLICY` | `StepDefinition`, `AnyStepDefinition`, `BoundStateStep`, `StepBaseConfig`, `RunStepConfig`, `SchemaRunStepConfig`, `PipeOnlyStepConfig`, `StepRunContext`, `StepPipeContext`, `StepPipeSignalFields`, `StepExecutionPhase`, `StepHistory`, `StepHistoryEntry`, `StepRef`, `StepRetryPolicy`, `StepMetrics`, `RunMetrics`, `StepSpan` |
 | [Directives](/docs/reference/directives/) | `isPipeDirective` | `StepHelpers`, `StepDirective`, `StepDirectiveKind`, `NextDirective`, `GotoDirective`, `RetryDirective`, `WaitDirective`, `DoneDirective`, `FailDirective`, `StatePatch`, `SliceStatePatch`, `ExhaustedPolicy`, `WaitTimeoutPolicy` |
 | [Errors](/docs/reference/errors/) | `PipeError`, `NonRetriableError`, `isNonRetriableError` | `PipeError`, `NonRetriableError`, `PipeErrorCode` |
@@ -180,6 +180,7 @@ Core runtime dependencies install automatically with `@we-are-singular/pipes`:
 | --- | --- |
 | `@standard-schema/spec` | Standard Schema v1 contract for workflow state, step input/output, and signal validation. |
 | `@we-are-singular/logger` | Structured logger with `errorMode: "safe"` default and per-step immutable child loggers. |
+| `cron-parser` | Eager cron expression and next-occurrence validation inside `defineWorkflow({ schedule })` (shared with OpenWorkflow). |
 | `hono` | Web Standard router powering `PipeApi` and `@we-are-singular/pipes/http/hono`. |
 | `hookable` | Typed lifecycle hook registry (`PipeServer.hooks`). |
 | `immer` | Immutable state freezing and RFC-6902 patch recording. |

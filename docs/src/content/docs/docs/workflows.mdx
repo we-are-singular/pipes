@@ -240,7 +240,7 @@ Key rules:
 
 ## Static graph inspection (`toGraph()`)
 
-Every `WorkflowDefinition` exposes `toGraph()`, returning a serializable [`WorkflowGraph`](/docs/reference/workflows/) (`id`, `version`, `overlap`, `maxTransitions`, `steps`, `edges`, and typed `meta` / `steps[].meta`). [`GET /v1/workflows` and `GET /v1/workflows/:workflowId`](/docs/reference/http-endpoints/) serve this graph directly.
+Every `WorkflowDefinition` exposes `toGraph()`, returning a serializable [`WorkflowGraph`](/docs/reference/workflows/) (`id`, `version`, `overlap`, `maxTransitions`, `steps`, `edges`, optional `schedules`, and typed `meta` / `steps[].meta`). [`GET /v1/workflows` and `GET /v1/workflows/:workflowId`](/docs/reference/http-endpoints/) serve this graph directly.
 
 <Aside type="tip" title="Zero-import remote client typing">
   Remote web apps and API gateways do not need to import `WorkflowDefinition` modules at runtime. Export `export type WorkerServer = typeof server` from your worker module and pass it to `PipeClient.http<WorkerServer>({ baseUrl, token })`. See [Recommended project layout](/docs/project-layout/).
@@ -261,5 +261,10 @@ Every `WorkflowDefinition` exposes `toGraph()`, returning a serializable [`Workf
     title="Workflows reference"
     href="/docs/reference/workflows/"
     description="Complete API signatures for defineWorkflow, WorkflowDefinition, InferWorkflowInput/Output, and default constants."
+  />
+  <LinkCard
+    title="Scheduling"
+    href="/docs/scheduling/"
+    description="Declare recurring cron schedules on defineWorkflow() with typed payloads, front-of-queue priority, and overlap protection."
   />
 </CardGrid>

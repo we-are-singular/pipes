@@ -1,6 +1,6 @@
 ---
 title: Database & migrations
-description: Provision and operate SQLite or PostgreSQL for Pipes—table inventory, advisory-locked immutable v1–v4 migrations, role privileges, connection budgeting, PgBouncer, retention, and active-key uniqueness.
+description: Provision and operate SQLite or PostgreSQL for Pipes—table inventory, advisory-locked immutable v1–v5 migrations, role privileges, connection budgeting, PgBouncer, retention, and active-key uniqueness.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
@@ -17,7 +17,7 @@ Pipes manages five `pipes_*` tables plus `pipes_migrations`. The underlying **[O
 
 | Table | Owner | Operational role |
 | --- | --- | --- |
-| `pipes_runs` | Pipes | Queryable projection of every run (status, current step, validated JSON state, immutable primer `input`, final `output` when completed, `external_key`, `unique_key` for `overlap: "reject"`, waiting snapshot, error, rolled-up metrics, timestamps, idempotency metadata). |
+| `pipes_runs` | Pipes | Queryable projection of every run (status, current step, validated JSON state, immutable primer `input`, final `output` when completed, `external_key`, `unique_key` for `overlap: "reject"`, `schedule_id` for cron-triggered runs, waiting snapshot, error, rolled-up metrics, timestamps, idempotency metadata). |
 | `pipes_step_attempts` | Pipes | Per-attempt execution ledger recording clean user `input` and `output` (for UIs and backoffices), internal crash-adoption `outcome`, retry counters, status, directive, metrics, and error diagnostics. |
 | `pipes_transitions` | Pipes | Append-only audit log of every state transition and RFC-6902 Immer patch applied to a run. |
 | `pipes_signal_buffer` | Pipes | Durable FIFO queue holding early or unconsumed signals until a parked run consumes them or they expire. |
@@ -38,7 +38,7 @@ Pipes manages five `pipes_*` tables plus `pipes_migrations`. The underlying **[O
 ## Migrations and `runMigrations` behavior
 
 - **`pipes_*` migrations auto-run safely on every open:** `PipeServer.start()`, `PipeClient.open()`, and `PipeApi.open()` check `pipes_migrations` automatically. On PostgreSQL, migrations acquire `pg_advisory_xact_lock` before any DDL so concurrent replicas never race on `CREATE SCHEMA` or `CREATE TABLE`. On SQLite, migrations run inside an immediate transaction. Steady-state startups perform only a lightweight read check.
-- **Schema version immutability (`v1`–`v4`):** Shipped migrations `v1`, `v2`, `v3` (`003_inputs_outputs_and_outcome`, adding `pipes_runs.input`, `pipes_runs.output`, `pipes_step_attempts.input`, and `pipes_step_attempts.outcome`), and `v4` (`004_workflow_unique_key`, adding `pipes_runs.unique_key` and partial unique index `pipes_runs_unique_active_key_idx`) in `pipesMigrations()` are immutable and locked by SHA-256 digests in `tests/unit/runtime/schema.test.ts`. Applied version numbers in `pipes_migrations` are never rewritten; upgrades only append new versions.
+- **Schema version immutability (`v1`–`v5`):** Shipped migrations `v1`, `v2`, `v3` (`003_inputs_outputs_and_outcome`, adding `pipes_runs.input`, `pipes_runs.output`, `pipes_step_attempts.input`, and `pipes_step_attempts.outcome`), `v4` (`004_workflow_unique_key`, adding `pipes_runs.unique_key` and partial unique index `pipes_runs_unique_active_key_idx`), and `v5` (`005_run_schedule_id`, adding `pipes_runs.schedule_id` and partial index `pipes_runs_schedule_created_idx`) in `pipesMigrations()` are immutable and locked by SHA-256 digests in `tests/unit/runtime/schema.test.ts`. Applied version numbers in `pipes_migrations` are never rewritten; upgrades only append new versions.
 - **What `DatabaseConfig.runMigrations: false` controls:** Setting `runMigrations: false` skips **[OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s** DDL migrations on startup (useful when a dedicated deploy job initializes OpenWorkflow tables ahead of application pods). It does **not** skip Pipes' `pipes_*` migration check.
 
 ### Separate migrator job vs application boot
@@ -69,14 +69,14 @@ Application pods can then connect with `runMigrations: false`.
 Grant the role used by [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`PipeClient.open()`](/docs/reference/pipe-client/):
 
 - **Schema creation (first boot or auto-migration):** If Pipes creates the configured schema (default `"pipes"`), the role needs `CREATE` on the database. In hardened environments, pre-create the schema as a DBA and grant `USAGE, CREATE` on that schema so Pipes can create tables and indexes without database-level `CREATE`.
-- **Tables and indexes (DDL):** `CREATE` on the target schema to apply migrations (`v1`–`v4`).
+- **Tables and indexes (DDL):** `CREATE` on the target schema to apply migrations (`v1`–`v5`).
 - **Steady-state operations (DML):** `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on all `pipes_*` and [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) tables in the target schema.
 - **Advisory locks:** Permission to execute `pg_advisory_xact_lock(...)` (enabled by default for standard PostgreSQL roles) to serialize concurrent migrations, signal claims, and `overlap: "queue"` entity locks across pods.
 - **Real-time cancel notifications (`LISTEN`/`NOTIFY`):** `LISTEN` and `NOTIFY` permissions when `listen: true` (default).
 
 ## Connection budgeting and PgBouncer
 
-On SQLite, `PipeServer` opens a single embedded connection. On **PostgreSQL**, each `PipeServer` opens **up to 3 separate pools/connections**:
+On SQLite, `PipeServer` opens a single embedded connection (plus a second handle on the same file when scheduled workflows are registered). On **PostgreSQL**, each `PipeServer` opens **up to 3 separate pools/connections** (plus a tiny `max: 2` schedule pool only when workflows declare `schedule`):
 
 1. **[OpenWorkflow](https://github.com/openworkflowdev/openworkflow) engine pool:** Claims runs, extends leases, and writes memoized step outcomes.
 2. **Pipes store pool:** Serves `pipes_*` reads and writes, sized by `database.maxConnections` (default `10`, valid `1`–`1000`).

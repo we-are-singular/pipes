@@ -24,7 +24,7 @@ See [Topologies & scaling](/docs/deploying/topologies/) for cross-node entity lo
 Verify every item below before serving live traffic:
 
 - **Fail-closed HTTP authentication:** Configure `auth` on [`PipeApi`](/docs/reference/pipe-api/) (bearer token, header, or custom verifier) and terminate TLS at your ingress or reverse proxy. Never deploy `allowUnauthenticated: true` outside local development. See [HTTP API](/docs/http-api/).
-- **Database provisioning, backups, and migrations:** Use [PostgreSQL](/docs/adapters/postgresql/) for multi-node deployments, size connection limits for up to 3 connections/pools per `PipeServer`, configure `listenUrl` or `listen: false` behind PgBouncer transaction pooling, enable automated database backups, and choose between automatic startup migrations or a deploy-time migration job. Plan archival for terminal runs because Pipes does not auto-prune. See [Database & migrations](/docs/deploying/database/).
+- **Database provisioning, backups, and migrations:** Use [PostgreSQL](/docs/adapters/postgresql/) for multi-node deployments, size connection limits for up to 3 connections/pools per `PipeServer` (plus a `max: 2` schedule pool when workflows declare `schedule`), configure `listenUrl` or `listen: false` behind PgBouncer transaction pooling, enable automated database backups, and choose between automatic startup migrations or a deploy-time migration job. Plan archival for terminal runs because Pipes does not auto-prune. See [Database & migrations](/docs/deploying/database/).
 - **Health and readiness probes:** Point orchestrator liveness checks at auth-exempt [`GET /v1/health`](/docs/reference/http-endpoints/) and readiness checks at auth-exempt `GET /v1/ready` (which verifies database connectivity and reports active runs). See [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/).
 - **Graceful shutdown headroom:** Keep `worker.shutdownMs` (default `30_000ms`) below your container `terminationGracePeriodSeconds` so in-flight steps yield, database pools close, and the 5-second logger flush completes before `SIGKILL`. Use `handleSignals: true` only on dedicated worker processes; keep `handleSignals: false` when embedded inside a host web server. See [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/).
 - **Safe rolling deploys:** Keep persisted state schemas backwards-compatible (optional fields or `.default(...)`), preserve step IDs and signal names until parked runs drain, and tag releases with `workflow.version`. For breaking changes alongside long-lived waits, deploy a new `workflow.id`. See [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/).
@@ -50,7 +50,7 @@ Verify every item below before serving live traffic:
   <LinkCard
     title="Database & migrations"
     href="/docs/deploying/database/"
-    description="pipes_* and OpenWorkflow tables, advisory-locked immutable v1–v4 migrations, PostgreSQL privileges, PgBouncer, retention, and active-key uniqueness."
+    description="pipes_* and OpenWorkflow tables, advisory-locked immutable v1–v5 migrations, PostgreSQL privileges, PgBouncer, retention, and active-key uniqueness."
   />
   <LinkCard
     title="Telemetry & metrics"

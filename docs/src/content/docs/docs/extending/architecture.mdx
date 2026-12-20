@@ -101,7 +101,7 @@ Alongside [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s own 
 
 | Table | Primary key | Role |
 | --- | --- | --- |
-| `pipes_runs` | `(namespace_id, run_id)` | Queryable projection of each run (`status`, `current_step`, `state`, primer `input`, final `output`, `external_key`, `unique_key`, `waiting`, `error`, `metrics`, `step_visits`, `total_transitions`, `transition_seq`, timestamps). Supports idempotent trigger deduplication (`pipes_runs_idempotency_idx`) and per-workflow `overlap: "reject"` enforcement via the partial unique index `pipes_runs_unique_active_key_idx` on `(namespace_id, workflow_id, unique_key) WHERE unique_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')`. |
+| `pipes_runs` | `(namespace_id, run_id)` | Queryable projection of each run (`status`, `current_step`, `state`, primer `input`, final `output`, `external_key`, `unique_key`, `schedule_id`, `waiting`, `error`, `metrics`, `step_visits`, `total_transitions`, `transition_seq`, timestamps). Supports idempotent trigger deduplication (`pipes_runs_idempotency_idx`), cron filtering (`pipes_runs_schedule_created_idx`), and per-workflow `overlap: "reject"` enforcement via the partial unique index `pipes_runs_unique_active_key_idx` on `(namespace_id, workflow_id, unique_key) WHERE unique_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')`. |
 | `pipes_step_attempts` | `(namespace_id, run_id, step_key)` | Per-attempt execution ledger storing `status`, `directive`, clean user `input` and `output` (exposed on `StepAttemptRecord` for admin UIs and backoffices), internal `outcome` (serialized `DurableStepOutcome` read only by `getStepOutcome()` during crash adoption), `metrics`, and error fields. Upserts idempotently when recovering from a mid-step crash. |
 | `pipes_transitions` | `(namespace_id, run_id, seq)` | Append-only path and Immer patch ledger powering `client.listHistory()` and `GET /v1/runs/:runId/history`. |
 | `pipes_signal_buffer` | `(namespace_id, id)` | Durable FIFO signal queue (`pending`, `delivered`, `expired`) with partial unique indexes on `(namespace_id, run_id, signal_name, idempotency_key)` and `(namespace_id, run_id, consumed_by)`. |
@@ -145,10 +145,10 @@ For deployment tuning and operational queries over these tables, see [Database &
 
 ## Migration immutability contract
 
-`pipesMigrations(dialect)` in `src/runtime/stores/schema.ts` returns an ordered array of SQL statement lists where index `n` defines schema version `n + 1` (currently shipped versions `v1`, `v2`, `v3` `003_inputs_outputs_and_outcome`, and `v4` `004_workflow_unique_key`, which adds `pipes_runs.unique_key` and `pipes_runs_unique_active_key_idx`). Both SQLite and PostgreSQL record only applied integer version numbers in `pipes_migrations` and permanently skip versions already applied.
+`pipesMigrations(dialect)` in `src/runtime/stores/schema.ts` returns an ordered array of SQL statement lists where index `n` defines schema version `n + 1` (currently shipped versions `v1`, `v2`, `v3` `003_inputs_outputs_and_outcome`, `v4` `004_workflow_unique_key`, and `v5` `005_run_schedule_id`, which adds `pipes_runs.schedule_id` and `pipes_runs_schedule_created_idx`). Both SQLite and PostgreSQL record only applied integer version numbers in `pipes_migrations` and permanently skip versions already applied.
 
 <Aside type="danger" title="Never edit shipped migration versions">
-  Editing, reordering, or deleting a shipped entry (`v1`–`v4`) in `pipesMigrations()` silently diverges existing databases from fresh installs. Every shipped version's `JSON.stringify(statements)` SHA-256 digest is locked in `tests/unit/runtime/schema.test.ts` (`LOCKED_SQLITE_MIGRATION_HASHES` and `LOCKED_POSTGRES_MIGRATION_HASHES`). Never update an existing hash to silence a test failure.
+  Editing, reordering, or deleting a shipped entry (`v1`–`v5`) in `pipesMigrations()` silently diverges existing databases from fresh installs. Every shipped version's `JSON.stringify(statements)` SHA-256 digest is locked in `tests/unit/runtime/schema.test.ts` (`LOCKED_SQLITE_MIGRATION_HASHES` and `LOCKED_POSTGRES_MIGRATION_HASHES`). Never update an existing hash to silence a test failure.
 </Aside>
 
 To evolve the companion schema:

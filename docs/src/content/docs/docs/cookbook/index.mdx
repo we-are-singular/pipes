@@ -29,6 +29,7 @@ See [Quick Start](/docs/getting-started/) for basic authoring and [Recommended p
 | Recipe | Stack | What it builds |
 | --- | --- | --- |
 | [Webhooks](/docs/cookbook/webhooks/) | <Badge text="Node HTTP" variant="note" /> <Badge text="SQLite" variant="note" /> | Verify signed vendor webhooks, reject malformed payloads with HTTP 400, deliver idempotent signals, and fan out non-blocking completion hooks. |
+| [Scheduled workflows](/docs/cookbook/scheduled-workflows/) | <Badge text="SQLite" variant="note" /> <Badge text="Cron" variant="note" /> | Run recurring bare-string and multi-schedule crons with typed payloads, IANA timezones, `overlap: "reject"` skipping, and `scheduleId` filtering. |
 | [Delays & SLA timeouts](/docs/cookbook/delays-and-timeouts/) | <Badge text="SQLite" variant="note" /> | Run parallel pre-checks inside a step, send multi-stage SLA reminders and escalations on missed deadlines, and schedule zero-slot `delayMs` cooldowns. |
 | [Vercel AI SDK](/docs/cookbook/vercel-ai/) | <Badge text="Vercel AI SDK" variant="note" /> <Badge text="SQLite" variant="note" /> | Call structured LLM outputs via `generateText` with Pipes-owned retries, permanent error classification, cancellation, and token rollups. |
 | [OpenCode SDK](/docs/cookbook/opencode/) | <Badge text="OpenCode" variant="note" /> <Badge text="SQLite" variant="note" /> | Drive programmable coding-agent sessions with per-step disposal, extended timeouts, remote abort propagation, and cost telemetry. |

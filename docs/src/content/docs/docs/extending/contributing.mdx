@@ -167,7 +167,7 @@ When modifying a store implementation:
 
 - Keep `transition_seq` fencing, FIFO signal delivery, idempotency conflict detection, active-key uniqueness (`409 external_key_conflict` via `unique_key` / `pipes_runs_unique_active_key_idx`), clean `StepAttemptRecord.output` vs internal `outcome` separation, and entity lock lease semantics identical across all three backends.
 - Never call `.end()` on externally injected database pools.
-- Never edit shipped entries (`v1`–`v4`) in `pipesMigrations()` (`src/runtime/stores/schema.ts`); append a new version and lock its SHA-256 hashes in `tests/unit/runtime/schema.test.ts` (see [How Pipes works internally](/docs/extending/architecture/) and [Database & migrations](/docs/deploying/database/)).
+- Never edit shipped entries (`v1`–`v5`) in `pipesMigrations()` (`src/runtime/stores/schema.ts`); append a new version and lock its SHA-256 hashes in `tests/unit/runtime/schema.test.ts` (see [How Pipes works internally](/docs/extending/architecture/) and [Database & migrations](/docs/deploying/database/)).
 
 ## Local development setup
 

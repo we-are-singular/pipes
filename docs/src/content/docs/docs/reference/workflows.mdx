@@ -1,6 +1,6 @@
 ---
 title: Workflows
-description: Reference for defineWorkflow, structural state slices, linear output-to-input and goto() compile-time verification, WorkflowOptions, WorkflowGraph, InferWorkflow* helpers, and JSON state rules.
+description: Reference for defineWorkflow, structural state slices, linear output-to-input and goto() compile-time verification, declarative cron schedules, WorkflowOptions, WorkflowGraph, InferWorkflow* helpers, and JSON state rules.
 ---
 
 import { Aside } from "@astrojs/starlight/components"
@@ -198,6 +198,7 @@ defineWorkflow({
 | `maxTransitions` | No | `25` | Positive integer hard cap on total transitions per run. [`PipeServer`](/docs/reference/pipe-server/) rejects values above `300` at startup (`invalid_config`). |
 | `key` | No | `undefined` | `({ input, state }) => string \| null`. Derives the run's canonical `externalKey` from validated/transformed entry `input` and initial `state`. |
 | `overlap` | No | `"reject"` when `key` is set; `"allow"` when omitted | [`WorkflowOverlap`](#workflowoptions-and-workflowdefaults) (`"reject" \| "queue" \| "allow"`). Controls overlapping active runs for the same key. |
+| `schedule` | No | `undefined` | [`WorkflowScheduleInput`](#declarative-schedules-schedule). Single or readonly list of 5-/6-field cron strings or typed [`WorkflowScheduleConfig`](#declarative-schedules-schedule) objects. Bare strings compile only when `state` and `steps[0].input` are optional. |
 | `signals` | No | `undefined` | Map of signal name to Standard Schema v1 validator (`SignalSchemas`, i.e., `Readonly<Record<string, StandardSchemaV1>>`), validated on resume on any worker node and narrowed automatically inside inline `step.pipe()`. Keys must be non-empty with no leading or trailing whitespace. |
 | `defaults` | No | `{ maxAttempts: 3, maxVisits: 5, onExhausted: "fail" }` | Default step bounds (`WorkflowDefaults`) inherited by steps that omit them. `maxAttempts` and `maxVisits` must be positive integers; [`onExhausted`](/docs/reference/directives/#exhaustedpolicy) `{ goto }` must name a declared step and `{ waitFor }` must be non-empty after trimming. |
 | `meta` | No | `undefined` | JSON-serializable workflow metadata typed by [`RegisteredWorkflowMeta`](/docs/reference/context/#ambient-typing-with-piperegister), exposed via [`toGraph()`](#workflowgraph) and [`GET /v1/workflows`](/docs/reference/http-endpoints/#3-get-workflows). |
@@ -210,9 +211,52 @@ defineWorkflow({
 - **Property ordering tip for inline workflows:** In inline `steps: ({ step }) => [...]` workflows, put `key: ({ input, state }) => ...` **after** `steps` so TypeScript infers `input` from `steps[0].input` (flat `steps: [...]` infers `input` in any property order).
 - **Validation & `trigger()` / `retry()` behavior:** Returning `null` from `key({ input, state })` disables overlap enforcement for that run; returning `""` or throwing inside `key()` rejects with `400 invalid_request`. Passing an explicit non-null `externalKey` to `trigger()` when `workflow.key` is defined rejects with `400 invalid_request` (for normal entry or state-keyed workflows). On `retry()`, `key({ input, state })` re-evaluates against the entry `input` and next `state` when available (preserving `source.externalKey` if no entry input was recorded). Invalid `overlap` values or non-function `key` throw `PipeError` (`code: "definition_error"`) at definition time.
 
+## Declarative schedules (`schedule`)
+
+Attach recurring cron schedules directly on `defineWorkflow({ schedule })` using `WorkflowScheduleInput<TStateIn, TInput>` (exported alongside `WorkflowScheduleConfig`, `WorkflowScheduleEntry`, and `WorkflowScheduleInfo`). See [Scheduling](/docs/scheduling/) for the conceptual guide and [Scheduled workflows](/docs/cookbook/scheduled-workflows/) for a runnable multi-cron recipe.
+
+```ts
+// Bare string (compiles only when both state and steps[0].input are optional)
+defineWorkflow({
+  id: "cleanup",
+  state: z.object({ deleted: z.number().default(0) }),
+  steps: [pruneStep],
+  schedule: "0 3 * * *",
+})
+
+// Typed object(s) (required when state or steps[0].input has required fields)
+defineWorkflow({
+  id: "digest",
+  state: z.object({ mode: z.enum(["daily", "weekly"]) }),
+  steps: [compileDigest], // input: z.object({ days: z.number() })
+  schedule: [
+    { id: "daily", cron: "0 9 * * *", timezone: "UTC", state: { mode: "daily" }, input: { days: 1 } },
+    { id: "weekly", cron: "0 9 * * 1", timezone: "America/New_York", state: { mode: "weekly" }, input: { days: 7 } },
+  ],
+})
+```
+
+### `WorkflowScheduleConfig` fields
+
+| Property | Required | Default | Validation & behavior |
+| --- | --- | --- | --- |
+| `cron` | Yes | — | 5-field or 6-field (seconds) cron string without randomized `H` tokens. Full syntax and next-occurrence validation runs eagerly in `defineWorkflow()` via `cron-parser`. |
+| `id` | No | `<workflowId>` (single) or `<workflowId>:<index>` (array) | Optional per-workflow identifier matching `ID_RE` (`/^[a-z0-9][a-z0-9._-]{0,119}$/i`). Normalized to `<workflowId>:<id>` so explicit IDs never collide across workflows. Duplicate resolved IDs throw `definition_error`. |
+| `timezone` | No | `"UTC"` | Valid IANA timezone string checked via `Intl.DateTimeFormat`. |
+| `state` | Conditional | `{}` | Typed from `workflow.state` raw input (`TStateIn`); required at compile time when `TStateIn` has required fields. Must be a plain JSON-serializable object; validated against `workflow.state` on `PipeServer.start()`. |
+| `input` | Conditional | `undefined` | Typed from `steps[0].input` raw input; required at compile time when `steps[0].input` is required. Must be JSON-serializable; validated against `steps[0].input` on `PipeServer.start()`. |
+| `externalKey` | No | `null` | Static business correlation key passed to `trigger()`. Disallowed (`definition_error`) when the workflow also declares `key()`. |
+
+### Runtime semantics
+
+- **Property ordering tip for inline workflows:** Put `schedule` **after** `steps: ({ step }) => [...]` so TypeScript infers `steps[0]`'s raw input type.
+- **Normalized entries (`workflow.schedules`):** `WorkflowDefinition.schedules` is always a `readonly WorkflowScheduleEntry[]` (`[]` when unset) carrying `{ id, cron, timezone, state?, input?, externalKey }`.
+- **Isolated `<namespace>:__schedules` workspace & front-of-queue trigger:** When any workflow on `PipeServer` declares schedules, `PipeServer` runs OpenWorkflow's schedule engine in `<namespace>:__schedules` and triggers real Pipes runs in the main namespace with `schedule_id` persisted on `pipes_runs`, deterministic `idempotencyKey: "schedule:<owRunId>"`, and `available_at = new Date(0)` so scheduled runs execute next in line ahead of queued regular runs.
+- **Overlap & reconciliation:** Under `overlap: "reject"`, overlapping ticks throwing `external_key_conflict` are skipped cleanly and logged at `info` level. On `PipeServer.start()` (whenever at least one registered workflow declares `schedule`), stale schedules in `<namespace>:__schedules` belonging to registered workflows are pruned automatically.
+
 ## `WorkflowDefinition` and inference types
 
-`defineWorkflow(...)` returns a `WorkflowDefinition` carrying `id`, `version`, `state`, `steps` (ordered tuple of step IDs), `stepMap` (read-only map of step ID to [`StepDefinition`](/docs/reference/steps/#stepdefinition)), `maxTransitions`, `key`, `overlap`, `signals`, `defaults`, `meta`, and `toGraph()`. Use `AnyWorkflowDefinition<TAppCtx>` when writing helper functions that accept heterogeneous workflow arrays.
+`defineWorkflow(...)` returns a `WorkflowDefinition` carrying `id`, `version`, `state`, `steps` (ordered tuple of step IDs), `stepMap` (read-only map of step ID to [`StepDefinition`](/docs/reference/steps/#stepdefinition)), `maxTransitions`, `key`, `overlap`, `schedules`, `signals`, `defaults`, `meta`, and `toGraph()`. Use `AnyWorkflowDefinition<TAppCtx>` when writing helper functions that accept heterogeneous workflow arrays.
 
 ```ts
 orderWorkflow.id                // "order-fulfillment"
@@ -281,6 +325,7 @@ const graph = orderWorkflow.toGraph()
 | `id`, `version`, `overlap`, `maxTransitions`, `meta` | `string` / `WorkflowOverlap` / `number` / `RegisteredWorkflowMeta` | Top-level workflow identity, overlap policy (`"reject" \| "queue" \| "allow"`), transition budget, and optional typed metadata. |
 | `steps` | `readonly WorkflowGraphNode[]` | Ordered step nodes with `id`, 0-based `index`, and optional `label`, `meta` (`RegisteredStepMeta`), `maxAttempts`, `maxVisits`, and `timeoutMs`. |
 | `edges` | `readonly WorkflowGraphEdge[]` | Sequential `{ kind: "next" }` edges between adjacent steps, plus `{ kind: "exhausted" }` edges for steps configured with `onExhausted: { goto }`. |
+| `schedules` | `readonly WorkflowScheduleInfo[] \| undefined` | Present when the workflow declares `schedule`; lists read-only `{ id, cron, timezone }` descriptors (never carries `state` or `input` payloads). |
 
 ## Exported default constants
 

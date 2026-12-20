@@ -2,7 +2,7 @@ import type { StarlightUserConfig } from "@astrojs/starlight/types"
 
 /**
  * Three top-level Starlight documentation areas rendered by DocsSidebar's area switcher:
- * Learn, Adapters, and Reference (53 documentation slugs).
+ * Learn, Adapters, and Reference (55 documentation slugs).
  */
 export const docsSidebar: NonNullable<StarlightUserConfig["sidebar"]> = [
   {
@@ -26,6 +26,7 @@ export const docsSidebar: NonNullable<StarlightUserConfig["sidebar"]> = [
           { label: "Steps", slug: "docs/steps" },
           { label: "Directives & loops", slug: "docs/directives" },
           { label: "Signals & waits", slug: "docs/signals" },
+          { label: "Scheduling", slug: "docs/scheduling" },
           { label: "Errors & retries", slug: "docs/errors-and-retries" },
           { label: "Cancellation & recovery", slug: "docs/cancellation" },
         ],
@@ -58,6 +59,7 @@ export const docsSidebar: NonNullable<StarlightUserConfig["sidebar"]> = [
         items: [
           { label: "Recipe index", slug: "docs/cookbook" },
           { label: "Webhooks", slug: "docs/cookbook/webhooks" },
+          { label: "Scheduled workflows", slug: "docs/cookbook/scheduled-workflows" },
           { label: "Delays & SLA timeouts", slug: "docs/cookbook/delays-and-timeouts" },
           { label: "Vercel AI SDK", slug: "docs/cookbook/vercel-ai" },
           { label: "OpenCode SDK", slug: "docs/cookbook/opencode" },

@@ -1,0 +1,200 @@
+---
+title: Scheduled workflows
+description: Run multiple durable cron schedules with compile-time state and input typing, IANA timezones, overlap protection, and scheduleId filtering on SQLite or PostgreSQL.
+sidebar:
+  label: Scheduled workflows
+---
+
+import { Aside, Badge } from "@astrojs/starlight/components"
+
+<div class="cookbook-intro">
+  <p>Run recurring maintenance and reporting pipelines on durable cron schedules with typed payloads, overlap skipping, front-of-queue priority, and run attribution via <code>run.scheduleId</code>.</p>
+  <div class="cookbook-intro__badges">
+    <Badge text="SQLite" variant="note" />
+    <Badge text="Cron" variant="note" />
+  </div>
+</div>
+
+```text
+  schedule: "*/2 * * * * *" (session-cleanup)
+     └──▶ [hidden :__schedules dispatcher] ──▶ trigger() (front of queue)
+                                                   └──▶ scan ──▶ prune (done)
+
+  schedule: [daily, weekly] (usage-digest)
+     └──▶ [hidden :__schedules dispatcher] ──▶ trigger() (front of queue)
+                                                   └──▶ compile ──▶ publish (done)
+```
+
+This standalone recipe runs on [SQLite](/docs/adapters/sqlite/) (`":memory:"`) using 6-field cron expressions so you can watch both scheduled workflows fire within seconds. Swap to standard 5-field expressions (such as `"0 3 * * *"` and `"0 9 * * 1"`) in production.
+
+## Goal
+
+- **Bare-string singleton cron:** declare a simple string `schedule` when `state` and entry `input` are optional, paired with `key()` + `overlap: "reject"` so overlapping ticks skip cleanly.
+- **Multiple typed schedules on one workflow:** declare named `daily` and `weekly` schedules with explicit `timezone`, required `state`, and required `input`.
+- **Inspect and filter scheduled runs:** distinguish scheduled runs (`run.scheduleId !== null`) from manual triggers (`run.scheduleId === null`) via `client.listRuns({ scheduleId })` and lifecycle hooks.
+
+## Prerequisites
+
+- Node.js 26+ (`"type": "module"`), `@we-are-singular/pipes`, and `zod` (`^4.0.0`).
+
+## Complete source
+
+Save as `scheduled-workflows.ts` and run directly with Node 26.
+
+```ts title="scheduled-workflows.ts"
+import { defineContext, defineStep, defineWorkflow, PipeServer, type InferContext } from "@we-are-singular/pipes"
+import { z } from "zod"
+
+// 1. Typed application context
+const published: Array<{ readonly schedule: string; readonly report: string }> = []
+
+const ctx = defineContext(() => ({
+  expiredRecords: async () => ["sess_1", "sess_2", "sess_3"],
+  deleteRecords: async (ids: readonly string[]) => ids.length,
+  compileDigest: async (mode: "daily" | "weekly", lookbackDays: number) => ({
+    reportId: `${mode}-${lookbackDays}d`,
+    rowCount: lookbackDays * 12,
+  }),
+  publishDigest: async (mode: string, reportId: string) => {
+    published.push({ schedule: mode, report: reportId })
+  },
+}))
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<typeof ctx>
+  }
+}
+
+// 2. Bare-string cron with overlap: "reject" (state and entry input are both optional)
+const scanExpired = defineStep({
+  id: "scan",
+  output: z.object({ ids: z.array(z.string()) }),
+  run: async ({ ctx }) => ({ ids: await ctx.expiredRecords() }),
+})
+
+const pruneExpired = defineStep({
+  id: "prune",
+  input: z.object({ ids: z.array(z.string()) }),
+  output: z.object({ deleted: z.number() }),
+  run: async ({ input, ctx }) => ({ deleted: await ctx.deleteRecords(input.ids) }),
+})
+
+const cleanupWorkflow = defineWorkflow({
+  id: "session-cleanup",
+  state: z.object({ lastDeleted: z.number().default(0) }),
+  key: () => "singleton",
+  overlap: "reject", // overlapping ticks skip cleanly while a run is still active
+  steps: [scanExpired, pruneExpired],
+  // 6-field cron (every 2 seconds) for local demo; use "0 3 * * *" in production
+  schedule: "*/2 * * * * *",
+})
+
+// 3. Multi-schedule workflow with required state, required input, and IANA timezones
+const DigestState = z.object({
+  mode: z.enum(["daily", "weekly"]),
+  published: z.boolean().default(false),
+})
+
+const DigestInput = z.object({
+  lookbackDays: z.number().int().positive(),
+})
+
+const digestWorkflow = defineWorkflow({
+  id: "usage-digest",
+  state: DigestState,
+  steps: ({ step }) => [
+    step("compile", {
+      input: DigestInput,
+      output: z.object({ reportId: z.string(), rowCount: z.number() }),
+      run: async ({ input, state, ctx }) => ctx.compileDigest(state.mode, input.lookbackDays),
+    }),
+    step("publish", {
+      input: z.object({ reportId: z.string(), rowCount: z.number() }),
+      run: async ({ input, state, ctx }) => {
+        await ctx.publishDigest(state.mode, input.reportId)
+        return { reportId: input.reportId, rowCount: input.rowCount }
+      },
+      pipe: ({ next }) => next({ published: true }),
+    }),
+  ],
+  schedule: [
+    {
+      id: "daily",
+      cron: "*/2 * * * * *", // use "0 9 * * *" in production
+      timezone: "UTC",
+      state: { mode: "daily" },
+      input: { lookbackDays: 1 },
+    },
+    {
+      id: "weekly",
+      cron: "0 9 * * 1",
+      timezone: "America/New_York",
+      state: { mode: "weekly" },
+      input: { lookbackDays: 7 },
+    },
+  ],
+})
+
+// 4. Start PipeServer and observe scheduled vs manual runs
+const completedScheduleIds = new Set<string>()
+let resolveDemo!: () => void
+const demoDone = new Promise<void>(resolve => {
+  resolveDemo = resolve
+})
+
+const server = new PipeServer({
+  workflows: [cleanupWorkflow, digestWorkflow],
+  ctx,
+  database: { sqlite: ":memory:" },
+  logger: { level: "info" },
+  hooks: {
+    "workflow:complete": event => {
+      if (event.scheduleId) {
+        completedScheduleIds.add(event.scheduleId)
+        console.log(`Scheduled run completed: ${event.workflowId} (${event.scheduleId}) ->`, event.output)
+        if (completedScheduleIds.has("session-cleanup") && completedScheduleIds.has("usage-digest:daily")) {
+          resolveDemo()
+        }
+      }
+    },
+  },
+})
+
+await server.start()
+try {
+  // Trigger one manual run alongside the crons (scheduleId is null)
+  const { run: manual } = await server.client.trigger("usage-digest", {
+    state: { mode: "weekly" },
+    input: { lookbackDays: 7 },
+  })
+  const finishedManual = await server.client.waitForRun(manual.id)
+  console.log("Manual run scheduleId:", finishedManual.scheduleId) // null
+
+  // Wait until both fast schedules complete at least once
+  await demoDone
+
+  // Filter runs strictly by scheduleId
+  const dailyRuns = await server.client.listRuns({ scheduleId: "usage-digest:daily" })
+  const cleanupRuns = await server.client.listRuns({ scheduleId: "session-cleanup" })
+  console.log("Daily digest runs:", dailyRuns.data.length)
+  console.log("Cleanup runs:", cleanupRuns.data.length)
+  console.log("Static schedule metadata:", digestWorkflow.toGraph().schedules)
+} finally {
+  await server.stop()
+}
+```
+
+## Run it
+
+```sh
+node scheduled-workflows.ts
+```
+
+<Aside type="note" title="Multi-node PostgreSQL deployments">
+  Switch `database` to `{ postgresUrl: process.env.DATABASE_URL! }` and run multiple replicas. OpenWorkflow claims due schedules in `<namespace>:__schedules` with `FOR UPDATE SKIP LOCKED`, so each tick creates exactly one Pipes run across the cluster.
+</Aside>
+
+<Aside type="tip" title="Chaining a scheduled workflow into a downstream workflow">
+  To have a scheduled collector workflow hand off work to a second workflow at its final step, inject a thin trigger callback into `defineContext()` and late-bind `server.client.trigger(...)` in your server factory with ``idempotencyKey: `${runId}:handoff` ``. See [Triggering a follow-up workflow](/docs/scheduling/#triggering-a-follow-up-workflow) for the full circular-dependency-free multi-file pattern.
+</Aside>

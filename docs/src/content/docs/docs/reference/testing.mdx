@@ -95,8 +95,8 @@ const remote = PipeClient.http<typeof harness.server>({
 | `signal` | `(runId, name, data?, options?) => Promise<SignalReceipt>` | Delegates to `client.signal(...)`. |
 | `cancel` | `(runId) => Promise<PipeRun>` | Delegates to `client.cancel(runId)`. |
 | `retry` | `(runId, options?) => Promise<PipeRun>` | Delegates to `client.retry(runId, options)` (supporting `{ startAt?, patch?, input?, note? }`). |
-| `waitFor` | `(runId, target, options?) => Promise<PipeRun>` | Polls via `client.waitForRun(runId, { until, pollIntervalMs: 10 })` until `target` matches — pass any `RunStatus` string (for example `"waiting"` or `"sleeping"`) or a predicate `(run) => boolean`. Options: `{ timeoutMs?: number }` (default `10_000`). |
-| `waitForEnd` | `(runId, options?) => Promise<PipeRun>` | Calls `client.waitForRun(runId, { timeoutMs: options?.timeoutMs ?? 10_000, pollIntervalMs: 10 })`, resolving once status is `"completed"`, `"failed"`, or `"canceled"`. |
+| `waitFor` | `<TId?>(runId, target, options?) => Promise<PipeRun>` | Polls via `client.waitForRun<TId>(runId, { until, pollIntervalMs: 10 })` until `target` matches — pass any `RunStatus` string (for example `"waiting"` or `"sleeping"`) or a predicate `(run) => boolean`. Pass `<"workflow-id">` in multi-workflow servers to narrow `run.state`, `run.input`, and `run.output`. Options: `{ timeoutMs?: number }` (default `10_000`). |
+| `waitForEnd` | `<TId?>(runId, options?) => Promise<PipeRun>` | Calls `client.waitForRun<TId>(runId, { timeoutMs: options?.timeoutMs ?? 10_000, pollIntervalMs: 10 })`, resolving once status is `"completed"`, `"failed"`, or `"canceled"`. Pass `<"workflow-id">` in multi-workflow servers to narrow the returned `PipeRun` instead of receiving a union across all workflows. |
 | `recordedHooks` | `(name?) => readonly HookEvent[]` | Returns every recorded lifecycle hook delivery so far, or narrows to a single hook name (`HookEvent<K>[]`) when `name` is provided. |
 | `hooksOf` | `(name) => readonly HookEvent<K>[]` | Alias for `recordedHooks(name)`: returns every delivery of hook `name` recorded so far, oldest first, with narrowed `args` tuple typing. |
 | `waitForHook` | `(name, options?) => Promise<HookEvent>` | Resolves immediately with the first recorded delivery of `name` with `index >= after`, or waits for the next matching delivery. Options: `{ after?: number, timeoutMs?: number }` (defaults: `after: 0`, `timeoutMs: 5_000`). |
@@ -141,7 +141,7 @@ expect(resolved.args[0]).toMatchObject({
   data: { approved: true },
 })
 
-const completed = await test.waitForEnd(parked.id)
+const completed = await test.waitForEnd<"order-fulfillment">(parked.id)
 expect(completed.status).toBe("completed")
 expect(completed.output).toBeDefined()
 ```

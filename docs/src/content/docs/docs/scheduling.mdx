@@ -1,0 +1,223 @@
+---
+title: Scheduling
+description: Declare durable cron schedules directly on defineWorkflow() with compile-time state and input checking, front-of-queue priority, overlap protection, run.scheduleId attribution, and multi-node PostgreSQL safety.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Pipes supports durable recurring cron schedules directly on [`defineWorkflow({ schedule })`](/docs/reference/workflows/#declarative-schedules-schedule). Schedules run on top of [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s built-in `workflow_schedules` table, work identically on SQLite and multi-node PostgreSQL, and trigger ordinary Pipes runs with `run.scheduleId` attribution.
+
+## Declaring a schedule
+
+Pass `schedule` to `defineWorkflow()` as a single entry or a readonly array.
+
+### Bare cron string (optional `state` and `input`)
+
+When both `workflow.state` (validated with `{}`) and `steps[0].input` are optional, you can pass a bare 5-field or 6-field (seconds) cron string (or an array of strings):
+
+```ts
+import { defineStep, defineWorkflow } from "@we-are-singular/pipes"
+import { z } from "zod"
+
+const pruneExpired = defineStep({
+  id: "prune",
+  run: async ({ ctx }) => {
+    const deleted = await ctx.sessions.deleteExpired()
+    return { deleted }
+  },
+})
+
+export const sessionCleanup = defineWorkflow({
+  id: "session-cleanup",
+  state: z.object({ deleted: z.number().default(0) }),
+  key: () => "session-cleanup",
+  overlap: "reject",
+  steps: [pruneExpired],
+  schedule: "0 3 * * *", // 03:00 UTC every day
+})
+```
+
+### Typed schedule objects (required `state` or `input`, timezones, multiple schedules)
+
+When `workflow.state` has required non-default fields or `steps[0]` declares a required `input` schema, TypeScript rejects bare strings and requires schedule objects providing typed `state` and `input`:
+
+```ts
+import { defineWorkflow } from "@we-are-singular/pipes"
+import { z } from "zod"
+
+const DigestState = z.object({
+  mode: z.enum(["daily", "weekly"]),
+  sent: z.boolean().default(false),
+})
+
+const DigestInput = z.object({
+  lookbackDays: z.number().int().positive(),
+})
+
+export const digestWorkflow = defineWorkflow({
+  id: "usage-digest",
+  state: DigestState,
+  steps: ({ step }) => [
+    step("compile", {
+      input: DigestInput,
+      output: z.object({ reportId: z.string(), rows: z.number() }),
+      run: async ({ input, state, ctx }) => ctx.reports.compile(state.mode, input.lookbackDays),
+    }),
+    step("deliver", {
+      input: z.object({ reportId: z.string(), rows: z.number() }),
+      run: async ({ input, ctx }) => ctx.mailer.sendDigest(input.reportId),
+      pipe: ({ next }) => next({ sent: true }),
+    }),
+  ],
+  // In inline `steps: ({ step }) => [...]` workflows, place `schedule` after `steps`
+  // so TypeScript infers `input` from `steps[0].input`.
+  schedule: [
+    {
+      id: "daily",
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      state: { mode: "daily" },
+      input: { lookbackDays: 1 },
+    },
+    {
+      id: "weekly",
+      cron: "0 9 * * 1",
+      timezone: "America/New_York",
+      state: { mode: "weekly" },
+      input: { lookbackDays: 7 },
+    },
+  ],
+})
+```
+
+<Aside type="tip" title="Property ordering with inline steps">
+  In inline `steps: ({ step }) => [...]` workflows, put `schedule` (and `key`) **after** `steps` so TypeScript infers the entry step's raw `input` type automatically. Flat `steps: [a, b]` arrays infer `input` in any property order.
+</Aside>
+
+## Schedule IDs, cron format, and validation
+
+- **Cron expressions:** 5-field (`min hour dom month dow`) or 6-field (`sec min hour dom month dow`) cron expressions without randomized `H` tokens.
+- **Timezones:** Any valid IANA timezone string (default `"UTC"`), validated eagerly with `Intl.DateTimeFormat`.
+- **Normalized schedule IDs (`run.scheduleId`):**
+  - Single unnamed schedule → `<workflowId>` (for example `"session-cleanup"`).
+  - Multiple unnamed schedules → `<workflowId>:<index>` (for example `"session-cleanup:0"`, `"session-cleanup:1"`).
+  - Explicit `id` → `<workflowId>:<id>` (for example `"usage-digest:daily"`, `"usage-digest:weekly"`), preventing collisions across workflows.
+- **Fail-fast validation:** Static syntax, timezone, duplicate ID, JSON serializability, and `key()` vs `externalKey` conflicts throw `PipeError` (`code: "definition_error"`) inside `defineWorkflow()`. Schema validation of each schedule's `state` and `input` runs eagerly inside `PipeServer.start()` before any worker begins polling.
+
+## How scheduled ticks execute
+
+When at least one registered workflow declares `schedule`, [`PipeServer`](/docs/reference/pipe-server/) runs OpenWorkflow's schedule engine in an isolated internal OpenWorkflow namespace (`<namespace>:__schedules`):
+
+1. **Isolated schedule workspace:** Cron metadata (`workflow_schedules`) and tiny trigger closures live in `<namespace>:__schedules`, keeping your main OpenWorkflow namespace free of hidden wrapper runs and preventing cron ticks from getting stuck behind a backlog of queued user runs.
+2. **Normal Pipes runs via `trigger()`:** Each due tick calls the normal Pipes trigger pipeline with deterministic idempotency key `schedule:<tickRunId>`, persisting `schedule_id` onto `pipes_runs` and emitting all standard lifecycle hooks (`workflow:start`, `step:*`, `workflow:complete` / `workflow:fail`).
+3. **Front-of-queue priority:** Triggered scheduled runs receive Unix-epoch `available_at` (`1970-01-01T00:00:00.000Z`). Because OpenWorkflow claims pending runs ordered by `(status = 'pending', available_at, created_at)`, a due cron run moves **next in line** ahead of queued regular runs while sharing your server's configured `worker.concurrency`.
+4. **Zero overhead when unused:** Servers with no scheduled workflows do not open a schedule backend or start a schedule loop.
+
+## Preventing overlapping runs
+
+OpenWorkflow advances `next_run_at` when a tick is enqueued—not when the previous run finishes. If a 1-minute cron can take 3 minutes to finish, pair `schedule` with `key()` (or per-schedule `externalKey`) and `overlap`:
+
+- **`overlap: "reject"` (default when `key` is set):** While a prior run for that key is still active (`pending`, `running`, `waiting`, or `sleeping`), overlapping ticks are skipped cleanly and logged at `info` level (`"Scheduled run skipped due to overlap conflict"`) without failing the schedule. Once the active run finishes, the next tick triggers normally.
+- **`overlap: "queue"`:** Overlapping ticks create `pending` runs that serialize step execution via `pipes_entity_locks` (released while parked on `waitFor` or `delayMs`).
+- **`overlap: "allow"` (default when `key` is omitted):** Every tick runs concurrently.
+
+<Aside type="caution" title="overlap requires key() or externalKey">
+  Setting `overlap: "reject"` or `overlap: "queue"` without `key()` or `schedule.externalKey` leaves `externalKey` as `null`, so ticks will not conflict or serialize. Define `key: () => "singleton"` (or pass `externalKey` on the schedule object when `key()` is omitted).
+</Aside>
+
+## Multi-node PostgreSQL and restart reconciliation
+
+- **Exactly one tick across replicas:** On PostgreSQL, OpenWorkflow's schedule loop claims due rows with `FOR UPDATE SKIP LOCKED` and updates `next_run_at` atomically in one transaction. Multiple `PipeServer` replicas polling the same database emit one run per tick.
+- **Single-fire misfire collapse:** After downtime, OpenWorkflow jumps `next_run_at` to the next future occurrence and enqueues a single run instead of replaying every missed interval.
+- **Startup reconciliation:** When at least one registered workflow declares `schedule`, `PipeServer.start()` deletes stale schedules in `<namespace>:__schedules` whose `workflow_name` matches a workflow registered on that server and whose `id` is no longer declared—preventing zombie retries after removing or renaming a schedule while leaving other services' workflows untouched. (Servers with zero scheduled workflows skip opening `<namespace>:__schedules` entirely.)
+
+## Inspecting and filtering scheduled runs
+
+Every scheduled run records its normalized schedule ID on [`PipeRun.scheduleId`](/docs/reference/runs/#piperun) (`null` for manual and retried runs) and on [`RunEvent.scheduleId`](/docs/reference/hooks/#event-types) in lifecycle hooks:
+
+```ts
+// Filter runs from a specific schedule via PipeClient (in-process or HTTP)
+const { data: dailyRuns } = await client.listRuns({ scheduleId: "usage-digest:daily" })
+
+// Or inspect read-only schedule metadata (no state/input secrets) from the workflow graph
+const graph = digestWorkflow.toGraph()
+console.log(graph.schedules)
+// [{ id: "usage-digest:daily", cron: "0 9 * * *", timezone: "UTC" }, ...]
+```
+
+Over HTTP, filter with [`GET /v1/runs?scheduleId=usage-digest:daily`](/docs/reference/http-endpoints/#6-get-runs).
+
+## Triggering a follow-up workflow
+
+Pipes workflows are independent durable state machines. To hand off work from Workflow A (for example, a scheduled collector) to Workflow B (a downstream dispatcher), choose one of two patterns:
+
+1. **From a step via `ctx` (recommended when Workflow A records the downstream `run.id` in state or output):** Define a typed callback on your context factory so `src/ctx.ts` stays decoupled from `src/server.ts`, then late-bind `server.client.trigger(...)` in `src/server.ts`. Pass a deterministic `idempotencyKey` built from `runId` (available on `StepRunContext` and per-step `defineContext((info) => ...)`'s `info.runId`) so step retries never enqueue duplicate downstream runs:
+
+```ts
+// src/ctx.ts — no import of server.ts, avoiding circular PipeRegister types
+import { defineContext, type InferContext } from "@we-are-singular/pipes"
+
+export function createAppContext(deps: {
+  readonly dispatchBatch: (params: {
+    readonly batchId: string
+    readonly idempotencyKey: string
+  }) => Promise<{ readonly runId: string }>
+}) {
+  return defineContext(({ signal }) => ({
+    dispatchBatch: deps.dispatchBatch,
+    // ...other adapters using `signal`
+  }))
+}
+
+export type AppCtx = InferContext<ReturnType<typeof createAppContext>>
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: AppCtx
+  }
+}
+```
+
+```ts
+// src/server.ts — late-bind `server` once workflows and ctx meet
+import { PipeServer } from "@we-are-singular/pipes"
+import { createAppContext, type AppCtx } from "./ctx.ts"
+import { collectorWorkflow } from "./workflows/collector.ts"
+import { dispatcherWorkflow } from "./workflows/dispatcher.ts"
+
+const workflows = [collectorWorkflow, dispatcherWorkflow] as const
+
+export function createAppServer() {
+  let server!: PipeServer<AppCtx, typeof workflows>
+  const ctx = createAppContext({
+    dispatchBatch: async ({ batchId, idempotencyKey }) => {
+      const { run } = await server.client.trigger("dispatcher", {
+        input: { batchId },
+        state: { batchId },
+        idempotencyKey,
+      })
+      return { runId: run.id }
+    },
+  })
+  server = new PipeServer({ workflows, ctx, database: { sqlite: ":memory:" } })
+  return server
+}
+```
+
+Inside Workflow A's handoff step, call ``await ctx.dispatchBatch({ batchId, idempotencyKey: `${runId}:handoff` })`` using `runId` from `run({ runId, input, ctx })`.
+
+2. **From a `"workflow:complete"` lifecycle hook:** Listen on `server.hooks.hook("workflow:complete", async event => { ... })`, check `event.workflowId === "workflow-a"`, and call ``server.client.trigger("workflow-b", { ..., idempotencyKey: `handoff:${event.runId}` })``. Hooks run at-least-once after commit, so the deterministic `idempotencyKey` guarantees at-most-once downstream creation.
+
+## Testing scheduled workflows
+
+Use 6-field `"* * * * * *"` or `"*/2 * * * * *"` cron expressions in integration tests with [`createTestServer`](/docs/reference/testing/), or call `test.runUntilDone(...)` directly to unit-test step logic without waiting on real wall-clock ticks.
+
+- **Avoid `createTestServer` startup races when `ctx` triggers another workflow:** Because `createTestServer({ workflows, ctx })` starts `PipeServer` before returning `test`, a fast cron tick can fire before `const test = await createTestServer(...)` finishes assigning. Either construct `new PipeServer(...)` with the `let server!` pattern above, or await a deferred `ready` promise inside your `ctx` trigger callback and resolve it right after `createTestServer()` returns.
+- **Narrow multi-workflow runs and hooks:** Pass the workflow ID generic to [`test.waitForEnd<"dispatcher">(runId)`](/docs/reference/testing/#methods) or [`client.waitForRun<"dispatcher">(runId)`](/docs/reference/pipe-client/#method-semantics) to narrow `run.state` and `run.output` without an extra `getRun()` call. When multiple workflows complete concurrently, advance `after = event.index + 1` in a loop around `test.waitForHook("workflow:complete", { after })` until `event.args[0].workflowId` matches the workflow you are waiting for.
+
+## Next steps
+
+<CardGrid>
+  <LinkCard title="Scheduled workflows cookbook" href="/docs/cookbook/scheduled-workflows/" description="Runnable multi-cron example with overlap protection, timezones, and scheduleId filtering." />
+  <LinkCard title="Workflows reference" href="/docs/reference/workflows/#declarative-schedules-schedule" description="Complete API reference for WorkflowScheduleConfig, WorkflowScheduleEntry, and WorkflowGraph.schedules." />
+</CardGrid>

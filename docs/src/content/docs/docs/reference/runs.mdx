@@ -61,6 +61,7 @@ switch (run.status) {
 | `workflowId`, `workflowVersion` | `string` | Registered workflow ID and version string captured when the run was created. |
 | `externalKey` | `string \| null` | Business correlation key derived by `workflow.key({ input, state })` when defined or passed to `trigger()` (for example, `"order:42"`), or `null`. Re-evaluated by `workflow.key()` (or cloned) on `retry()`. |
 | `retriedFromRunId` | `string \| null` | Source run ID when created via [`client.retry()`](/docs/reference/pipe-client/#method-semantics), otherwise `null`. |
+| `scheduleId` | `string \| null` | Normalized OpenWorkflow schedule ID (for example `"usage-digest:daily"`) when created by a declarative cron [`schedule`](/docs/scheduling/), otherwise `null`. |
 | `status` | `RunStatus` | Active states: `"pending"`, `"running"`, `"waiting"`, `"sleeping"`. Terminal states: `"completed"`, `"failed"`, `"canceled"`. |
 | `currentStep` | `TStepId \| null` | Step currently executing, parked, or where execution last stopped; `null` only if unset. |
 | `state` | `DeepReadonly<TState>` | Frozen snapshot of the latest committed, schema-validated JSON state. |
@@ -192,7 +193,8 @@ async function collectWaitingRuns(workflowId: "order-fulfillment"): Promise<Pipe
     workflowId,              // optional: filter by workflow ID
     status: "waiting",       // optional: filter by RunStatus
     step: "await_approval",  // optional: filter by currentStep
-    // externalKey: "order:42", // optional: filter by business correlation key
+    // externalKey: "order:42",      // optional: filter by business correlation key
+    // scheduleId: "usage-digest:daily", // optional: filter by cron schedule ID
   }
 
   const results: PipeRun[] = []

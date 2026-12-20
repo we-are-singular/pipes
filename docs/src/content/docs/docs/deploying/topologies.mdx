@@ -91,7 +91,7 @@ Keeping worker dependencies inside `defineContext()` (`ctx.ts`) separate from `d
 
 - **Scale API pods** on HTTP request rate and latency. API pods stay lightweight because they never bundle AI SDKs, browser drivers, or heavy step dependencies.
 - **Scale worker pods** on active run backlog from [`client.getWorkflowSummary(workflowId)`](/docs/reference/pipe-client/) and CPU/memory utilization. Parked runs (`waiting` or `sleeping`) occupy zero worker concurrency slots, so worker capacity scales with actively executing steps rather than total open runs.
-- **Budget PostgreSQL connections per replica:** On PostgreSQL, each `PipeServer` opens **up to 3 separate pools/connections** (the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) engine pool, the `pipes_*` store pool defaulting to `database.maxConnections: 10`, and 1 dedicated `LISTEN` connection when `listen: true`). Size `database.maxConnections` and PgBouncer limits for `(API pods + worker pods)`. See [Database & migrations](/docs/deploying/database/).
+- **Budget PostgreSQL connections per replica:** On PostgreSQL, each `PipeServer` opens **up to 3 separate pools/connections** (the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) engine pool, the `pipes_*` store pool defaulting to `database.maxConnections: 10`, and 1 dedicated `LISTEN` connection when `listen: true`), plus a small `max: 2` schedule pool only when workflows declare `schedule`. Size `database.maxConnections` and PgBouncer limits for `(API pods + worker pods)`. See [Database & migrations](/docs/deploying/database/).
 
 ## Entity keying & serialization (`key` + `overlap`)
 
