@@ -175,6 +175,7 @@ export function defineStoreConformanceSuite(harness: StoreHarness): void {
           currentStep: "a",
           state: { n: 7 },
           externalKey: "article-1",
+          scheduleId: null,
           transitionSeq: 0,
           totalTransitions: 0,
           stepVisits: { a: 1 },
@@ -195,6 +196,32 @@ export function defineStoreConformanceSuite(harness: StoreHarness): void {
           note: "retry note",
         })
         expect(history.pagination.next).toBeNull()
+      })
+
+      it("persists scheduleId on scheduled runs and filters listRuns by scheduleId", async () => {
+        const manual = await store.createRun(newRun({ runId: "manual-1" }), {
+          createdAt: createdAt(1),
+          note: null,
+        })
+        const daily = await store.createRun(newRun({ runId: "sched-daily", scheduleId: "wf:daily" }), {
+          createdAt: createdAt(2),
+          note: null,
+        })
+        const hourly = await store.createRun(newRun({ runId: "sched-hourly", scheduleId: "wf:hourly" }), {
+          createdAt: createdAt(3),
+          note: null,
+        })
+
+        expect(manual.scheduleId).toBeNull()
+        expect(daily.scheduleId).toBe("wf:daily")
+        expect((await store.getRun(daily.id))?.scheduleId).toBe("wf:daily")
+
+        const dailyPage = await store.listRuns({ scheduleId: "wf:daily" })
+        expect(dailyPage.data.map(r => r.id)).toEqual([daily.id])
+        expect(dailyPage.data[0]?.scheduleId).toBe("wf:daily")
+
+        const hourlyPage = await store.listRuns({ scheduleId: "wf:hourly" })
+        expect(hourlyPage.data.map(r => r.id)).toEqual([hourly.id])
       })
 
       it("replays the same run for a repeated idempotency key", async () => {

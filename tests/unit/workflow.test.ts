@@ -1012,4 +1012,246 @@ describe("core/workflow & core/step", () => {
       ).toThrow(expect.objectContaining({ name: "PipeError", code: "definition_error" }))
     }
   })
+
+  it("normalizes and type-checks declarative cron schedules on flat and inline workflows", () => {
+    const DefaultState = z.object({ count: z.number().default(0) })
+    const RequiredState = z.object({ mode: z.enum(["daily", "weekly"]) })
+    const RequiredInput = z.object({ batchSize: z.number().int().positive() })
+    const OptionalInput = z.object({ tag: z.string() }).optional()
+
+    const noInputStep = defineStep({
+      id: "run",
+      run: () => ({ ok: true }),
+    })
+    const requiredInputStep = defineStep({
+      id: "sync",
+      input: RequiredInput,
+      run: ({ input }) => ({ synced: input.batchSize }),
+    })
+    const optionalInputStep = defineStep({
+      id: "tag",
+      input: OptionalInput,
+      run: ({ input }) => ({ tag: input?.tag ?? "none" }),
+    })
+
+    // Bare string compiles when state and entry input are optional
+    const bare = defineWorkflow({
+      id: "cleanup",
+      state: DefaultState,
+      steps: [noInputStep],
+      schedule: "0 3 * * *",
+    })
+    expect(bare.schedules).toEqual([
+      {
+        id: "cleanup",
+        cron: "0 3 * * *",
+        timezone: "UTC",
+        externalKey: null,
+      },
+    ])
+    expect(bare.toGraph().schedules).toEqual([{ id: "cleanup", cron: "0 3 * * *", timezone: "UTC" }])
+
+    // Bare string also compiles with optional input schema and array form
+    const bareArray = defineWorkflow({
+      id: "tagger",
+      state: DefaultState,
+      steps: [optionalInputStep],
+      schedule: ["0 3 * * *", { id: "ny", cron: "0 9 * * 1-5", timezone: "America/New_York", input: { tag: "work" } }],
+    })
+    expect(bareArray.schedules).toEqual([
+      { id: "tagger:0", cron: "0 3 * * *", timezone: "UTC", externalKey: null },
+      {
+        id: "tagger:ny",
+        cron: "0 9 * * 1-5",
+        timezone: "America/New_York",
+        input: { tag: "work" },
+        externalKey: null,
+      },
+    ])
+    expect(bareArray.toGraph().schedules).toEqual([
+      { id: "tagger:0", cron: "0 3 * * *", timezone: "UTC" },
+      { id: "tagger:ny", cron: "0 9 * * 1-5", timezone: "America/New_York" },
+    ])
+
+    // Object form with required state + required input on flat steps
+    const typedFlat = defineWorkflow({
+      id: "digest",
+      state: RequiredState,
+      steps: [requiredInputStep],
+      schedule: [
+        { id: "daily", cron: "0 9 * * *", state: { mode: "daily" }, input: { batchSize: 10 }, externalKey: "daily" },
+        {
+          id: "weekly",
+          cron: "0 9 * * 1",
+          timezone: "UTC",
+          state: { mode: "weekly" },
+          input: { batchSize: 50 },
+        },
+      ],
+    })
+    expect(typedFlat.schedules).toHaveLength(2)
+    expect(typedFlat.schedules[0]).toEqual({
+      id: "digest:daily",
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      state: { mode: "daily" },
+      input: { batchSize: 10 },
+      externalKey: "daily",
+    })
+
+    // Inline steps carry raw entry input typing into schedule
+    const typedInline = defineWorkflow({
+      id: "inline-digest",
+      state: RequiredState,
+      steps: ({ step: s }) => [
+        s("sync", {
+          input: RequiredInput,
+          run: ({ input }) => ({ synced: input.batchSize }),
+        }),
+      ],
+      schedule: { cron: "*/5 * * * *", state: { mode: "daily" }, input: { batchSize: 25 } },
+    })
+    expect(typedInline.schedules[0]?.id).toBe("inline-digest")
+
+    // Unscheduled workflow omits schedules from graph
+    const unscheduled = defineWorkflow({
+      id: "manual",
+      state: DefaultState,
+      steps: [noInputStep],
+    })
+    expect(unscheduled.schedules).toEqual([])
+    expect(unscheduled.toGraph().schedules).toBeUndefined()
+
+    // Compile-time checks: bare string rejected when state or input is required
+    if (false as boolean) {
+      defineWorkflow({
+        id: "bad-bare-state",
+        state: RequiredState,
+        steps: [noInputStep],
+        // @ts-expect-error bare string requires optional state
+        schedule: "0 3 * * *",
+      })
+      defineWorkflow({
+        id: "bad-bare-input",
+        state: DefaultState,
+        steps: [requiredInputStep],
+        // @ts-expect-error bare string requires optional entry input
+        schedule: "0 3 * * *",
+      })
+      defineWorkflow({
+        id: "bad-inline-input",
+        state: DefaultState,
+        steps: ({ step: s }) => [
+          s("sync", {
+            input: RequiredInput,
+            run: ({ input }) => ({ synced: input.batchSize }),
+          }),
+        ],
+        // @ts-expect-error inline entry step requires input
+        schedule: { cron: "0 3 * * *" },
+      })
+      defineWorkflow({
+        id: "bad-input-type",
+        state: RequiredState,
+        steps: [requiredInputStep],
+        // @ts-expect-error batchSize must be a number
+        schedule: {
+          cron: "0 3 * * *",
+          state: { mode: "daily" },
+          input: { batchSize: "ten" },
+        },
+      })
+    }
+
+    // Runtime validation errors
+    const badDefinitions: Array<() => unknown> = [
+      () => defineWorkflow({ id: "bad-cron-empty", state: DefaultState, steps: [noInputStep], schedule: "" }),
+      () => defineWorkflow({ id: "bad-cron-fields", state: DefaultState, steps: [noInputStep], schedule: "* * *" }),
+      () =>
+        defineWorkflow({
+          id: "bad-cron-seven",
+          state: DefaultState,
+          steps: [noInputStep],
+          schedule: "* * * * * * *",
+        }),
+      () =>
+        defineWorkflow({
+          id: "bad-cron-hash",
+          state: DefaultState,
+          steps: [noInputStep],
+          schedule: "H 3 * * *",
+        }),
+      () =>
+        defineWorkflow({
+          id: "bad-cron-out-of-range",
+          state: DefaultState,
+          steps: [noInputStep],
+          schedule: "99 99 * * *",
+        }),
+      () =>
+        defineWorkflow({
+          id: "bad-cron-impossible-date",
+          state: DefaultState,
+          steps: [noInputStep],
+          schedule: "0 0 31 2 *",
+        }),
+      () =>
+        defineWorkflow({
+          id: "bad-tz",
+          state: DefaultState,
+          steps: [noInputStep],
+          schedule: { cron: "0 3 * * *", timezone: "Mars/Olympus" },
+        }),
+      () =>
+        defineWorkflow({
+          id: "bad-id",
+          state: DefaultState,
+          steps: [noInputStep],
+          schedule: { id: "bad:id", cron: "0 3 * * *" },
+        }),
+      () =>
+        defineWorkflow({
+          id: "dup-id",
+          state: DefaultState,
+          steps: [noInputStep],
+          schedule: [
+            { id: "daily", cron: "0 3 * * *" },
+            { id: "daily", cron: "0 4 * * *" },
+          ],
+        }),
+      () =>
+        defineWorkflow({
+          id: "ext-with-key",
+          state: DefaultState,
+          key: () => "singleton",
+          steps: [noInputStep],
+          schedule: { cron: "0 3 * * *", externalKey: "conflict" },
+        }),
+      () =>
+        defineWorkflow({
+          id: "bad-state",
+          state: DefaultState,
+          steps: [noInputStep],
+          schedule: { cron: "0 3 * * *", state: { count: Number.NaN } },
+        }),
+      () =>
+        defineWorkflow({
+          id: "bad-input-nan",
+          state: DefaultState,
+          steps: [requiredInputStep],
+          schedule: { cron: "0 3 * * *", input: { batchSize: Number.POSITIVE_INFINITY } },
+        }),
+    ]
+    for (const build of badDefinitions) {
+      expect(build).toThrow(expect.objectContaining({ name: "PipeError", code: "definition_error" }))
+    }
+    // `undefined` keys in plain objects are stripped cleanly by `assertJsonValueSerializable`.
+    const stripped = defineWorkflow({
+      id: "stripped-undefined-input",
+      state: DefaultState,
+      steps: [optionalInputStep],
+      schedule: { cron: "0 3 * * *", input: { tag: undefined } as unknown as { tag: string } },
+    })
+    expect(stripped.schedules[0]?.input).toEqual({})
+  })
 })
