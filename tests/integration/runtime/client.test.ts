@@ -103,11 +103,11 @@ describe("runtime/PipeClient", () => {
 
       // Finished runs count by status only; the active run is also counted on the step it sits on.
       expect(await server.client.getWorkflowSummary("tally")).toEqual({
-        status: { pending: 0, running: 0, waiting: 0, sleeping: 0, completed: 2, failed: 0, canceled: 0 },
+        status: { pending: 0, running: 0, waiting: 0, sleeping: 0, completed: 2, stopped: 0, failed: 0, canceled: 0 },
         steps: [],
       })
       expect(await server.client.getWorkflowSummary("held")).toEqual({
-        status: { pending: 0, running: 1, waiting: 0, sleeping: 0, completed: 0, failed: 0, canceled: 0 },
+        status: { pending: 0, running: 1, waiting: 0, sleeping: 0, completed: 0, stopped: 0, failed: 0, canceled: 0 },
         steps: [{ step: "block", count: 1 }],
       })
       expect((await server.client.getWorkflow("held")).counts).toEqual(await server.client.getWorkflowSummary("held"))

@@ -1395,4 +1395,199 @@ describe("core/reducer", () => {
     ).machine
     expect(resumed.resumePhase).toBe("run")
   })
+
+  it("intercepts next() and goto() on the stopAfter step as status stopped while preserving in-step control flow and natural done()", async () => {
+    const wf = makeWorkflow()
+    const init = await validateInitialState(State, { id: "s1" })
+
+    // Invalid stopAfter is rejected eagerly in createInitialMachineState.
+    expect(() => createInitialMachineState(wf, init, { stopAfter: "unknown" as never })).toThrow(
+      expect.objectContaining({ name: "PipeError", code: "definition_error" })
+    )
+
+    // Non-final step returning next() with delayMs is intercepted as terminal status "stopped".
+    const mNext = createInitialMachineState(wf, init, { startAt: "write", stopAfter: "write" })
+    expect(mNext.stopAfter).toBe("write")
+    const stoppedNext = reduceStepOutcome(
+      wf,
+      mNext,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "next", delayMs: 5_000, note: "draft ready" },
+        output: { draft: "hello" },
+        state: { id: "s1", count: 2 },
+        patches: [{ op: "replace", path: ["count"], value: 2 }],
+        metrics: null,
+      },
+      TS
+    )
+    expect(stoppedNext.action).toEqual({ kind: "halt" })
+    expect(stoppedNext.machine.status).toBe("stopped")
+    expect(stoppedNext.machine.stopAfter).toBe("write")
+    expect(stoppedNext.machine.finalOutput).toEqual({ draft: "hello" })
+    expect(stoppedNext.machine.state).toEqual({ id: "s1", count: 2 })
+    expect(stoppedNext.transition).toMatchObject({
+      fromStep: "write",
+      toStep: null,
+      toStatus: "stopped",
+      outcome: "stopped",
+      note: 'Stopped after step "write": draft ready',
+    })
+
+    // Outgoing goto() (backward or self) on stopAfter is also intercepted as status "stopped".
+    const mGoto = createInitialMachineState(wf, init, { startAt: "write", stopAfter: "write" })
+    const stoppedGoto = reduceStepOutcome(
+      wf,
+      mGoto,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "goto", to: "research", hasInput: false, delayMs: 2_000, note: null },
+        output: { qa: "needs_edit" },
+        state: { id: "s1", count: 3 },
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(stoppedGoto.action).toEqual({ kind: "halt" })
+    expect(stoppedGoto.machine.status).toBe("stopped")
+    expect(stoppedGoto.machine.finalOutput).toEqual({ qa: "needs_edit" })
+    expect(stoppedGoto.transition).toMatchObject({
+      fromStep: "write",
+      toStep: null,
+      toStatus: "stopped",
+      outcome: "stopped",
+      note: 'Stopped after step "write" (intercepted goto "research")',
+    })
+
+    // Unknown goto target on stopAfter still fails with invalid_directive instead of silently stopping.
+    const badGoto = reduceStepOutcome(
+      wf,
+      mGoto,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "goto", to: "missing" as never, hasInput: false, delayMs: null, note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(badGoto.machine.status).toBe("failed")
+    expect(badGoto.machine.error?.code).toBe("invalid_directive")
+
+    // Explicit done() on stopAfter is a natural completion (status "completed").
+    const mDone = createInitialMachineState(wf, init, { startAt: "write", stopAfter: "write" })
+    const naturalDone = reduceStepOutcome(
+      wf,
+      mDone,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "done", note: "finished naturally" },
+        output: { ok: true },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(naturalDone.machine.status).toBe("completed")
+    expect(naturalDone.transition?.outcome).toBe("done")
+    expect(naturalDone.transition?.note).toBe("finished naturally")
+
+    // Final step returning next() with stopAfter === finalStep completes naturally (status "completed").
+    const mFinal = createInitialMachineState(wf, init, { startAt: "review", stopAfter: "review" })
+    const finalNext = reduceStepOutcome(
+      wf,
+      mFinal,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "next", delayMs: null, note: null },
+        output: { approved: true },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(finalNext.machine.status).toBe("completed")
+    expect(finalNext.transition?.outcome).toBe("next")
+
+    // In-step retry(), waitFor(), and fail() still work normally on the stopAfter step.
+    const mFlow = createInitialMachineState(wf, init, { startAt: "write", stopAfter: "write" })
+    const retried = reduceStepOutcome(
+      wf,
+      mFlow,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "retry", hasInput: false, delayMs: null, note: "try again" },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(retried.machine.status).toBe("running")
+    expect(retried.machine.attempt).toBe(2)
+
+    const parked = reduceStepOutcome(
+      wf,
+      retried.machine,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "wait", signal: "review_ok", timeoutMs: 60_000, onTimeout: "fail" },
+        output: { draft: "v2" },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(parked.machine.status).toBe("waiting")
+
+    const resumed = reduceSignalReceived(
+      wf,
+      parked.machine,
+      { name: "review_ok", data: { ok: true }, nextState: init, patches: [] },
+      TS
+    )
+    const stoppedAfterWait = reduceStepOutcome(
+      wf,
+      resumed.machine,
+      {
+        kind: "directive",
+        phase: "pipe",
+        directive: { kind: "next", delayMs: null, note: null },
+        output: { draft: "v2" },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(stoppedAfterWait.machine.status).toBe("stopped")
+    expect(stoppedAfterWait.machine.finalOutput).toEqual({ draft: "v2" })
+
+    const failed = reduceStepOutcome(
+      wf,
+      mFlow,
+      {
+        kind: "directive",
+        phase: "run",
+        directive: { kind: "fail", code: "bad_input", message: "nope", note: null },
+        state: init,
+        patches: [],
+        metrics: null,
+      },
+      TS
+    )
+    expect(failed.machine.status).toBe("failed")
+  })
 })

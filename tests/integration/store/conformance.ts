@@ -176,6 +176,7 @@ export function defineStoreConformanceSuite(harness: StoreHarness): void {
           state: { n: 7 },
           externalKey: "article-1",
           scheduleId: null,
+          stopAfter: null,
           transitionSeq: 0,
           totalTransitions: 0,
           stepVisits: { a: 1 },
@@ -222,6 +223,42 @@ export function defineStoreConformanceSuite(harness: StoreHarness): void {
 
         const hourlyPage = await store.listRuns({ scheduleId: "wf:hourly" })
         expect(hourlyPage.data.map(r => r.id)).toEqual([hourly.id])
+      })
+
+      it("persists stopAfter on creation and output on stopped terminal transition", async () => {
+        const bounded = await store.createRun(newRun({ runId: "bounded-1", stopAfter: "b" }), {
+          createdAt: createdAt(1),
+          note: null,
+        })
+        expect(bounded.stopAfter).toBe("b")
+
+        expect(
+          await store.commitTransition({
+            runId: bounded.id,
+            seq: 1,
+            transition: event(1, "stopped"),
+            run: projection({ status: "stopped", currentStep: "b", totalTransitions: 1 }),
+            finalOutput: { partial: true },
+            updatedAt: createdAt(2),
+            finishedAt: createdAt(2),
+          })
+        ).toBe("applied")
+
+        const done = await store.getRun(bounded.id)
+        expect(done).toMatchObject({
+          status: "stopped",
+          stopAfter: "b",
+          output: { partial: true },
+          finishedAt: createdAt(2),
+        })
+        const listed = await store.listRuns({ workflowId: "wf", status: "stopped" })
+        expect(listed.data.map(r => r.id)).toEqual([bounded.id])
+        expect(listed.data[0]).toMatchObject({
+          status: "stopped",
+          stopAfter: "b",
+          output: { partial: true },
+        })
+        expect((await store.countRuns("wf")).status.stopped).toBe(1)
       })
 
       it("replays the same run for a repeated idempotency key", async () => {
@@ -854,7 +891,7 @@ export function defineStoreConformanceSuite(harness: StoreHarness): void {
         await store.createRun(newRun({ workflowId: "other" }), { createdAt: createdAt(4), note: null })
 
         expect(await store.countRuns("wf")).toEqual({
-          status: { pending: 0, running: 1, waiting: 1, sleeping: 0, completed: 1, failed: 0, canceled: 0 },
+          status: { pending: 0, running: 1, waiting: 1, sleeping: 0, completed: 1, stopped: 0, failed: 0, canceled: 0 },
           steps: [
             { step: "a", count: 1 },
             { step: "b", count: 1 },

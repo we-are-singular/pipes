@@ -5,6 +5,7 @@ import { describe, expect, expectTypeOf, it } from "vitest"
 import { z } from "zod"
 import { MAX_WAIT_TIMEOUT_MS, createStepHelpers } from "../../src/core/directives.js"
 import { getErrorMessage } from "../../src/core/errors.js"
+import { isStepReachable } from "../../src/core/workflow.js"
 import {
   NonRetriableError,
   PipeError,
@@ -1253,5 +1254,49 @@ describe("core/workflow & core/step", () => {
       schedule: { cron: "0 3 * * *", input: { tag: undefined } as unknown as { tag: string } },
     })
     expect(stripped.schedules[0]?.input).toEqual({})
+  })
+
+  it("evaluates static workflow graph reachability for stopAfter validation", () => {
+    const State = z.object({ n: z.number().default(0) })
+    const linear = defineWorkflow({
+      id: "linear-reach",
+      state: State,
+      steps: ({ step }) => [
+        step("a", { pipe: ({ next }) => next() }),
+        step("b", { pipe: ({ next }) => next() }),
+        step("c", { pipe: ({ next }) => next() }),
+      ],
+    })
+    expect(isStepReachable(linear, "a", "a")).toBe(true)
+    expect(isStepReachable(linear, "a", "c")).toBe(true)
+    expect(isStepReachable(linear, "b", "c")).toBe(true)
+    expect(isStepReachable(linear, "b", "a")).toBe(false)
+    expect(isStepReachable(linear, "c", "a")).toBe(false)
+    expect(isStepReachable(linear, "unknown", "unknown")).toBe(false)
+
+    const withStepBackward = defineWorkflow({
+      id: "step-back-reach",
+      state: State,
+      steps: ({ step }) => [
+        step("a", { pipe: ({ next }) => next() }),
+        step("b", { onExhausted: { goto: "a" }, pipe: ({ next }) => next() }),
+        step("c", { pipe: ({ next }) => next() }),
+      ],
+    })
+    expect(isStepReachable(withStepBackward, "b", "a")).toBe(true)
+    expect(isStepReachable(withStepBackward, "c", "a")).toBe(false)
+
+    const withDefaultBackward = defineWorkflow({
+      id: "default-back-reach",
+      state: State,
+      defaults: { onExhausted: { goto: "a" } },
+      steps: ({ step }) => [
+        step("a", { pipe: ({ next }) => next() }),
+        step("b", { onExhausted: "fail", pipe: ({ next }) => next() }),
+        step("c", { pipe: ({ next }) => next() }),
+      ],
+    })
+    expect(isStepReachable(withDefaultBackward, "b", "a")).toBe(true)
+    expect(isStepReachable(withDefaultBackward, "c", "a")).toBe(true)
   })
 })

@@ -23,6 +23,8 @@ const LOCKED_SQLITE_MIGRATION_HASHES: readonly string[] = [
   "1a251863affadd9e59c0cbf942a871169aa0c53c210a4418e09e157924d9e8ec",
   // Version 5
   "606d478cb135495a5ea70419af31373724b64b710be0b354eaf3f0396281702a",
+  // Version 6
+  "2d30a747ef8f0cf7546e5a2f65f5a10f5938bfca87e0a7b74072332b8f5f07b0",
 ]
 
 const LOCKED_POSTGRES_MIGRATION_HASHES: readonly string[] = [
@@ -36,6 +38,8 @@ const LOCKED_POSTGRES_MIGRATION_HASHES: readonly string[] = [
   "75313b1030f603aef1b11951d6bca92b0392d829654085bd96e49318ca740105",
   // Version 5
   "b555a5d490ca283c49a3b738432efac7ebfe8b1449ca29f23adbc72173efd7d6",
+  // Version 6
+  "ffefd532de0f3a809b4dc62994c27ab1139085f03c37330070cdb16da3056b74",
 ]
 
 function sha256Statements(statements: readonly string[]): string {
@@ -87,5 +91,12 @@ describe("pipesMigrations immutability", () => {
     expect(postgresV5[1]).toContain('"pipes_runs_schedule_created_idx"')
     expect(postgresV5[1]).toContain('ON "pipes"."pipes_runs"')
     expect(postgresV5[1]).toContain('"schedule_id" IS NOT NULL')
+  })
+
+  it("qualifies migration v6 stop_after column per dialect", () => {
+    const sqliteV6 = pipesMigrations(SQLITE_DIALECT)[5]!
+    const postgresV6 = pipesMigrations(POSTGRES_DIALECT)[5]!
+    expect(sqliteV6).toEqual(['ALTER TABLE "pipes_runs" ADD COLUMN "stop_after" TEXT'])
+    expect(postgresV6).toEqual(['ALTER TABLE "pipes"."pipes_runs" ADD COLUMN "stop_after" TEXT'])
   })
 })

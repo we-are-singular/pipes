@@ -174,7 +174,7 @@ export function defineClientParitySuite(harness: ClientHarness): void {
         ["record", { kind: "sink" }],
       ])
       expect(detail.counts).toEqual({
-        status: { pending: 0, running: 0, waiting: 0, sleeping: 0, completed: 0, failed: 0, canceled: 0 },
+        status: { pending: 0, running: 0, waiting: 0, sleeping: 0, completed: 0, stopped: 0, failed: 0, canceled: 0 },
         steps: [],
       })
       expect(await client.getWorkflowSummary("tally")).toEqual(detail.counts)
@@ -368,6 +368,7 @@ export function defineClientParitySuite(harness: ClientHarness): void {
         "state",
         "status",
         "stepVisits",
+        "stopAfter",
         "totalTransitions",
         "transitionSeq",
         "updatedAt",
@@ -900,6 +901,170 @@ export function defineClientParitySuite(harness: ClientHarness): void {
         client.signal(retriedOther.id, "release", {}),
       ])
       await Promise.all([waitDone(active.run.id), waitDone(blocker.run.id), waitDone(retriedOther.id)])
+    })
+
+    it("supports stopAfter bounded execution, status stopped, reachability validation, idempotency, and retry tri-state", async () => {
+      // Single-step execution stops after "count" with status "stopped" without executing "record".
+      const single = await client.trigger("tally", {
+        state: { n: 5 },
+        startAt: "count",
+        stopAfter: "count",
+        idempotencyKey: "stop-after-idem",
+      })
+      expect(single.created).toBe(true)
+      expect(single.run).toMatchObject({ stopAfter: "count" })
+
+      // Idempotent replay with same stopAfter returns the original run; differing stopAfter conflicts with 409.
+      const replay = await client.trigger("tally", {
+        state: { n: 5 },
+        startAt: "count",
+        stopAfter: "count",
+        idempotencyKey: "stop-after-idem",
+      })
+      expect(replay.created).toBe(false)
+      expect(replay.run.id).toBe(single.run.id)
+      expect(
+        await rejection(
+          client.trigger("tally", {
+            state: { n: 5 },
+            startAt: "count",
+            stopAfter: null,
+            idempotencyKey: "stop-after-idem",
+          })
+        )
+      ).toMatchObject({ name: "PipeError", code: "idempotency_conflict", status: 409 })
+
+      const singleDone = await waitDone(single.run.id)
+      expect(singleDone).toMatchObject({
+        status: "stopped",
+        currentStep: "count",
+        stopAfter: "count",
+        state: { n: 10 },
+        output: { doubled: 10 },
+        totalTransitions: 1,
+      })
+      expect((await client.listRuns({ workflowId: "tally", status: "stopped" })).data.map(r => r.id)).toContain(
+        single.run.id
+      )
+      expect((await client.listSteps(single.run.id)).data.map(step => step.stepId)).toEqual(["count"])
+      const singleHistory = await client.listHistory(single.run.id)
+      expect(singleHistory.data.at(-1)).toMatchObject({
+        outcome: "stopped",
+        fromStep: "count",
+        toStep: null,
+        toStatus: "stopped",
+        note: 'Stopped after step "count"',
+      })
+      // Stopped runs are final (not failed): retry(), cancel(), and signal() all reject cleanly.
+      expect(await rejection(client.retry(single.run.id))).toMatchObject({
+        name: "PipeError",
+        code: "run_not_retryable",
+        status: 409,
+      })
+      expect(await rejection(client.cancel(single.run.id))).toMatchObject({
+        name: "PipeError",
+        code: "run_finished",
+        status: 409,
+      })
+      expect(await rejection(client.signal(single.run.id, "anything", {}))).toMatchObject({
+        name: "PipeError",
+        code: "run_finished",
+        status: 410,
+      })
+
+      // Unknown, empty, and unreachable stopAfter values fail with 400 invalid_request.
+      expect(await rejection(client.trigger("tally", { state: {}, stopAfter: "nowhere" }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
+      expect(await rejection(client.trigger("tally", { state: {}, stopAfter: "" }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
+      expect(
+        await rejection(client.trigger("tally", { state: {}, startAt: "record", stopAfter: "count" }))
+      ).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
+
+      // Retry tri-state: omitted inherits persisted stopAfter, null clears it, step ID overrides it.
+      const failed = await client.trigger("typed-retry", {
+        input: { orderId: "stop-1", amount: 3 },
+        stopAfter: "charge",
+      })
+      const failedDone = await waitDone(failed.run.id)
+      expect(failedDone).toMatchObject({
+        status: "failed",
+        currentStep: "charge",
+        stopAfter: "charge",
+      })
+
+      // Omitted stopAfter inherits "charge" and stops before "ship" with status "stopped".
+      const inherited = await client.retry(failed.run.id, { patch: { shouldFailCharge: false } })
+      expect(inherited.stopAfter).toBe("charge")
+      const inheritedDone = await waitDone(inherited.id)
+      expect(inheritedDone).toMatchObject({
+        status: "stopped",
+        currentStep: "charge",
+        stopAfter: "charge",
+        output: { txId: "tx-inv-stop-1", cents: 300 },
+      })
+      expect((await client.listSteps(inherited.id)).data.map(step => step.stepId)).toEqual(["charge"])
+
+      // Explicit stopAfter: null clears the boundary and runs through "ship" to status "completed".
+      const cleared = await client.retry(failed.run.id, {
+        patch: { shouldFailCharge: false },
+        stopAfter: null,
+      })
+      expect(cleared.stopAfter).toBeNull()
+      const clearedDone = await waitDone(cleared.id)
+      expect(clearedDone).toMatchObject({
+        status: "completed",
+        currentStep: "ship",
+        stopAfter: null,
+        output: { tracking: "trk-tx-inv-stop-1" },
+      })
+      expect((await client.listSteps(cleared.id)).data.map(step => step.stepId)).toEqual(["charge", "ship"])
+
+      // Explicit step ID overrides persisted stopAfter; reaching the final step finishes with status "completed".
+      const overridden = await client.retry(failed.run.id, {
+        patch: { shouldFailCharge: false },
+        stopAfter: "ship",
+      })
+      expect(overridden.stopAfter).toBe("ship")
+      const overriddenDone = await waitDone(overridden.id)
+      expect(overriddenDone).toMatchObject({
+        status: "completed",
+        stopAfter: "ship",
+        output: { tracking: "trk-tx-inv-stop-1" },
+      })
+
+      expect(
+        await rejection(
+          client.retry(failed.run.id, {
+            startAt: "ship",
+            input: { txId: "tx-1", cents: 300 },
+          })
+        )
+      ).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
+      expect(await rejection(client.retry(failed.run.id, { stopAfter: "unknown" }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
+      expect(await rejection(client.retry(failed.run.id, { stopAfter: "" }))).toMatchObject({
+        name: "PipeError",
+        code: "invalid_request",
+        status: 400,
+      })
     })
   })
 }

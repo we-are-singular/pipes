@@ -130,6 +130,7 @@ describe("SqlitePipeStore", () => {
       { version: 3 },
       { version: 4 },
       { version: 5 },
+      { version: 6 },
     ])
     inspector.close()
   })
@@ -240,6 +241,7 @@ describe("SqlitePipeStore", () => {
       { version: 3 },
       { version: 4 },
       { version: 5 },
+      { version: 6 },
     ])
     const runColumns = (inspector.prepare("PRAGMA table_info('pipes_runs')").all() as { name: string }[]).map(
       col => col.name
@@ -247,6 +249,7 @@ describe("SqlitePipeStore", () => {
     expect(runColumns).toContain("input")
     expect(runColumns).toContain("output")
     expect(runColumns).toContain("unique_key")
+    expect(runColumns).toContain("stop_after")
     const stepColumns = (inspector.prepare("PRAGMA table_info('pipes_step_attempts')").all() as { name: string }[]).map(
       col => col.name
     )
@@ -339,6 +342,7 @@ describe("SqlitePipeStore", () => {
       { version: 3 },
       { version: 4 },
       { version: 5 },
+      { version: 6 },
     ])
     expect(
       inspector.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?").get(UNIQUE_ACTIVE_KEY_INDEX)
@@ -451,11 +455,13 @@ describe("SqlitePipeStore", () => {
       { version: 3 },
       { version: 4 },
       { version: 5 },
+      { version: 6 },
     ])
     const runColumns = (inspector.prepare("PRAGMA table_info('pipes_runs')").all() as { name: string }[]).map(
       col => col.name
     )
     expect(runColumns).toContain("unique_key")
+    expect(runColumns).toContain("stop_after")
     expect(
       inspector.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?").get(UNIQUE_ACTIVE_KEY_INDEX)
     ).toEqual({ name: UNIQUE_ACTIVE_KEY_INDEX })
@@ -553,5 +559,56 @@ describe("SqlitePipeStore", () => {
       .get(UNIQUE_ACTIVE_KEY_INDEX)
     inspector.close()
     expect(activeIndex).toEqual({ name: UNIQUE_ACTIVE_KEY_INDEX })
+  })
+
+  it("upgrades an existing v5 database cleanly to v6, defaulting legacy runs to stopAfter: null", async () => {
+    const path = newDatabaseFile()
+    const seed = new DatabaseSync(path)
+    seed.exec(`CREATE TABLE IF NOT EXISTS "${MIGRATIONS_TABLE}" ("version" INTEGER NOT NULL PRIMARY KEY)`)
+    const migrations = pipesMigrations({ schemaPrefix: "", json: "TEXT", timestamp: "TEXT" })
+    for (let i = 0; i < 5; i += 1) {
+      for (const sql of migrations[i]!) seed.exec(sql)
+    }
+    seed.prepare(`INSERT INTO "${MIGRATIONS_TABLE}" ("version") VALUES (1), (2), (3), (4), (5)`).run()
+    seed
+      .prepare(
+        `INSERT INTO "pipes_runs" ("namespace_id", "run_id", "workflow_id", "workflow_version", "external_key",
+           "retried_from_run_id", "schedule_id", "entity_key", "idempotency_key", "idempotency_hash", "unique_key",
+           "status", "current_step", "state", "input", "output", "waiting", "error", "metrics", "step_visits",
+           "total_transitions", "transition_seq", "created_at", "updated_at", "started_at", "finished_at")
+         VALUES ('default', 'v5-run', 'wf', '1', 'ext-v5', NULL, 'wf:daily', NULL, NULL, NULL, NULL,
+           'completed', 'a', '{"n":9}', NULL, '{"done":true}', NULL, NULL, '{"durationMs":0,"stepCount":1,"counters":{}}',
+           '{"a":1}', 1, 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z')`
+      )
+      .run()
+    seed.close()
+
+    const upgraded = new SqlitePipeStore(path, { namespace: "default" })
+    await upgraded.migrate()
+    try {
+      expect(await upgraded.getRun("v5-run")).toMatchObject({
+        id: "v5-run",
+        scheduleId: "wf:daily",
+        stopAfter: null,
+      })
+      const createdV6 = await upgraded.createRun(
+        {
+          runId: "v6-run",
+          workflowId: "wf",
+          workflowVersion: "1",
+          externalKey: null,
+          retriedFromRunId: null,
+          stopAfter: "b",
+          entityKey: null,
+          idempotencyKey: null,
+          startStep: "a",
+          state: { n: 10 },
+        },
+        { createdAt: "2026-01-01T00:00:02.000Z", note: null }
+      )
+      expect(createdV6).toMatchObject({ id: "v6-run", stopAfter: "b" })
+    } finally {
+      await upgraded.close()
+    }
   })
 })

@@ -538,4 +538,85 @@ describe("PipeClient, PipeServer, PipeApi, and TestPipeServer strong typing", ()
 
     expect(verifyTransform).toBeTypeOf("function")
   })
+
+  it("types stopAfter on trigger(), retry(), TestPipeServer, and narrows PipeRun.output to include the stopAfter step output", () => {
+    const httpClient = PipeClient.http<WorkerServer>({ baseUrl: "http://127.0.0.1:3000/v1" })
+
+    const verifyStopAfterTypes = async (
+      client: typeof httpClient,
+      inProcess: WorkerServer["client"],
+      testServer: TestPipeServer<{ region: string }, typeof workflows>
+    ) => {
+      // Single-step bounded trigger includes "charge"'s output ({ trackingHint: string }) in run.output.
+      const bounded = await client.trigger("order-flow", {
+        state: { orderId: "ord_1", amountCents: 1000 },
+        input: { cardToken: "tok_1" },
+        startAt: "charge",
+        stopAfter: "charge",
+      })
+      expectTypeOf(bounded.run.stopAfter).toEqualTypeOf<"charge" | "ship" | null>()
+      expectTypeOf(bounded.run.output).toEqualTypeOf<
+        { shipped: boolean; code: string } | { trackingHint: string } | null
+      >()
+
+      // Omitted or null stopAfter keeps default workflow output type.
+      const unbounded = await inProcess.trigger("order-flow", {
+        state: { orderId: "ord_2", amountCents: 1000 },
+        input: { cardToken: "tok_2" },
+        stopAfter: null,
+      })
+      expectTypeOf(unbounded.run.output).toEqualTypeOf<{ shipped: boolean; code: string } | null>()
+
+      // TestPipeServer.runUntilDone mirrors PipeClient stopAfter output narrowing.
+      const testDone = await testServer.runUntilDone("order-flow", {
+        state: { orderId: "ord_3", amountCents: 1000 },
+        input: { cardToken: "tok_3" },
+        stopAfter: "charge",
+      })
+      expectTypeOf(testDone.output).toEqualTypeOf<
+        { shipped: boolean; code: string } | { trackingHint: string } | null
+      >()
+
+      // getRun, waitForRun, TestPipeServer.waitForEnd, and listRuns({ status: "stopped" }) expose stopped step outputs.
+      const readStopped = await client.getRun<"order-flow", "charge">("run_1")
+      expectTypeOf(readStopped.output).toEqualTypeOf<
+        { shipped: boolean; code: string } | { trackingHint: string } | null
+      >()
+      const waitedStopped = await client.waitForRun<"order-flow", "charge">("run_1")
+      expectTypeOf(waitedStopped.output).toEqualTypeOf<
+        { shipped: boolean; code: string } | { trackingHint: string } | null
+      >()
+      const testWaited = await testServer.waitForEnd<"order-flow", "charge">("run_1")
+      expectTypeOf(testWaited.output).toEqualTypeOf<
+        { shipped: boolean; code: string } | { trackingHint: string } | null
+      >()
+      const stoppedPage = await client.listRuns({ workflowId: "order-flow", status: "stopped" })
+      expectTypeOf(stoppedPage.data[0]?.output).toEqualTypeOf<
+        { shipped: boolean; code: string } | { trackingHint: string } | null | undefined
+      >()
+
+      // RetryOptions accepts tri-state stopAfter: step ID, null, or omitted.
+      await client.retry("run_1", { stopAfter: "charge" })
+      await client.retry("run_1", { stopAfter: null })
+      await client.retry("run_1", {})
+
+      // Negative compile-time assertions:
+      await client.trigger("order-flow", {
+        state: { orderId: "ord_1", amountCents: 100 },
+        input: { cardToken: "tok_1" },
+        // @ts-expect-error invalid stopAfter step for order-flow
+        stopAfter: "intake",
+      })
+      await inProcess.trigger("order-flow", {
+        state: { orderId: "ord_1", amountCents: 100 },
+        input: { cardToken: "tok_1" },
+        // @ts-expect-error invalid stopAfter step on in-process client
+        stopAfter: "unknown",
+      })
+      // @ts-expect-error invalid stopAfter step on retry
+      await client.retry("run_1", { stopAfter: "nonexistent" })
+    }
+
+    expect(verifyStopAfterTypes).toBeTypeOf("function")
+  })
 })
