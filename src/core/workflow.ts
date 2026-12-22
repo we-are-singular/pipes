@@ -65,6 +65,8 @@ declare const PIPE_WORKFLOW_INPUT_OUTPUT_BRAND: unique symbol
 export const PIPE_WORKFLOW_OUTPUT_BRAND = Symbol.for("pipes/workflow-output")
 /** Type-only phantom brand carrying per-step raw input types keyed by step ID (for `startAt` typing). */
 export const PIPE_WORKFLOW_STEP_INPUTS_BRAND = Symbol.for("pipes/workflow-step-inputs")
+/** Type-only phantom brand carrying per-step validated output types keyed by step ID (for `stopAfter` typing). */
+export const PIPE_WORKFLOW_STEP_OUTPUTS_BRAND = Symbol.for("pipes/workflow-step-outputs")
 
 /** Normalizes the `Record<string, never>` context-free sentinel to `object` so mixed workflow tuples keep typed `TAppCtx`. */
 type WorkflowCtxBrandInput<TAppCtx> = [TAppCtx] extends [Record<string, never>] ? object : TAppCtx
@@ -165,6 +167,7 @@ export interface WorkflowDefinition<
   TOutput = unknown,
   TStepInputs extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
   TInputOut = TInput,
+  TStepOutputs extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
 > {
   readonly [PIPE_WORKFLOW_CTX_BRAND]?: (ctx: WorkflowCtxBrandInput<TAppCtx>) => void
   readonly [PIPE_WORKFLOW_STEP_SIGNALS_BRAND]?: readonly [TStepSignals]
@@ -172,6 +175,7 @@ export interface WorkflowDefinition<
   readonly [PIPE_WORKFLOW_INPUT_OUTPUT_BRAND]?: readonly [TInputOut]
   readonly [PIPE_WORKFLOW_OUTPUT_BRAND]?: readonly [TOutput]
   readonly [PIPE_WORKFLOW_STEP_INPUTS_BRAND]?: readonly [TStepInputs]
+  readonly [PIPE_WORKFLOW_STEP_OUTPUTS_BRAND]?: readonly [TStepOutputs]
   readonly id: TId
   readonly version: string
   readonly state: StandardSchemaV1<TStateIn, TStateOut>
@@ -197,9 +201,9 @@ export interface WorkflowDefinition<
 // oxlint-disable-next-line typescript/no-explicit-any
 export type AnyWorkflowDefinition<TAppCtx = any> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  | WorkflowDefinition<any, TAppCtx, any, string, any, any, any, any, any, any, any>
+  | WorkflowDefinition<any, TAppCtx, any, string, any, any, any, any, any, any, any, any>
   // oxlint-disable-next-line typescript/no-explicit-any
-  | WorkflowDefinition<any, Record<string, never>, any, string, any, any, any, any, any, any, any>
+  | WorkflowDefinition<any, Record<string, never>, any, string, any, any, any, any, any, any, any, any>
 
 /** Extract the workflow entry input type (`steps[0].input` raw input) from a `WorkflowDefinition`. */
 export type WorkflowInputOf<TWf> = TWf extends { readonly [PIPE_WORKFLOW_INPUT_BRAND]?: readonly [unknown] }
@@ -224,6 +228,15 @@ export type WorkflowStepInputOf<TWf, TStepId extends string> = TWf extends {
 }
   ? TStepId extends keyof NonNullable<TWf[typeof PIPE_WORKFLOW_STEP_INPUTS_BRAND]>[0]
     ? NonNullable<TWf[typeof PIPE_WORKFLOW_STEP_INPUTS_BRAND]>[0][TStepId]
+    : unknown
+  : unknown
+
+/** Extract the validated output type produced by `TStepId` in `TWf` (for `stopAfter` trigger typing). */
+export type WorkflowStepOutputOf<TWf, TStepId extends string> = TWf extends {
+  readonly [PIPE_WORKFLOW_STEP_OUTPUTS_BRAND]?: readonly [Readonly<Record<string, unknown>>]
+}
+  ? TStepId extends keyof NonNullable<TWf[typeof PIPE_WORKFLOW_STEP_OUTPUTS_BRAND]>[0]
+    ? NonNullable<TWf[typeof PIPE_WORKFLOW_STEP_OUTPUTS_BRAND]>[0][TStepId]
     : unknown
   : unknown
 
@@ -495,6 +508,10 @@ type InferStepsWorkflowOutput<TSteps extends readonly unknown[]> = [
 
 type InferStepInputsMap<TSteps extends readonly { readonly id: string }[]> = {
   readonly [K in TSteps[number]["id"]]: StepRawInputOf<Extract<TSteps[number], { readonly id: K }>>
+}
+
+type InferStepOutputsMap<TSteps extends readonly { readonly id: string }[]> = {
+  readonly [K in TSteps[number]["id"]]: StepOutputOf<Extract<TSteps[number], { readonly id: K }>>
 }
 
 type InvalidStepStateIds<TStateOut extends object, TStep> = TStep extends { readonly id: infer TId extends string }
@@ -864,6 +881,52 @@ function buildWorkflowGraph(
 }
 
 /**
+ * Determine whether `targetStep` is reachable from `startStep` along static workflow graph edges
+ * (`next` edges, per-step `onExhausted.goto` edges, and `defaults.onExhausted.goto` when not overridden).
+ */
+export function isStepReachable(
+  workflow: {
+    readonly steps: readonly string[]
+    readonly stepMap: Readonly<Record<string, Pick<StepBaseConfig<string>, "onExhausted">>>
+    readonly defaults: Pick<WorkflowDefaults<string>, "onExhausted">
+    toGraph(): WorkflowGraph
+  },
+  startStep: string,
+  targetStep: string
+): boolean {
+  if (startStep === targetStep) return workflow.steps.includes(startStep)
+  const graph = workflow.toGraph()
+  const adjacency = new Map<string, string[]>()
+  const addEdge = (from: string, to: string): void => {
+    const list = adjacency.get(from)
+    if (list) list.push(to)
+    else adjacency.set(from, [to])
+  }
+  for (const edge of graph.edges) addEdge(edge.from, edge.to)
+  const defaultExhausted = workflow.defaults.onExhausted
+  if (typeof defaultExhausted === "object" && "goto" in defaultExhausted) {
+    for (const stepId of workflow.steps) {
+      if (workflow.stepMap[stepId]?.onExhausted === undefined) {
+        addEdge(stepId, defaultExhausted.goto)
+      }
+    }
+  }
+  const visited = new Set<string>([startStep])
+  const queue: string[] = [startStep]
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    for (const next of adjacency.get(current) ?? []) {
+      if (next === targetStep) return true
+      if (!visited.has(next)) {
+        visited.add(next)
+        queue.push(next)
+      }
+    }
+  }
+  return false
+}
+
+/**
  * Define an executable workflow from either an array of `StepDefinition`s (`steps: [intake, draft]`)
  * or an inline callback (`steps: ({ step }) => [step("intake", ...), step("draft", ...)]`).
  */
@@ -909,7 +972,8 @@ export function defineWorkflow<
   InferStepsWorkflowInput<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>,
   InferStepsWorkflowOutput<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>,
   InferStepInputsMap<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>,
-  InferStepsWorkflowInputOutput<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>
+  InferStepsWorkflowInputOutput<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>,
+  InferStepOutputsMap<ResolvedWorkflowSteps<TFlatSteps, TInlineSteps>>
 > {
   if (!options.id || !ID_RE.test(options.id)) throw defError(`Invalid workflow id "${options.id}".`)
   const version = (options.version ?? "1").trim()

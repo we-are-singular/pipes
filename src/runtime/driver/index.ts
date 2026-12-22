@@ -102,6 +102,7 @@ export function createRunDriver(workflow: AnyWorkflow, deps: RunDriverDependenci
   ): Promise<RunResult> {
     let machine: Machine = createInitialMachineState(workflow, freeze(run.state, true), {
       startAt: run.startAt ?? undefined,
+      stopAfter: run.stopAfter ?? undefined,
       input: run.input,
       inputValidated: run.inputValidated,
     })

@@ -29,7 +29,12 @@ export function isTerminalRun(status: RunStatus): boolean {
   return TERMINAL_RUN_STATUS_SET.has(status)
 }
 
-/** Type guard for the four active and three terminal statuses a `PipeRun` can have. */
+/** True for terminal statuses that persist the final step's output on `pipes_runs.output`. */
+export function hasRunOutput(status: RunStatus): boolean {
+  return status === "completed" || status === "stopped"
+}
+
+/** Type guard for the four active and four terminal statuses a `PipeRun` can have. */
 export function isRunStatus(value: unknown): value is RunStatus {
   return typeof value === "string" && RUN_STATUSES.includes(value as RunStatus)
 }
@@ -89,6 +94,8 @@ export interface NewRun {
   readonly retriedFromRunId: string | null
   /** OpenWorkflow schedule ID when triggered by a cron schedule, or `null` for manual/retried runs. */
   readonly scheduleId?: string | null
+  /** Step boundary after which outgoing transitions halt the run with `status: "stopped"`, or `null`. */
+  readonly stopAfter?: string | null
   /** Entity key used to serialize overlapping runs (`overlap: "queue"`), or `null` when the run is not serialized. */
   readonly entityKey: string | null
   readonly idempotencyKey: string | null
@@ -176,7 +183,7 @@ export interface CommitTransitionParams {
   readonly seq: number
   readonly transition: MachineTransitionEvent
   readonly run: RunProjection
-  /** Final workflow output persisted to `pipes_runs.output` when `run.status === "completed"`. */
+  /** Final workflow output persisted to `pipes_runs.output` when `run.status` is `"completed"` or `"stopped"`. */
   readonly finalOutput?: unknown
   readonly updatedAt: string
   readonly finishedAt: string | null

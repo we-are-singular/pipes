@@ -6,6 +6,7 @@ import { isAfterKeyset, isBeforeKeyset, type Page, type PageRequest } from "../p
 import {
   emptyRunCounts,
   externalKeyConflict,
+  hasRunOutput,
   isTerminalRun,
   runFinished,
   runNotFound,
@@ -151,6 +152,7 @@ export class MemoryPipeStore implements PipeStore {
       externalKey: run.externalKey,
       retriedFromRunId: run.retriedFromRunId,
       scheduleId: run.scheduleId ?? null,
+      stopAfter: run.stopAfter ?? null,
       entityKey: run.entityKey,
       idempotencyHash: run.idempotencyHash ?? null,
       status: "pending",
@@ -315,8 +317,11 @@ export class MemoryPipeStore implements PipeStore {
       totalTransitions: params.run.totalTransitions,
       stepVisits: clone(params.run.stepVisits),
     }
-    const finalOutput =
-      params.run.status === "completed" ? (params.finalOutput === undefined ? null : clone(params.finalOutput)) : null
+    const finalOutput = hasRunOutput(params.run.status)
+      ? params.finalOutput === undefined
+        ? null
+        : clone(params.finalOutput)
+      : null
     const finalize = params.finalize
       ? {
           ...params.finalize,
@@ -619,7 +624,7 @@ export class MemoryPipeStore implements PipeStore {
     run.status = projection.status
     run.currentStep = projection.currentStep
     run.state = projection.state
-    run.output = projection.status === "completed" ? finalOutput : null
+    run.output = hasRunOutput(projection.status) ? finalOutput : null
     run.waiting = projection.waiting
     run.error = projection.error
     run.metrics = projection.metrics

@@ -128,7 +128,11 @@ class TestPipeServer<
   async trigger<
     TId extends WorkflowIdArg<TWorkflows>,
     const TStartAt extends TriggerStartAtArg<TWorkflows, TId> = undefined,
-  >(workflowId: TId, options: TriggerCallOptions<TWorkflows, TId, TStartAt>): Promise<RunForWorkflow<TWorkflows, TId>>
+    const TStopAfter extends TriggerStartAtArg<TWorkflows, TId> = undefined,
+  >(
+    workflowId: TId,
+    options: TriggerCallOptions<TWorkflows, TId, TStartAt, TStopAfter>
+  ): Promise<RunForWorkflow<TWorkflows, TId, TStopAfter>>
   async trigger<TId extends OptionalTriggerWorkflowIds<TWorkflows>>(
     workflowId: TId
   ): Promise<RunForWorkflow<TWorkflows, TId>>
@@ -138,15 +142,16 @@ class TestPipeServer<
     return result.run
   }
 
-  /** Trigger a run and resolve once it reaches a terminal status (`completed`, `failed`, or `canceled`). */
+  /** Trigger a run and resolve once it reaches a terminal status (`completed`, `stopped`, `failed`, or `canceled`). */
   async runUntilDone<
     TId extends WorkflowIdArg<TWorkflows>,
     const TStartAt extends TriggerStartAtArg<TWorkflows, TId> = undefined,
+    const TStopAfter extends TriggerStartAtArg<TWorkflows, TId> = undefined,
   >(
     workflowId: TId,
-    options: TriggerCallOptions<TWorkflows, TId, TStartAt>,
+    options: TriggerCallOptions<TWorkflows, TId, TStartAt, TStopAfter>,
     wait?: WaitOptions
-  ): Promise<RunForWorkflow<TWorkflows, TId>>
+  ): Promise<RunForWorkflow<TWorkflows, TId, TStopAfter>>
   async runUntilDone<TId extends OptionalTriggerWorkflowIds<TWorkflows>>(
     workflowId: TId,
     options?: undefined,
@@ -162,11 +167,12 @@ class TestPipeServer<
   async runUntilWaiting<
     TId extends WorkflowIdArg<TWorkflows>,
     const TStartAt extends TriggerStartAtArg<TWorkflows, TId> = undefined,
+    const TStopAfter extends TriggerStartAtArg<TWorkflows, TId> = undefined,
   >(
     workflowId: TId,
-    options: TriggerCallOptions<TWorkflows, TId, TStartAt>,
+    options: TriggerCallOptions<TWorkflows, TId, TStartAt, TStopAfter>,
     wait?: WaitOptions
-  ): Promise<RunForWorkflow<TWorkflows, TId>>
+  ): Promise<RunForWorkflow<TWorkflows, TId, TStopAfter>>
   async runUntilWaiting<TId extends OptionalTriggerWorkflowIds<TWorkflows>>(
     workflowId: TId,
     options?: undefined,
@@ -202,25 +208,29 @@ class TestPipeServer<
   }
 
   /** Resolve with the run as soon as it reaches `target` status or satisfies `target(run)`. */
-  waitFor<TId extends WorkflowIdArg<TWorkflows> = WorkflowIdArg<TWorkflows>>(
+  waitFor<
+    TId extends WorkflowIdArg<TWorkflows> = WorkflowIdArg<TWorkflows>,
+    const TStopAfter extends TriggerStartAtArg<TWorkflows, TId> = undefined,
+  >(
     runId: string,
-    target: RunStatus | ((run: RunForWorkflow<TWorkflows, TId>) => boolean),
+    target: RunStatus | ((run: RunForWorkflow<TWorkflows, TId, TStopAfter>) => boolean),
     options: WaitOptions = {}
-  ): Promise<RunForWorkflow<TWorkflows, TId>> {
-    const until = typeof target === "string" ? (run: RunForWorkflow<TWorkflows, TId>) => run.status === target : target
-    return this.client.waitForRun<TId>(runId, {
+  ): Promise<RunForWorkflow<TWorkflows, TId, TStopAfter>> {
+    const until =
+      typeof target === "string" ? (run: RunForWorkflow<TWorkflows, TId, TStopAfter>) => run.status === target : target
+    return this.client.waitForRun<TId, TStopAfter>(runId, {
       until,
       timeoutMs: options.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS,
       pollIntervalMs: RUN_POLL_MS,
     })
   }
 
-  /** Resolve once the run is `completed`, `failed`, or `canceled`, with its final state. */
-  waitForEnd<TId extends WorkflowIdArg<TWorkflows> = WorkflowIdArg<TWorkflows>>(
-    runId: string,
-    options?: WaitOptions
-  ): Promise<RunForWorkflow<TWorkflows, TId>> {
-    return this.client.waitForRun<TId>(runId, {
+  /** Resolve once the run is `completed`, `stopped`, `failed`, or `canceled`, with its final state. */
+  waitForEnd<
+    TId extends WorkflowIdArg<TWorkflows> = WorkflowIdArg<TWorkflows>,
+    const TStopAfter extends TriggerStartAtArg<TWorkflows, TId> = undefined,
+  >(runId: string, options?: WaitOptions): Promise<RunForWorkflow<TWorkflows, TId, TStopAfter>> {
+    return this.client.waitForRun<TId, TStopAfter>(runId, {
       timeoutMs: options?.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS,
       pollIntervalMs: RUN_POLL_MS,
     })

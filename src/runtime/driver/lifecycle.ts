@@ -8,7 +8,14 @@ import type { WorkflowDefinition } from "../../core/workflow.js"
 import type { AbortRegistry } from "../abort-registry.js"
 import { SINGLE_ATTEMPT_POLICY } from "../engine/budget.js"
 import { emitHook, type PipeHookRegistry, type RunEvent, type StepEvent } from "../hooks.js"
-import { isTerminalRun, type CommitResult, type PipeStore, type RunProjection, type StepFinalize } from "../store.js"
+import {
+  hasRunOutput,
+  isTerminalRun,
+  type CommitResult,
+  type PipeStore,
+  type RunProjection,
+  type StepFinalize,
+} from "../store.js"
 import type { ContextLifecycle } from "./context-lifecycle.js"
 
 /** JSON input OpenWorkflow persists with the run and hands back on every replay. */
@@ -27,6 +34,8 @@ export interface RunInput {
   readonly inputValidated?: boolean
   /** Step to start at, or `null` for the first step. */
   readonly startAt: string | null
+  /** Step boundary after which outgoing transitions halt the run with `status: "stopped"`, or `null`/omitted. */
+  readonly stopAfter?: string | null
 }
 
 /** Summary the workflow function returns to OpenWorkflow once the pipes run has halted. */
@@ -90,7 +99,8 @@ export function isRunInput(value: unknown): value is RunInput {
     typeof value.workflowId === "string" &&
     typeof value.workflowVersion === "string" &&
     isPlainObject(value.state) &&
-    (value.startAt === null || typeof value.startAt === "string")
+    (value.startAt === null || typeof value.startAt === "string") &&
+    (value.stopAfter === undefined || value.stopAfter === null || typeof value.stopAfter === "string")
   )
 }
 
@@ -114,9 +124,10 @@ export function runEventOfMachine(runId: string, run: RunInput, current: Machine
     externalKey: run.externalKey,
     retriedFromRunId: run.retriedFromRunId,
     scheduleId: run.scheduleId ?? null,
+    stopAfter: current.stopAfter,
     ...projectionOf(current),
     input: run.input === undefined ? null : run.input,
-    output: current.status === "completed" ? (current.finalOutput === undefined ? null : current.finalOutput) : null,
+    output: hasRunOutput(current.status) ? (current.finalOutput === undefined ? null : current.finalOutput) : null,
     transitionSeq: current.transitionSeq,
   }
 }
@@ -230,6 +241,8 @@ export async function fireHooks(
   }
   if (next.status === "completed") {
     await emitHook(deps.hooks, deps.logger, "workflow:complete", runEventOfMachine(runId, run, next))
+  } else if (next.status === "stopped") {
+    await emitHook(deps.hooks, deps.logger, "workflow:stop", runEventOfMachine(runId, run, next))
   } else if (next.status === "failed") {
     await emitHook(deps.hooks, deps.logger, "workflow:fail", runEventOfMachine(runId, run, next))
   }
@@ -252,7 +265,7 @@ export async function commitTransition(
       seq: transition.seq,
       transition,
       run: projectionOf(next),
-      ...(next.status === "completed" ? { finalOutput: next.finalOutput === undefined ? null : next.finalOutput } : {}),
+      ...(hasRunOutput(next.status) ? { finalOutput: next.finalOutput === undefined ? null : next.finalOutput } : {}),
       updatedAt: at,
       finishedAt: isTerminalRun(next.status) ? at : null,
       ...(finalize ? { finalize } : {}),

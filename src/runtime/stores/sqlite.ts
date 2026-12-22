@@ -7,6 +7,7 @@ import type { Page, PageRequest } from "../pagination.js"
 import {
   ACTIVE_RUN_STATUSES_SQL,
   externalKeyConflict,
+  hasRunOutput,
   isTerminalRun,
   toPipeRun,
   type CommitResult,
@@ -150,7 +151,7 @@ export class SqlitePipeStore implements PipeStore {
 
         this.#execute(
           `INSERT INTO "pipes_runs" ("namespace_id", "idempotency_key", "unique_key", ${RUN_COLUMNS})
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, NULL, NULL, ?, ?, 0, 0, ?, ?, NULL, NULL)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, NULL, NULL, ?, ?, 0, 0, ?, ?, NULL, NULL)`,
           this.namespace,
           run.idempotencyKey,
           run.uniqueKey ?? null,
@@ -160,6 +161,7 @@ export class SqlitePipeStore implements PipeStore {
           run.externalKey,
           run.retriedFromRunId,
           run.scheduleId ?? null,
+          run.stopAfter ?? null,
           run.entityKey,
           run.idempotencyHash ?? null,
           run.startStep,
@@ -305,8 +307,11 @@ export class SqlitePipeStore implements PipeStore {
         stringify(t.metrics),
         t.createdAt
       )
-      const finalOutput =
-        params.run.status === "completed" ? (params.finalOutput === undefined ? null : params.finalOutput) : null
+      const finalOutput = hasRunOutput(params.run.status)
+        ? params.finalOutput === undefined
+          ? null
+          : params.finalOutput
+        : null
       this.#project(params.runId, params.seq, params.run, finalOutput, params.updatedAt, params.finishedAt)
       if (params.finalize) this.#finalize(params.runId, params.finalize)
       if (isTerminalRun(params.run.status)) this.#terminate(params.runId)
@@ -724,7 +729,7 @@ export class SqlitePipeStore implements PipeStore {
       projection.status,
       projection.currentStep,
       stringify(projection.state),
-      projection.status === "completed" ? stringify(finalOutput) : null,
+      hasRunOutput(projection.status) ? stringify(finalOutput) : null,
       stringify(projection.waiting),
       stringify(projection.error),
       stringify(projection.metrics),

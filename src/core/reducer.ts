@@ -39,6 +39,8 @@ export interface WorkflowMachineState<
 > {
   readonly status: RunStatus
   readonly currentStep: TStepId | null
+  /** Optional step boundary after which outgoing transitions (`next()` / `goto()`) halt the run with `status: "stopped"`. */
+  readonly stopAfter: TStepId | null
   readonly state: DeepReadonly<TState>
   /** Active step input payload passed into the current step (seeded from `run.input`). */
   readonly activeInput: unknown
@@ -218,11 +220,12 @@ export function computeRetryBackoffMs(policy: StepRetryPolicy | undefined, infra
 
 export interface CreateInitialMachineStateOptions<TStepId extends string = string> {
   readonly startAt?: TStepId
+  readonly stopAfter?: TStepId | null
   readonly input?: unknown
   readonly inputValidated?: boolean
 }
 
-/** Build the initial machine state at run start (optionally starting at `startAt` with primer `input`). */
+/** Build the initial machine state at run start (optionally starting at `startAt` with primer `input` and `stopAfter` boundary). */
 export function createInitialMachineState<TState extends object, TStepIds extends readonly string[]>(
   workflow: ReducibleWorkflow<TState, TStepIds>,
   initialState: DeepReadonly<TState>,
@@ -234,9 +237,16 @@ export function createInitialMachineState<TState extends object, TStepIds extend
       code: "definition_error",
     })
   }
+  const stopAfter = options.stopAfter ?? null
+  if (stopAfter !== null && !workflow.steps.includes(stopAfter)) {
+    throw new PipeError(`Invalid stopAfter step "${stopAfter}" for workflow "${workflow.id}".`, {
+      code: "definition_error",
+    })
+  }
   return {
     status: "running",
     currentStep: startStep,
+    stopAfter,
     state: initialState,
     activeInput: options.input,
     activeInputValidated: options.inputValidated ?? false,
@@ -348,7 +358,7 @@ function emit<TState extends object, TStepId extends string>(
 
 function completeRun<TState extends object, TStepIds extends readonly string[]>(
   c: HopContext<TState, TStepIds>,
-  outcome: "next" | "done",
+  outcome: "next" | "done" | "stopped",
   finalOutput: unknown,
   note: string | null
 ): ReducerResult<TState, TStepIds[number]> {
@@ -356,7 +366,7 @@ function completeRun<TState extends object, TStepIds extends readonly string[]>(
     c.machine,
     {
       ...CLEARED_EPHEMERAL,
-      status: "completed",
+      status: outcome === "stopped" ? "stopped" : "completed",
       state: c.state,
       history: c.history,
       parkedOutput: undefined,
@@ -948,6 +958,13 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
       const delayMs = directive.delayMs
       const hasDelay = delayMs !== null && delayMs > 0
       if (nextStep) {
+        if (machine.stopAfter === currentStep) {
+          const finalOutput = stepOutput === undefined ? null : stepOutput
+          const note = directive.note
+            ? `Stopped after step "${currentStep}": ${directive.note}`
+            : `Stopped after step "${currentStep}"`
+          return completeRun(c, "stopped", finalOutput, note)
+        }
         return enterStep(c, nextStep, {
           outcome: "next",
           note: directive.note,
@@ -1031,6 +1048,13 @@ export function reduceStepOutcome<TState extends object, TStepIds extends readon
         error: null,
         metrics: outcome.metrics,
       })
+      if (machine.stopAfter === currentStep) {
+        const finalOutput = stepOutput === undefined ? null : stepOutput
+        const note = directive.note
+          ? `Stopped after step "${currentStep}" (intercepted goto "${directive.to}"): ${directive.note}`
+          : `Stopped after step "${currentStep}" (intercepted goto "${directive.to}")`
+        return completeRun(makeCtx(nextHistory, stepOutput), "stopped", finalOutput, note)
+      }
       const replayed = directive.hasInput ? null : findLastStepInput(nextHistory, directive.to)
       const nextInput = directive.hasInput ? directive.input : replayed!.input
       const nextInputValidated = directive.hasInput ? false : replayed!.found

@@ -7,6 +7,7 @@ import type { Page, PageRequest } from "../pagination.js"
 import {
   ACTIVE_RUN_STATUSES_SQL,
   externalKeyConflict,
+  hasRunOutput,
   isTerminalRun,
   toPipeRun,
   type CommitResult,
@@ -182,7 +183,7 @@ export class PostgresPipeStore implements PipeStore {
         await tx`INSERT INTO ${tx.unsafe(this.#runs)} ("namespace_id", "idempotency_key", "unique_key", ${tx.unsafe(RUN_COLUMNS)})
           VALUES (
             ${this.namespace}, ${run.idempotencyKey}, ${run.uniqueKey ?? null}, ${run.runId}, ${run.workflowId}, ${run.workflowVersion},
-            ${run.externalKey}, ${run.retriedFromRunId}, ${run.scheduleId ?? null}, ${run.entityKey}, ${run.idempotencyHash ?? null}, 'pending',
+            ${run.externalKey}, ${run.retriedFromRunId}, ${run.scheduleId ?? null}, ${run.stopAfter ?? null}, ${run.entityKey}, ${run.idempotencyHash ?? null}, 'pending',
             ${run.startStep}, ${tx.json(run.state)}, ${jsonbOrNull(tx, run.input)}, NULL, NULL, NULL,
             ${tx.json(createEmptyRunMetrics())}, ${tx.json({ [run.startStep]: 1 })}, 0, 0, ${options.createdAt},
             ${options.createdAt}, NULL, NULL
@@ -299,8 +300,11 @@ export class PostgresPipeStore implements PipeStore {
           ${t.fromStatus}, ${t.toStatus}, ${t.outcome}, ${t.visit}, ${t.attempt}, ${jsonbOrNull(tx, t.patches)},
           ${t.note}, ${jsonbOrNull(tx, t.metrics)}, ${t.createdAt}
         )`
-      const finalOutput =
-        params.run.status === "completed" ? (params.finalOutput === undefined ? null : params.finalOutput) : null
+      const finalOutput = hasRunOutput(params.run.status)
+        ? params.finalOutput === undefined
+          ? null
+          : params.finalOutput
+        : null
       await this.#project(tx, params.runId, params.seq, params.run, finalOutput, params.updatedAt, params.finishedAt)
       if (params.finalize) await this.#finalize(tx, params.runId, params.finalize)
       if (isTerminalRun(params.run.status)) await this.#terminate(tx, params.runId)
@@ -752,7 +756,7 @@ export class PostgresPipeStore implements PipeStore {
   ): Promise<void> {
     await q`UPDATE ${q.unsafe(this.#runs)} SET "status" = ${projection.status}, "current_step" = ${projection.currentStep},
       "state" = ${q.json(projection.state)},
-      "output" = ${projection.status === "completed" ? jsonbOrNull(q, finalOutput) : null},
+      "output" = ${hasRunOutput(projection.status) ? jsonbOrNull(q, finalOutput) : null},
       "waiting" = ${jsonbOrNull(q, projection.waiting)},
       "error" = ${jsonbOrNull(q, projection.error)}, "metrics" = ${q.json(projection.metrics)},
       "step_visits" = ${q.json(projection.stepVisits)}, "total_transitions" = ${projection.totalTransitions},

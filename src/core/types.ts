@@ -42,7 +42,7 @@ export type StepExecutionPhase = "run" | "pipe"
 export const ACTIVE_RUN_STATUSES = ["pending", "running", "waiting", "sleeping"] as const
 
 /** The statuses of a run that will never move again. */
-export const TERMINAL_RUN_STATUSES = ["completed", "failed", "canceled"] as const
+export const TERMINAL_RUN_STATUSES = ["completed", "stopped", "failed", "canceled"] as const
 
 /** Every status a run can be in. Derived from the two lists, so none is declared in only one place. */
 export type RunStatus = (typeof ACTIVE_RUN_STATUSES)[number] | (typeof TERMINAL_RUN_STATUSES)[number]
@@ -121,12 +121,14 @@ export interface PipeRun<
   readonly retriedFromRunId: string | null
   /** OpenWorkflow schedule ID when triggered by a cron schedule, or `null` for manual/retried runs. */
   readonly scheduleId: string | null
+  /** Step boundary after which outgoing transitions halt the run with `status: "stopped"`, or `null`. */
+  readonly stopAfter: TStepId | null
   readonly status: RunStatus
   readonly currentStep: TStepId | null
   readonly state: DeepReadonly<TState>
   /** Immutable workflow primer input passed at trigger/retry time, or `null`. */
   readonly input: TInput | null
-  /** Final step output when the run completed, or `null`. */
+  /** Final step output when the run reached `"completed"` or `"stopped"`, or `null`. */
   readonly output: TOutput | null
   readonly waiting: WaitInfo | null
   readonly error: RunError | null
@@ -242,6 +244,7 @@ export interface TransitionRecord<TStepId extends string = string> {
     | "created"
     | "next"
     | "done"
+    | "stopped"
     | "goto"
     | "retry"
     | "infra_retry"

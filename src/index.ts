@@ -84,6 +84,7 @@ export {
   type WorkflowScheduleEntry,
   type WorkflowScheduleInput,
   type WorkflowStepInputOf,
+  type WorkflowStepOutputOf,
 } from "./core/workflow.js"
 
 // Durable Runtime & Client

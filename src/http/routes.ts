@@ -89,6 +89,7 @@ export function createPipeRouter({ client, logger, maxBodyBytes, ready }: PipeRo
       ...(Object.hasOwn(body, "input") ? { input: body.input } : {}),
       externalKey: optionalString(body.externalKey, "externalKey") ?? null,
       startAt: optionalString(body.startAt, "startAt") ?? null,
+      stopAfter: optionalString(body.stopAfter, "stopAfter") ?? null,
       idempotencyKey: idempotencyKey(c, body),
     })
     return ok(run, created ? 201 : 200)
@@ -113,8 +114,11 @@ export function createPipeRouter({ client, logger, maxBodyBytes, ready }: PipeRo
     const body = await readJsonObject(c.req.raw)
     // Preserve `undefined` (resume `source.currentStep`) vs `null` (restart at `steps[0]`).
     const startAt = body.startAt === null ? null : optionalString(body.startAt, "startAt")
+    // Preserve `undefined` (inherit `source.stopAfter`) vs `null` (clear stop boundary).
+    const stopAfter = body.stopAfter === null ? null : optionalString(body.stopAfter, "stopAfter")
     const run = await client.retry(c.req.param("runId"), {
       startAt,
+      stopAfter,
       patch: optionalStrictObject(body.patch, "patch"),
       ...(Object.hasOwn(body, "input") ? { input: body.input } : {}),
       note: optionalString(body.note, "note"),

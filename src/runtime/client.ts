@@ -21,15 +21,17 @@ import type {
   WorkflowGraph,
   WorkflowOverlap,
 } from "../core/types.js"
-import type {
-  AnyWorkflowDefinition,
-  InferWorkflowInput as CoreInferWorkflowInput,
-  InferWorkflowOutput as CoreInferWorkflowOutput,
-  WorkflowDefinition,
-  WorkflowInputOf,
-  WorkflowInputOutputOf,
-  WorkflowScheduleEntry,
-  WorkflowStepInputOf,
+import {
+  isStepReachable,
+  type AnyWorkflowDefinition,
+  type InferWorkflowInput as CoreInferWorkflowInput,
+  type InferWorkflowOutput as CoreInferWorkflowOutput,
+  type WorkflowDefinition,
+  type WorkflowInputOf,
+  type WorkflowInputOutputOf,
+  type WorkflowScheduleEntry,
+  type WorkflowStepInputOf,
+  type WorkflowStepOutputOf,
 } from "../core/workflow.js"
 import { openControlBus } from "./control-bus.js"
 import { parseDatabaseConfig, type DatabaseConfig } from "./database.js"
@@ -127,6 +129,8 @@ export type TriggerOptions<
     readonly externalKey?: string | null
     /** Step to start at instead of the first one. */
     readonly startAt?: TStepId | null
+    /** Step after which outgoing transitions (`next()` / `goto()`) halt the run with `status: "stopped"`. */
+    readonly stopAfter?: TStepId | null
     /** Replaying the same key returns the original run instead of creating a second one. */
     readonly idempotencyKey?: string | null
   }
@@ -163,6 +167,8 @@ export interface SignalReceipt {
 export interface RetryOptions<TStatePatch = Record<string, unknown>, TStepId extends string = string> {
   /** Step the new run starts at (default: the step the source run stopped on). */
   readonly startAt?: TStepId | null
+  /** Step after which outgoing transitions halt the run (`undefined` inherits source run's `stopAfter`; `null` clears it). */
+  readonly stopAfter?: TStepId | null
   /** Partial state object applied to the source run's final state before the new run starts. */
   readonly patch?: TStatePatch
   /** Optional explicit input override for the target entry step. */
@@ -200,7 +206,20 @@ type WorkflowById<TWorkflows extends readonly AnyWorkflowDefinition<any>[], TId 
 type NormalizeRunPayload<T> =
   IsAny<T> extends true ? unknown : [Exclude<T, void | undefined>] extends [never] ? null : Exclude<T, void | undefined>
 
-type RunOfSingleWorkflow<TWf> =
+type ResolvedStopOutput<TWf, TDefaultOutput, TStopAfter> =
+  IsAny<TStopAfter> extends true
+    ? unknown
+    : [TStopAfter] extends [never]
+      ? TDefaultOutput
+      :
+          | TDefaultOutput
+          | (Exclude<TStopAfter, null | undefined> extends infer TStep extends string
+              ? [TStep] extends [never]
+                ? never
+                : WorkflowStepOutputOf<TWf, TStep>
+              : never)
+
+type RunOfSingleWorkflow<TWf, TStopAfter = undefined> =
   // oxlint-disable-next-line typescript/no-explicit-any
   TWf extends WorkflowDefinition<
     infer TStateOut,
@@ -221,13 +240,15 @@ type RunOfSingleWorkflow<TWf> =
     // oxlint-disable-next-line typescript/no-explicit-any
     any,
     // oxlint-disable-next-line typescript/no-explicit-any
+    any,
+    // oxlint-disable-next-line typescript/no-explicit-any
     any
   >
     ? PipeRun<
         IsAny<TStateOut> extends true ? Record<string, unknown> : TStateOut,
         TStepIds extends readonly string[] ? TStepIds[number] : string,
         NormalizeRunPayload<WorkflowInputOutputOf<TWf>>,
-        NormalizeRunPayload<TOutput>
+        NormalizeRunPayload<ResolvedStopOutput<TWf, TOutput, TStopAfter>>
       >
     : PipeRun<Record<string, unknown>, string>
 
@@ -235,17 +256,18 @@ export type RunForWorkflow<
   // oxlint-disable-next-line typescript/no-explicit-any
   TWorkflows extends readonly AnyWorkflowDefinition<any>[],
   TId extends string = WorkflowIdArg<TWorkflows>,
+  TStopAfter extends string | null | undefined = undefined,
 > =
   IsAny<TId> extends true
     ? // oxlint-disable-next-line typescript/no-explicit-any
       PipeRun<any, any, any, any>
     : IsWideWorkflows<TWorkflows> extends true
       ? PipeRun<Record<string, unknown>, string>
-      : RunOfSingleWorkflow<WorkflowById<TWorkflows, TId>>
+      : RunOfSingleWorkflow<WorkflowById<TWorkflows, TId>, TStopAfter>
 
 type StateInOfWorkflow<TWf> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<any, any, any, any, infer TStateIn, any, any, any, any, any, any>
+  TWf extends WorkflowDefinition<any, any, any, any, infer TStateIn, any, any, any, any, any, any, any>
     ? IsAny<TStateIn> extends true
       ? Record<string, unknown>
       : TStateIn
@@ -270,12 +292,14 @@ type TriggerOptionsOfSingle<TWf, TStartAt> = TriggerOptions<
   ResolvedStartInput<TWf, TStartAt>
 >
 
-type TriggerCallOptionsOfSingle<TWf, TStartAt> = TriggerStateField<StateInOfWorkflow<TWf>> &
+type TriggerCallOptionsOfSingle<TWf, TStartAt, TStopAfter> = TriggerStateField<StateInOfWorkflow<TWf>> &
   TriggerInputField<ResolvedStartInput<TWf, TStartAt>> & {
     /** Free-form business key to find the run by later. */
     readonly externalKey?: string | null
     /** Step to start at instead of the first one. */
     readonly startAt?: TStartAt
+    /** Step after which outgoing transitions (`next()` / `goto()`) halt the run with `status: "stopped"`. */
+    readonly stopAfter?: TStopAfter
     /** Replaying the same key returns the original run instead of creating a second one. */
     readonly idempotencyKey?: string | null
   }
@@ -309,13 +333,14 @@ export type TriggerCallOptions<
   TWorkflows extends readonly AnyWorkflowDefinition<any>[],
   TId extends string = WorkflowIdArg<TWorkflows>,
   TStartAt extends string | null | undefined = undefined,
+  TStopAfter extends string | null | undefined = TriggerStartAtArg<TWorkflows, TId>,
 > =
   IsAny<TId> extends true
     ? // oxlint-disable-next-line typescript/no-explicit-any
       TriggerOptions<any, string, any>
     : IsWideWorkflows<TWorkflows> extends true
       ? TriggerOptions<Record<string, unknown>, string, unknown>
-      : TriggerCallOptionsOfSingle<WorkflowById<TWorkflows, TId>, TStartAt>
+      : TriggerCallOptionsOfSingle<WorkflowById<TWorkflows, TId>, TStartAt, TStopAfter>
 
 type IsWorkflowTriggerOptional<TWf> =
   Record<string, never> extends StateInOfWorkflow<TWf>
@@ -342,7 +367,7 @@ export type OptionalTriggerWorkflowIds<
 
 type StepIdsOfWorkflow<TWf> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<any, any, infer TStepIds, any, any, any, any, any, any, any, any>
+  TWf extends WorkflowDefinition<any, any, infer TStepIds, any, any, any, any, any, any, any, any, any>
     ? IsAny<TStepIds> extends true
       ? string
       : TStepIds extends readonly string[]
@@ -352,7 +377,7 @@ type StepIdsOfWorkflow<TWf> =
 
 type StateOutOfWorkflow<TWf> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<infer TStateOut, any, any, any, any, any, any, any, any, any, any>
+  TWf extends WorkflowDefinition<infer TStateOut, any, any, any, any, any, any, any, any, any, any, any>
     ? IsAny<TStateOut> extends true
       ? Record<string, unknown>
       : TStateOut
@@ -362,12 +387,13 @@ export type ListRunsFilterFor<
   // oxlint-disable-next-line typescript/no-explicit-any
   TWorkflows extends readonly AnyWorkflowDefinition<any>[],
   TId extends WorkflowIdArg<TWorkflows> | undefined = undefined,
+  TStatus extends RunStatus | undefined = RunStatus | undefined,
 > =
   IsAny<TId> extends true
     ? ListRunsFilter
     : {
         readonly workflowId?: TId
-        readonly status?: RunStatus
+        readonly status?: TStatus
         readonly step?: IsWideWorkflows<TWorkflows> extends true
           ? string
           : [TId] extends [WorkflowIdArg<TWorkflows>]
@@ -394,7 +420,7 @@ type SignalSchemaFromMap<TMap, TSignal extends string> =
 
 type SignalSchemaForInWorkflow<TWf, TSignal extends string> =
   // oxlint-disable-next-line typescript/no-explicit-any
-  TWf extends WorkflowDefinition<any, any, any, any, any, infer TSignals, infer TStepSignals, any, any, any, any>
+  TWf extends WorkflowDefinition<any, any, any, any, any, infer TSignals, infer TStepSignals, any, any, any, any, any>
     ? SignalSchemaFromMap<TSignals, TSignal> | SignalSchemaFromMap<TStepSignals, TSignal>
     : never
 
@@ -537,26 +563,48 @@ export interface PipeClient<
   getWorkflow(workflowId: WorkflowIdArg<TWorkflows>): Promise<WorkflowDetail>
   /** Run counts by status and current step. */
   getWorkflowSummary(workflowId: WorkflowIdArg<TWorkflows>): Promise<WorkflowRunCounts>
-  trigger<TId extends WorkflowIdArg<TWorkflows>, const TStartAt extends TriggerStartAtArg<TWorkflows, TId> = undefined>(
+  trigger<
+    TId extends WorkflowIdArg<TWorkflows>,
+    const TStartAt extends TriggerStartAtArg<TWorkflows, TId> = undefined,
+    const TStopAfter extends TriggerStartAtArg<TWorkflows, TId> = undefined,
+  >(
     workflowId: TId,
-    options: TriggerCallOptions<TWorkflows, TId, TStartAt>
-  ): Promise<TriggerResult<RunForWorkflow<TWorkflows, TId>>>
+    options: TriggerCallOptions<TWorkflows, TId, TStartAt, TStopAfter>
+  ): Promise<TriggerResult<RunForWorkflow<TWorkflows, TId, TStopAfter>>>
   trigger<TId extends OptionalTriggerWorkflowIds<TWorkflows>>(
     workflowId: TId
   ): Promise<TriggerResult<RunForWorkflow<TWorkflows, TId>>>
-  getRun<TId extends WorkflowIdArg<TWorkflows> = WorkflowIdArg<TWorkflows>>(
+  getRun<
+    TId extends WorkflowIdArg<TWorkflows> = WorkflowIdArg<TWorkflows>,
+    const TStopAfter extends TriggerStartAtArg<TWorkflows, TId> = undefined,
+  >(
     runId: string
-  ): Promise<RunForWorkflow<TWorkflows, TId>>
-  listRuns<TId extends WorkflowIdArg<TWorkflows> | undefined = undefined>(
-    filter?: ListRunsFilterFor<TWorkflows, TId>,
+  ): Promise<RunForWorkflow<TWorkflows, TId, TStopAfter>>
+  listRuns<
+    TId extends WorkflowIdArg<TWorkflows> | undefined = undefined,
+    TStatus extends RunStatus | undefined = undefined,
+  >(
+    filter?: ListRunsFilterFor<TWorkflows, TId, TStatus>,
     page?: PageRequest
   ): Promise<
     Page<
       [TId] extends [WorkflowIdArg<TWorkflows>]
         ? TId extends WorkflowIdArg<TWorkflows>
-          ? RunForWorkflow<TWorkflows, TId>
-          : RunForWorkflow<TWorkflows, WorkflowIdArg<TWorkflows>>
-        : RunForWorkflow<TWorkflows, WorkflowIdArg<TWorkflows>>
+          ? RunForWorkflow<
+              TWorkflows,
+              TId,
+              TStatus extends "stopped" ? StepIdsOfWorkflow<WorkflowById<TWorkflows, TId>> : undefined
+            >
+          : RunForWorkflow<
+              TWorkflows,
+              WorkflowIdArg<TWorkflows>,
+              TStatus extends "stopped" ? StepIdsOfWorkflow<TWorkflows[number]> : undefined
+            >
+        : RunForWorkflow<
+            TWorkflows,
+            WorkflowIdArg<TWorkflows>,
+            TStatus extends "stopped" ? StepIdsOfWorkflow<TWorkflows[number]> : undefined
+          >
     >
   >
   listSteps(runId: string, page?: PageRequest): Promise<Page<StepAttemptRecord>>
@@ -572,11 +620,14 @@ export interface PipeClient<
     runId: string,
     options?: RetryOptionsFor<TWorkflows>
   ): Promise<RunForWorkflow<TWorkflows, WorkflowIdArg<TWorkflows>>>
-  /** Resolve with the run once `options.until` returns true, or once it is `completed`, `failed`, or `canceled` by default. */
-  waitForRun<TId extends WorkflowIdArg<TWorkflows> = WorkflowIdArg<TWorkflows>>(
+  /** Resolve with the run once `options.until` returns true, or once it is `completed`, `stopped`, `failed`, or `canceled` by default. */
+  waitForRun<
+    TId extends WorkflowIdArg<TWorkflows> = WorkflowIdArg<TWorkflows>,
+    const TStopAfter extends TriggerStartAtArg<TWorkflows, TId> = undefined,
+  >(
     runId: string,
-    options?: WaitForRunOptions<RunForWorkflow<TWorkflows, TId>>
-  ): Promise<RunForWorkflow<TWorkflows, TId>>
+    options?: WaitForRunOptions<RunForWorkflow<TWorkflows, TId, TStopAfter>>
+  ): Promise<RunForWorkflow<TWorkflows, TId, TStopAfter>>
 }
 
 export interface PipeClientDependencies<
@@ -658,6 +709,7 @@ function triggerFingerprint(payload: {
   readonly input: unknown
   readonly inputProvided: boolean
   readonly startAt: string
+  readonly stopAfter?: string
   readonly externalKey: string | null
 }): string {
   return createHash("sha256").update(canonicalJson(payload)).digest("hex")
@@ -832,6 +884,38 @@ function resolveStartStep(spec: ErasedWorkflow, startAt: string | null | undefin
   return startAt
 }
 
+function resolveStopAfter(
+  spec: ErasedWorkflow,
+  startStep: string,
+  stopAfter: string | null | undefined
+): string | null {
+  if (stopAfter === undefined || stopAfter === null) return null
+  if (typeof stopAfter !== "string" || !spec.steps.includes(stopAfter)) {
+    throw fail(
+      "invalid_request",
+      `Unknown stopAfter step ${JSON.stringify(stopAfter)} for workflow "${spec.id}".`,
+      400,
+      {
+        workflowId: spec.id,
+        stopAfter,
+      }
+    )
+  }
+  if (!isStepReachable(spec, startStep, stopAfter)) {
+    throw fail(
+      "invalid_request",
+      `stopAfter step ${JSON.stringify(stopAfter)} is not reachable from startAt step ${JSON.stringify(startStep)} in workflow "${spec.id}" along static workflow edges (next / onExhausted.goto).`,
+      400,
+      {
+        workflowId: spec.id,
+        startAt: startStep,
+        stopAfter,
+      }
+    )
+  }
+  return stopAfter
+}
+
 class RunService implements PipeClient {
   readonly #store: PipeStore
   readonly #engine: RunEngine
@@ -925,12 +1009,13 @@ class RunService implements PipeClient {
     internal?: InternalTriggerContext
   ): Promise<TriggerResult> {
     const spec = this.#spec(workflowId)
-    const { state, input: rawInput, startAt = null } = options
+    const { state, input: rawInput, startAt = null, stopAfter = null } = options
     if (state !== undefined && !isPlainObject(state)) {
       throw fail("invalid_request", '"state" must be a JSON object.', 400, { field: "state" })
     }
     const idempotencyKey = normalizeOptionalKey(options.idempotencyKey, "idempotencyKey")
     const startStep = resolveStartStep(spec, startAt)
+    const stopStep = resolveStopAfter(spec, startStep, stopAfter)
     const entryStep = spec.stepMap[startStep]
     if (!entryStep) {
       throw fail(
@@ -979,6 +1064,8 @@ class RunService implements PipeClient {
             input: normalizedInput,
             inputProvided,
             startAt: startStep,
+            // Omit when null so pre-existing v5 idempotency hashes stay identical for unbounded runs.
+            ...(stopStep !== null ? { stopAfter: stopStep } : {}),
             externalKey,
           })
         : null
@@ -1004,6 +1091,7 @@ class RunService implements PipeClient {
       ...(normalizedInput !== undefined ? { input: normalizedInput } : {}),
       inputValidated: true,
       startAt: startStep,
+      stopAfter: stopStep,
     }
     return this.#insertRun({
       spec,
@@ -1012,6 +1100,7 @@ class RunService implements PipeClient {
       uniqueKey,
       retriedFromRunId: null,
       scheduleId,
+      stopAfter: stopStep,
       entityKey,
       idempotencyKey,
       idempotencyHash,
@@ -1033,6 +1122,7 @@ class RunService implements PipeClient {
     readonly uniqueKey: string | null
     readonly retriedFromRunId: string | null
     readonly scheduleId: string | null
+    readonly stopAfter: string | null
     readonly entityKey: string | null
     readonly idempotencyKey: string | null
     readonly idempotencyHash: string | null
@@ -1047,6 +1137,7 @@ class RunService implements PipeClient {
       uniqueKey,
       retriedFromRunId,
       scheduleId,
+      stopAfter,
       entityKey,
       idempotencyKey,
       idempotencyHash,
@@ -1077,6 +1168,7 @@ class RunService implements PipeClient {
           uniqueKey,
           retriedFromRunId,
           scheduleId,
+          stopAfter,
           entityKey,
           idempotencyKey,
           idempotencyHash,
@@ -1263,7 +1355,7 @@ class RunService implements PipeClient {
 
   async retry(runId: string, options: RetryOptions = {}): Promise<PipeRun> {
     const source = await this.#run(runId)
-    if (!isTerminalRun(source.status) || source.status === "completed") {
+    if (source.status !== "failed" && source.status !== "canceled") {
       throw fail(
         "run_not_retryable",
         `Run "${runId}" cannot be retried with status "${source.status}". Only failed or canceled runs can be retried.`,
@@ -1276,6 +1368,12 @@ class RunService implements PipeClient {
     }
     const spec = this.#spec(source.workflowId)
     const startStep = resolveStartStep(spec, options.startAt === undefined ? source.currentStep : options.startAt)
+    // Tri-state: undefined inherits persisted source.stopAfter, null clears it, and a step ID overrides it.
+    const stopStep = resolveStopAfter(
+      spec,
+      startStep,
+      options.stopAfter === undefined ? source.stopAfter : options.stopAfter
+    )
     const targetStep = spec.stepMap[startStep]
     if (!targetStep) {
       throw fail(
@@ -1361,11 +1459,13 @@ class RunService implements PipeClient {
         ...(normalizedInput !== undefined ? { input: normalizedInput } : {}),
         inputValidated: true,
         startAt: startStep,
+        stopAfter: stopStep,
       },
       externalKey,
       uniqueKey,
       retriedFromRunId: source.id,
       scheduleId: null,
+      stopAfter: stopStep,
       entityKey,
       idempotencyKey: null,
       idempotencyHash: null,
@@ -1408,7 +1508,7 @@ export function runWaitTimeoutError(
 
 /**
  * Re-read a run until `options.until` returns true (or, by default, the run has reached a terminal status:
- * `completed`, `failed`, or `canceled`), giving up once `timeoutMs` has passed. Always performs at least
+ * `completed`, `stopped`, `failed`, or `canceled`), giving up once `timeoutMs` has passed. Always performs at least
  * one read (even when `timeoutMs <= 0`) and hands `read` the remaining wait budget in milliseconds so
  * remote transports can cap each request to the deadline.
  */

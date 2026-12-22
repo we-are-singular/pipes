@@ -11,7 +11,7 @@ export type RawTimestamp = string | Date
 
 /** Canonical `SELECT` column list for `pipes_runs` (excludes internal-only `namespace_id`, `idempotency_key`, and `unique_key`). */
 export const RUN_COLUMNS = `"run_id", "workflow_id", "workflow_version", "external_key", "retried_from_run_id",
-  "schedule_id", "entity_key", "idempotency_hash", "status", "current_step", "state", "input", "output", "waiting", "error", "metrics",
+  "schedule_id", "stop_after", "entity_key", "idempotency_hash", "status", "current_step", "state", "input", "output", "waiting", "error", "metrics",
   "step_visits", "total_transitions", "transition_seq", "created_at", "updated_at", "started_at", "finished_at"`
 
 /** Canonical `SELECT` column list for `pipes_step_attempts` (excludes internal crash-adoption `outcome`). */
@@ -36,6 +36,7 @@ export interface RawRunRow {
   readonly external_key: string | null
   readonly retried_from_run_id: string | null
   readonly schedule_id: string | null
+  readonly stop_after: string | null
   readonly entity_key: string | null
   readonly idempotency_hash: string | null
   readonly status: RunStatus
@@ -137,6 +138,7 @@ export function mapRun(raw: RawRunRow, json: JsonEncoding): RunRecord {
     externalKey: raw.external_key,
     retriedFromRunId: raw.retried_from_run_id,
     scheduleId: raw.schedule_id,
+    stopAfter: raw.stop_after,
     entityKey: raw.entity_key,
     idempotencyHash: raw.idempotency_hash,
     status: raw.status,

@@ -191,5 +191,9 @@ export function pipesMigrations(d: StoreDialect): readonly (readonly string[])[]
       `ALTER TABLE ${runs} ADD COLUMN "schedule_id" TEXT`,
       `CREATE INDEX IF NOT EXISTS "pipes_runs_schedule_created_idx" ON ${runs} ("namespace_id", "schedule_id", "created_at", "run_id") WHERE "schedule_id" IS NOT NULL`,
     ],
+    [
+      // Version 6 (006_run_stop_after): persist bounded-execution stop boundary on pipes_runs.
+      `ALTER TABLE ${runs} ADD COLUMN "stop_after" TEXT`,
+    ],
   ]
 }

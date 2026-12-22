@@ -20,6 +20,7 @@ export function runEventOf(record: RunRecord): RunEvent {
     externalKey: record.externalKey,
     retriedFromRunId: record.retriedFromRunId,
     scheduleId: record.scheduleId,
+    stopAfter: record.stopAfter,
     status: record.status,
     currentStep: record.currentStep,
     state: record.state,
@@ -104,6 +105,7 @@ export interface PipeHooks {
   "server:stopped": HookHandler
   "workflow:start": HookHandler<[event: RunEvent]>
   "workflow:complete": HookHandler<[event: RunEvent]>
+  "workflow:stop": HookHandler<[event: RunEvent]>
   "workflow:fail": HookHandler<[event: RunEvent]>
   "workflow:cancel": HookHandler<[event: RunEvent]>
   "step:before": HookHandler<[event: StepEvent]>
@@ -125,6 +127,7 @@ export const PIPE_HOOK_NAMES = [
   "server:stopped",
   "workflow:start",
   "workflow:complete",
+  "workflow:stop",
   "workflow:fail",
   "workflow:cancel",
   "step:before",
