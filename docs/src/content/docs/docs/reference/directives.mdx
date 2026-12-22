@@ -191,7 +191,7 @@ const enrich = step({
 - **Final exhausting `patch` is committed:** When the final `retry({ patch })` attempt (`attempt === maxAttempts`) triggers `onExhausted` (or when a `next`/`goto` with a `patch` triggers `maxVisits` exhaustion), the validated `patch` is **committed to `run.state` and recorded on the `"exhausted"` [`TransitionRecord`](/docs/reference/runs/#transitionrecord)** before failing, parking in `"waiting"`, or jumping via `{ goto }`.
 
 <Aside type="note" title="Hook behavior for onExhausted: { waitFor }">
-  When `onExhausted: { waitFor }` parks a run in `"waiting"`, [`"step:transition"`](/docs/reference/hooks/#all-14-lifecycle-hooks) fires with `outcome: "exhausted"` and `toStatus: "waiting"`, but **`"wait:parked"` does not fire**. Only explicit `waitFor()` directives emit `"wait:parked"`.
+  When `onExhausted: { waitFor }` parks a run in `"waiting"`, [`"step:transition"`](/docs/reference/hooks/#all-15-lifecycle-hooks) fires with `outcome: "exhausted"` and `toStatus: "waiting"`, but **`"wait:parked"` does not fire**. Only explicit `waitFor()` directives emit `"wait:parked"`.
 </Aside>
 
 ## `WaitTimeoutPolicy`

@@ -1,6 +1,6 @@
 ---
 title: Lifecycle hooks
-description: Subscribe to all 14 PipeServer lifecycle hooks, understand commit-before-emit ordering, handle split-node workflow:cancel events, and isolate hook errors without adding step latency.
+description: Subscribe to all 15 PipeServer lifecycle hooks, understand commit-before-emit ordering, handle split-node workflow:cancel events, and isolate hook errors without adding step latency.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
@@ -42,7 +42,7 @@ await server.start()
 
 `server.hooks.hook(...)` returns an unregister function if you need to detach a handler later.
 
-## All 14 lifecycle hooks by phase
+## All 15 lifecycle hooks by phase
 
 Every hook belongs to one of four lifecycle phases. See [Lifecycle hooks reference](/docs/reference/hooks/) for exact TypeScript payload definitions.
 
@@ -51,8 +51,9 @@ Every hook belongs to one of four lifecycle phases. See [Lifecycle hooks referen
 | **Server (3)** | `server:ready` | *(none)* | After `server.start()` finishes opening DB, worker, control bus, and optional HTTP listener. Register via `options.hooks` to receive it. |
 | | `server:stopping` | *(none)* | At the start of `server.stop()`, after closing attached HTTP servers and before draining active runs. |
 | | `server:stopped` | *(none)* | At the end of `server.stop()`, after draining runs, closing connections, and flushing logs. |
-| **Workflow (4)** | `workflow:start` | [`RunEvent`](/docs/reference/hooks/) (`runId`, `workflowId`, `externalKey`, `status`, `state`, `input`, `output`, `metrics`) | When the first step (`transitionSeq === 0`) begins execution, right before `step:before`. |
-| | `workflow:complete` | `RunEvent` (with final `output`) | After a transition commits terminal status `"completed"`. |
+| **Workflow (5)** | `workflow:start` | [`RunEvent`](/docs/reference/hooks/) (`runId`, `workflowId`, `externalKey`, `status`, `state`, `input`, `output`, `metrics`) | When the first step (`transitionSeq === 0`) begins execution, right before `step:before`. |
+| | `workflow:complete` | `RunEvent` (with final `output`) | After a transition commits terminal status `"completed"` (natural `done()` or final-step `next()`). |
+| | `workflow:stop` | `RunEvent` (with step `output`) | After a `stopAfter` boundary intercepts `next()` or `goto()` and commits terminal status `"stopped"`. |
 | | `workflow:fail` | `RunEvent` (with `error`) | After a transition commits terminal status `"failed"` (including `fail()` directives), or after an engine-level failure marks the run failed. |
 | | `workflow:cancel` | `RunEvent` | After `client.cancel()` durably cancels a run, and on a worker node that aborts an actively executing step. |
 | **Step (4)** | `step:before` | [`StepEvent`](/docs/reference/hooks/) (`runId`, `workflowId`, `externalKey`, `stepId`, `stepKey`, `visit`, `attempt`, `infraAttempt`) | After the step attempt row is recorded and before `defineContext()` resolves `ctx` and `step.run()`/`step.pipe()` executes. |
@@ -72,7 +73,7 @@ Step, wait, and transition hooks fire **only after** the matching database commi
 1. `step:transition`
 2. `wait:parked` *(when the transition parks the run in `"waiting"`)*
 3. `step:after` *(on a directive, including `fail()`)* **or** `step:error` *(on `infra_retry` or thrown fatal failure)*
-4. `workflow:complete` *(if `"completed"`)* **or** `workflow:fail` *(if `"failed"`, including `fail()` directives)*
+4. `workflow:complete` *(if `"completed"`)*, `workflow:stop` *(if `"stopped"`)*, **or** `workflow:fail` *(if `"failed"`, including `fail()` directives)*
 
 Delivery is **at-least-once**: hooks run on the node performing the work, and a process crash around commit or replay boundaries can fire a hook more than once. Deduplicate external side effects (Slack prompts, PagerDuty incidents, outgoing webhooks) using `runId`, `stepKey`, `waiting.waitKey`, or `transition.seq`.
 

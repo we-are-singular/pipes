@@ -134,7 +134,7 @@ try {
 
 ## Bounded `waitForRun()` deadlines
 
-`client.waitForRun(runId, { timeoutMs?, pollIntervalMs?, until? })` polls `getRun(runId)` until `until(run)` returns `true`—or, when `until` is omitted, until `run.status` is terminal (`completed`, `failed`, or `canceled`). Defaults are `timeoutMs: 300_000` (5 minutes) and `pollIntervalMs: 100` (see [`WaitForRunOptions`](/docs/reference/pipe-client/)).
+`client.waitForRun(runId, { timeoutMs?, pollIntervalMs?, until? })` polls `getRun(runId)` until `until(run)` returns `true`—or, when `until` is omitted, until `run.status` is terminal (`completed`, `stopped`, `failed`, or `canceled`). Defaults are `timeoutMs: 300_000` (5 minutes) and `pollIntervalMs: 100` (see [`WaitForRunOptions`](/docs/reference/pipe-client/)).
 
 ```ts
 const parked = await client.waitForRun(run.id, { until: r => r.status === "waiting" })

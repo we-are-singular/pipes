@@ -164,7 +164,8 @@ curl -s -X POST http://127.0.0.1:3000/v1/workflows/support-triage/runs \
     "input": { "subject": "Billing discrepancy", "body": "Charged twice" },
     "state": { "ticketId": "t-1" },
     "externalKey": "ticket:t-1",
-    "startAt": "intake"
+    "startAt": "intake",
+    "stopAfter": "draft"
   }'
 ```
 
@@ -172,13 +173,13 @@ curl -s -X POST http://127.0.0.1:3000/v1/workflows/support-triage/runs \
 - **Request fields:**
   - `input` *(optional, required when the entry step declares a required `input` schema)*: JSON value validated eagerly against `steps[startAt ?? 0].input`.
   - `state` *(optional when `{}` satisfies `workflow.state`)*: plain JSON object validated against `workflow.state`. Explicit `null` or non-object values fail with `400 invalid_request`.
-  - `externalKey`, `startAt`, `idempotencyKey` *(optional)*: strings or `null`. Omit `externalKey` when `workflow.key` is defined (passing an explicit non-null `externalKey` rejects with `400 invalid_request`).
+  - `externalKey`, `startAt`, `stopAfter`, `idempotencyKey` *(optional)*: strings or `null`. Omit `externalKey` when `workflow.key` is defined (passing an explicit non-null `externalKey` rejects with `400 invalid_request`). Unknown `stopAfter` steps or targets unreachable from `startAt` along static graph edges (`next` / `onExhausted.goto`) fail with `400 invalid_request`.
 - **Status:**
   - `201` — new run created (`{ "data": PipeRun }`).
   - `200` — existing run returned for matching `idempotencyKey` (`{ "data": PipeRun }`).
   - `400` — [`invalid_request`](/docs/reference/errors/#http-and-request-guard-errors), [`step_input_missing`](/docs/reference/errors/#step-and-run-execution-errors), [`step_input_invalid`](/docs/reference/errors/#step-and-run-execution-errors), [`state_validation_failed`](/docs/reference/errors/#step-and-run-execution-errors), [`state_not_serializable`](/docs/reference/errors/#step-and-run-execution-errors).
   - `404` — [`workflow_not_found`](/docs/reference/errors/#client-and-control-plane-errors).
-  - `409` — [`idempotency_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (key reused with different canonical `state`, `input`, `startAt`, or `externalKey`), [`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (overlapping active run under `workflow.overlap: "reject"`).
+  - `409` — [`idempotency_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (key reused with different canonical `state`, `input`, `startAt`, `stopAfter`, or `externalKey`), [`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (overlapping active run under `workflow.overlap: "reject"`).
 - **Response:** `{ "data": PipeRun }` — see [`GET /runs/:runId`](#7-get-runsrunid) for the full `PipeRun` JSON shape.
 
 ## 6. `GET /runs`
@@ -413,6 +414,7 @@ curl -s -X POST http://127.0.0.1:3000/v1/runs/run_01JXYZ/retry \
 - **Headers:** `Content-Type: application/json` when sending a JSON body (an empty body with no `Content-Type` is also accepted).
 - **Request fields:**
   - `startAt` *(optional)*: omitting `startAt` resumes at `source.currentStep`; `startAt: null` restarts from `steps[0]`; `startAt: "<stepId>"` starts at that step.
+  - `stopAfter` *(optional)*: omitting `stopAfter` inherits `source.stopAfter`; `stopAfter: null` clears the boundary; `stopAfter: "<stepId>"` overrides it (validated for reachability from `startAt`).
   - `patch` *(optional)*: plain JSON object validated against `workflow.state`.
   - `input` *(optional)*: explicit JSON input override for the target step (validated eagerly). When omitted, replays the target step's last recorded input (or `source.input` at `steps[0]`).
   - `note` *(optional)*: operator note recorded on the new run's `"created"` transition.
@@ -420,5 +422,5 @@ curl -s -X POST http://127.0.0.1:3000/v1/runs/run_01JXYZ/retry \
   - `201` — new run created (`{ "data": PipeRun }` with `retriedFromRunId: runId`).
   - `400` — `invalid_request`, [`step_input_missing`](/docs/reference/errors/#step-and-run-execution-errors), [`step_input_invalid`](/docs/reference/errors/#step-and-run-execution-errors), [`state_validation_failed`](/docs/reference/errors/#step-and-run-execution-errors), [`state_not_serializable`](/docs/reference/errors/#step-and-run-execution-errors).
   - `404` — `run_not_found`, `workflow_not_found`.
-  - `409` — [`run_not_retryable`](/docs/reference/errors/#client-and-control-plane-errors) (source run is still active or already `"completed"`), [`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (if another active run already owns the key under `workflow.overlap: "reject"`).
+  - `409` — [`run_not_retryable`](/docs/reference/errors/#client-and-control-plane-errors) (source run is still active, `"completed"`, or `"stopped"`), [`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors) (if another active run already owns the key under `workflow.overlap: "reject"`).
 - **Response:** `{ "data": PipeRun }` with `retriedFromRunId: runId`.

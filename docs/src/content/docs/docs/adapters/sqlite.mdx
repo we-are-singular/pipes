@@ -75,7 +75,7 @@ A WAL file persists run state, workflow and step `input`/`output`, step attempts
 
 Migration `v4` (`004_workflow_unique_key`) installs `pipes_runs.unique_key` and the partial unique index `pipes_runs_unique_active_key_idx` on `(namespace_id, workflow_id, unique_key) WHERE unique_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')` automatically on open:
 
-- **`overlap: "reject"` (default when `workflow.key` is defined):** Populates `unique_key` so overlapping active runs fail atomically with [`PipeError`](/docs/reference/errors/) `external_key_conflict` (`409`), while allowing new triggers or retries once prior runs reach a terminal status (`completed`, `failed`, or `canceled`).
+- **`overlap: "reject"` (default when `workflow.key` is defined):** Populates `unique_key` so overlapping active runs fail atomically with [`PipeError`](/docs/reference/errors/) `external_key_conflict` (`409`), while allowing new triggers or retries once prior runs reach a terminal status (`completed`, `stopped`, `failed`, or `canceled`).
 - **`overlap: "queue"`:** Leaves `unique_key` `NULL` and serializes active steps via `pipes_entity_locks`.
 - **`overlap: "allow"` (default when `workflow.key` is omitted):** Leaves `unique_key` `NULL` and allows parallel runs.
 - **Scoped per `namespace` and `workflowId`:** Separate workflows or namespaces can reuse the same key independently.

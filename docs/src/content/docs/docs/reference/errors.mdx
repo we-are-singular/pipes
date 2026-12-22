@@ -109,7 +109,7 @@ Every `PipeError` and [`RunError`](/docs/reference/runs/#piperun) produced by Pi
 | --- | --- | --- | --- |
 | `unauthorized` | `401` | [`PipeApi`](/docs/reference/pipe-api/#authentication-pipeauth) | Missing or invalid bearer token, or `verify(request)` returned `false` or threw. Includes `WWW-Authenticate: Bearer realm="pipes"`. |
 | `not_found` | `404` | [`PipeApi`](/docs/reference/pipe-api/) | No control-plane route matches method and path. |
-| `invalid_request` | `400` | [`PipeClient`](/docs/reference/pipe-client/) / `PipeApi` / adapters | Invalid JSON body, wrong field type (including non-object or explicit `null` `state`), explicit `externalKey` passed when `workflow.key` is defined, empty/invalid/throwing `workflow.key()`, unknown `startAt` / `status` / `goto`, or out-of-range `limit`. |
+| `invalid_request` | `400` | [`PipeClient`](/docs/reference/pipe-client/) / `PipeApi` / adapters | Invalid JSON body, wrong field type (including non-object or explicit `null` `state`), explicit `externalKey` passed when `workflow.key` is defined, empty/invalid/throwing `workflow.key()`, unknown or unreachable `stopAfter`, unknown `startAt` / `status` / `goto`, or out-of-range `limit`. |
 | `invalid_cursor` | `400` | `PipeClient` / `PipeApi` | Malformed base64url pagination cursor in [`PageRequest.cursor`](/docs/reference/runs/#pagination-and-filtering). |
 | `unsupported_media_type` | `415` | `PipeApi` / [Fastify adapter](/docs/reference/pipe-api/#we-are-singularpipeshttpfastify) | Non-empty request body without `Content-Type: application/json`. |
 | `payload_too_large` | `413` | `PipeApi` / Fastify / Express | Request body exceeds `maxBodyBytes` (or adapter `bodyLimit`). |
@@ -122,9 +122,9 @@ Every `PipeError` and [`RunError`](/docs/reference/runs/#piperun) produced by Pi
 | `workflow_not_found` | `404` | [`PipeClient`](/docs/reference/pipe-client/) / `PipeApi` | Workflow ID is not registered on this client or API. |
 | `run_not_found` | `404` | `PipeClient` / `PipeApi` | Run ID does not exist in this namespace. |
 | `external_key_conflict` | `409` | `PipeClient` / [`PipeServer`](/docs/reference/pipe-server/) | [`workflow.overlap: "reject"`](/docs/reference/workflows/#workflowoptions-and-workflowdefaults) (default when `workflow.key` is set) rejected an overlapping active run (`pending`, `running`, `waiting`, or `sleeping`) for `(workflowId, externalKey)`. |
-| `idempotency_conflict` | `409` | `PipeClient` | Existing trigger or signal `idempotencyKey` was reused with different parameters (including different canonical `input`, `state`, `startAt`, or `externalKey` on trigger, or different payload/patch/goto/note on signal). |
-| `run_finished` | `410` (signal) / `409` (cancel) | `PipeClient` | Signal sent to a terminal run (`410`), or cancel called on a `"completed"` or `"failed"` run (`409`). |
-| `run_not_retryable` | `409` | `PipeClient` | `retry()` called on an active or `"completed"` run. |
+| `idempotency_conflict` | `409` | `PipeClient` | Existing trigger or signal `idempotencyKey` was reused with different parameters (including different canonical `input`, `state`, `startAt`, `stopAfter`, or `externalKey` on trigger, or different payload/patch/goto/note on signal). |
+| `run_finished` | `410` (signal) / `409` (cancel) | `PipeClient` | Signal sent to a terminal run (`410`), or cancel called on a `"completed"`, `"stopped"`, or `"failed"` run (`409`). |
+| `run_not_retryable` | `409` | `PipeClient` | `retry()` called on an active, `"completed"`, or `"stopped"` run. |
 | `signal_invalid` | `400` | `PipeClient` | Signal payload or patch is not JSON-serializable. |
 | `run_wait_timeout` | — | `PipeClient` / [`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp) / [`pipes/testing`](/docs/reference/testing/#timeout-and-error-semantics) | `waitForRun()`, `waitFor()`, or `waitForEnd()` exceeded `timeoutMs`. |
 | `api_timeout` | — | [`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp) | HTTP request exceeded `HttpPipeClientOptions.timeoutMs` (`details: { timeoutMs }`). |

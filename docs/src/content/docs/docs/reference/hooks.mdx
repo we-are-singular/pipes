@@ -1,6 +1,6 @@
 ---
 title: Lifecycle hooks
-description: Reference for PipeHooks, RunEvent, StepEvent, TransitionEvent, WaitParkedEvent, WaitResolvedEvent, WaitTimeoutEvent, all 14 lifecycle hooks, firing order, and error isolation.
+description: Reference for PipeHooks, RunEvent, StepEvent, TransitionEvent, WaitParkedEvent, WaitResolvedEvent, WaitTimeoutEvent, all 15 lifecycle hooks, firing order, and error isolation.
 ---
 
 import { Aside } from "@astrojs/starlight/components"
@@ -109,14 +109,14 @@ server.hooks.hook("workflow:complete", event => {
 
 | Payload type | Used by | Exact fields |
 | --- | --- | --- |
-| `RunEvent` | `"workflow:start"`, `"workflow:complete"`, `"workflow:fail"`, `"workflow:cancel"` | `{ runId, workflowId, externalKey, retriedFromRunId, scheduleId, status, currentStep, state, input, output, waiting, error, metrics, totalTransitions, stepVisits, transitionSeq }` (same as [`PipeRun`](/docs/reference/runs/#piperun) with `runId` instead of `id` and without `workflowVersion` or ISO timestamps). |
+| `RunEvent` | `"workflow:start"`, `"workflow:complete"`, `"workflow:stop"`, `"workflow:fail"`, `"workflow:cancel"` | `{ runId, workflowId, externalKey, retriedFromRunId, scheduleId, stopAfter, status, currentStep, state, input, output, waiting, error, metrics, totalTransitions, stepVisits, transitionSeq }` (same as [`PipeRun`](/docs/reference/runs/#piperun) with `runId` instead of `id` and without `workflowVersion` or ISO timestamps). |
 | `StepEvent` | `"step:before"`, `"step:after"` (`+ { outcome }`), `"step:error"` (`+ { error }`) | `{ runId, workflowId, externalKey, stepId, stepKey, visit, attempt, infraAttempt }` — `workflowId: string`, `externalKey: string \| null`, and `stepKey` uniquely pairs `"step:before"` with `"step:after"` or `"step:error"`. |
 | `TransitionEvent` | `"step:transition"` | `{ runId, workflowId, externalKey, seq, stepKey, fromStep, toStep, fromStatus, toStatus, outcome, visit, attempt, patches, note, metrics, createdAt }` — same as [`TransitionRecord`](/docs/reference/runs/#transitionrecord) without database `id`, plus `workflowId: string` and `externalKey: string \| null`. |
 | `WaitParkedEvent` | `"wait:parked"` | `{ runId, workflowId, externalKey, waiting }` (`workflowId: string`, `externalKey: string \| null`, `waiting:` [`WaitInfo`](/docs/reference/runs/#piperun)). |
 | `WaitResolvedEvent` | `"wait:resolved"` | `{ runId, workflowId, externalKey, signal, data }` (`workflowId: string`, `externalKey: string \| null`, `signal: string`, `data: unknown`). |
 | `WaitTimeoutEvent` | `"wait:timeout"` | `{ runId, workflowId, externalKey, signal, stepId }` (`workflowId: string`, `externalKey: string \| null`, `signal: string`, `stepId: string`). |
 
-## All 14 lifecycle hooks
+## All 15 lifecycle hooks
 
 | Hook name | Handler payload | Timing |
 | --- | --- | --- |
@@ -124,7 +124,8 @@ server.hooks.hook("workflow:complete", event => {
 | `"server:stopping"` | *(none)* | At the start of `PipeServer.stop()`, after closing attached HTTP servers and before draining active runs. |
 | `"server:stopped"` | *(none)* | At the end of `PipeServer.stop()`, after draining runs, closing connections, and flushing logs. |
 | `"workflow:start"` | `RunEvent` | When the first step of a run (`transitionSeq === 0`) begins execution, right before `"step:before"`. |
-| `"workflow:complete"` | `RunEvent` | After a transition commits terminal status `"completed"` (with final `output` populated). |
+| `"workflow:complete"` | `RunEvent` | After a transition commits terminal status `"completed"` (natural `done()` or final-step `next()`, with final `output` populated). |
+| `"workflow:stop"` | `RunEvent` | After a `stopAfter` boundary intercepts an outgoing `next()` or `goto()` and commits terminal status `"stopped"` (with the stopped step's `output` populated). |
 | `"workflow:fail"` | `RunEvent` | After a transition commits terminal status `"failed"`, or after an unrecovered execution failure marks the run failed. |
 | `"workflow:cancel"` | `RunEvent` | After [`client.cancel()`](/docs/reference/pipe-client/#method-semantics) durably cancels a run, and on any worker node that aborts an actively running step due to a remote cancel. |
 | `"step:before"` | `StepEvent` | Right after the step attempt row is recorded and before [`ctx` resolution](/docs/reference/context/) and step execution begin. |
@@ -142,7 +143,7 @@ Step and transition hooks fire **only after** the matching database commit succe
 1. `"step:transition"`
 2. `"wait:parked"` *(only for an explicit `waitFor()` directive)*
 3. `"step:after"` *(on a directive)* **or** `"step:error"` *(on `infra_retry` or fatal failure)*
-4. `"workflow:complete"` *(if `"completed"`)* **or** `"workflow:fail"` *(if `"failed"`)*
+4. `"workflow:complete"` *(if `"completed"`)*, `"workflow:stop"` *(if `"stopped"`)*, **or** `"workflow:fail"` *(if `"failed"`)*
 
 ## Delivery guarantees and error isolation
 

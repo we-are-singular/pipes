@@ -62,11 +62,12 @@ switch (run.status) {
 | `externalKey` | `string \| null` | Business correlation key derived by `workflow.key({ input, state })` when defined or passed to `trigger()` (for example, `"order:42"`), or `null`. Re-evaluated by `workflow.key()` (or cloned) on `retry()`. |
 | `retriedFromRunId` | `string \| null` | Source run ID when created via [`client.retry()`](/docs/reference/pipe-client/#method-semantics), otherwise `null`. |
 | `scheduleId` | `string \| null` | Normalized OpenWorkflow schedule ID (for example `"usage-digest:daily"`) when created by a declarative cron [`schedule`](/docs/scheduling/), otherwise `null`. |
-| `status` | `RunStatus` | Active states: `"pending"`, `"running"`, `"waiting"`, `"sleeping"`. Terminal states: `"completed"`, `"failed"`, `"canceled"`. |
+| `stopAfter` | `TStepId \| null` | Optional step boundary set at `trigger()` or `retry()` time after which outgoing transitions (`next()` / `goto()`) halt the run with `status: "stopped"`, otherwise `null`. |
+| `status` | `RunStatus` | Active states: `"pending"`, `"running"`, `"waiting"`, `"sleeping"`. Terminal states: `"completed"`, `"stopped"`, `"failed"`, `"canceled"`. |
 | `currentStep` | `TStepId \| null` | Step currently executing, parked, or where execution last stopped; `null` only if unset. |
 | `state` | `DeepReadonly<TState>` | Frozen snapshot of the latest committed, schema-validated JSON state. |
 | `input` | `TInput \| null` | Validated immutable workflow primer input (`StandardSchemaV1.InferOutput`) persisted at `trigger()` or `retry()` time, or `null` when omitted / `void`. |
-| `output` | `TOutput \| null` | Final step output persisted when `status === "completed"`, or `null` while active, failed, canceled, or when the final step returned `void`. |
+| `output` | `TOutput \| null` | Final step output persisted when `status` is `"completed"` or `"stopped"`, or `null` while active, failed, canceled, or when the final step returned `void`. |
 | `waiting` | `WaitInfo \| null` | Non-null while `status === "waiting"`, populated by [`waitFor()`](/docs/reference/directives/#pause-directive) or [`onExhausted: { waitFor }`](/docs/reference/directives/#exhaustedpolicy). Carries `{ signal, stepId, waitKey, meta?, requestedAt, expiresAt }`. |
 | `error` | `RunError \| null` | Non-null when `status === "failed"`. Carries `{ code, message, stepId, retryable }`. See [Errors & error codes](/docs/reference/errors/) for all `code` values. |
 | `metrics` | `RunMetrics` | Cumulative `{ durationMs, stepCount, counters }` rollup across finalized attempts. See [Recording metrics](/docs/reference/steps/#recording-metrics). |
@@ -153,9 +154,9 @@ for (const entry of history) {
 | `id`, `runId` | `string` | Unique transition row ID and owning run ID. |
 | `seq` | `number` | Dense, monotonic sequence number starting at `0` (`"created"`). Matches `run.transitionSeq` at the tip. |
 | `stepKey` | `string \| null` | Matching [`StepAttemptRecord.stepKey`](#stepattemptrecord) on step-driven transitions, the `waitKey` on `signal_received` / `wait_timeout` transitions (when present), and `null` on `"created"` and delayed final-step completion (`"sleep"` → `"completed"`). |
-| `fromStep`, `toStep` | `TStepId \| null` | Step active before and after the transition (`fromStep` is `null` on `"created"`; `toStep` is `null` on `"completed"` and retains the failing `stepId` on terminal `"fail"` / `"exhausted"` / `"wait_timeout"` transitions). |
+| `fromStep`, `toStep` | `TStepId \| null` | Step active before and after the transition (`fromStep` is `null` on `"created"`; `toStep` is `null` on `"completed"` and `"stopped"`, and retains the failing `stepId` on terminal `"fail"` / `"exhausted"` / `"wait_timeout"` transitions). |
 | `fromStatus`, `toStatus` | `RunStatus \| null` / `RunStatus` | Run status before (`null` on `"created"`) and after the transition. |
-| `outcome` | Transition outcome union | One of `"created"`, `"next"`, `"done"`, `"goto"`, `"retry"`, `"infra_retry"`, `"wait"`, `"signal_received"`, `"wait_timeout"`, `"sleep"` (used when a final-step `next(..., { delayMs })` parks before completion), `"exhausted"`, `"fail"`, or `"cancel"` (`"cancel"` is reserved; `cancel()` updates `PipeRun.status` / `finishedAt` and emits `"workflow:cancel"` without appending a transition row). |
+| `outcome` | Transition outcome union | One of `"created"`, `"next"`, `"done"`, `"stopped"` (when `stopAfter` intercepts an outgoing `next()` or `goto()`), `"goto"`, `"retry"`, `"infra_retry"`, `"wait"`, `"signal_received"`, `"wait_timeout"`, `"sleep"` (used when a final-step `next(..., { delayMs })` parks before completion), `"exhausted"`, `"fail"`, or `"cancel"` (`"cancel"` is reserved; `cancel()` updates `PipeRun.status` / `finishedAt` and emits `"workflow:cancel"` without appending a transition row). |
 | `visit`, `attempt` | `number` | Active visit and semantic attempt counters recorded with this transition. |
 | `patches` | `readonly Patch[] \| null` | Immer RFC-6902 state diff (`{ op: "add" \| "replace" \| "remove", path, value? }`) applied on this transition, or `null` when state did not change. |
 | `note` | `string \| null` | Human-readable annotation from `next(..., { note })`, `done(..., { note })`, `goto(..., { note })`, `retry({ note })`, `fail(..., { note })`, `signal(..., { note })`, or `client.retry(..., { note })`. |

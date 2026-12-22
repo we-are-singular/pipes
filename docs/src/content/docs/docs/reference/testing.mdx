@@ -11,7 +11,7 @@ For test patterns and Vitest examples, see [Testing workflows](/docs/testing/) a
 
 ## `createTestServer`
 
-`createTestServer(options)` constructs a `PipeServer` on SQLite (`":memory:"` by default) with a silent logger, attaches recorders for all 14 lifecycle hooks, starts the server, and resolves once the worker is actively polling.
+`createTestServer(options)` constructs a `PipeServer` on SQLite (`":memory:"` by default) with a silent logger, attaches recorders for all 15 lifecycle hooks, starts the server, and resolves once the worker is actively polling.
 
 ```ts
 import { createTestServer } from "@we-are-singular/pipes/testing"
@@ -89,14 +89,14 @@ const remote = PipeClient.http<typeof harness.server>({
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| `trigger` | `(workflowId, options?) => Promise<PipeRun>` | Calls [`client.trigger(workflowId, options)`](/docs/reference/pipe-client/#trigger-options-and-triggerresult) with the same `{ input?, state?, externalKey?, startAt?, idempotencyKey? }` options object (or 1-arg `trigger(workflowId)` when both `input` and `state` are optional) and resolves with the created `PipeRun` directly. |
-| `runUntilDone` | `(workflowId, options?, wait?) => Promise<PipeRun>` | Triggers a run and resolves once it reaches a terminal status (`"completed"`, `"failed"`, or `"canceled"`). Default `wait.timeoutMs`: `10_000`. |
+| `trigger` | `(workflowId, options?) => Promise<PipeRun>` | Calls [`client.trigger(workflowId, options)`](/docs/reference/pipe-client/#trigger-options-and-triggerresult) with the same `{ input?, state?, externalKey?, startAt?, stopAfter?, idempotencyKey? }` options object (or 1-arg `trigger(workflowId)` when both `input` and `state` are optional) and resolves with the created `PipeRun` directly. |
+| `runUntilDone` | `(workflowId, options?, wait?) => Promise<PipeRun>` | Triggers a run and resolves once it reaches a terminal status (`"completed"`, `"stopped"`, `"failed"`, or `"canceled"`). Default `wait.timeoutMs`: `10_000`. |
 | `runUntilWaiting` | `(workflowId, options?, wait?) => Promise<PipeRun>` | Triggers a run and resolves once it parks in `"waiting"` status. Default `wait.timeoutMs`: `10_000`. |
 | `signal` | `(runId, name, data?, options?) => Promise<SignalReceipt>` | Delegates to `client.signal(...)`. |
 | `cancel` | `(runId) => Promise<PipeRun>` | Delegates to `client.cancel(runId)`. |
-| `retry` | `(runId, options?) => Promise<PipeRun>` | Delegates to `client.retry(runId, options)` (supporting `{ startAt?, patch?, input?, note? }`). |
-| `waitFor` | `<TId?>(runId, target, options?) => Promise<PipeRun>` | Polls via `client.waitForRun<TId>(runId, { until, pollIntervalMs: 10 })` until `target` matches — pass any `RunStatus` string (for example `"waiting"` or `"sleeping"`) or a predicate `(run) => boolean`. Pass `<"workflow-id">` in multi-workflow servers to narrow `run.state`, `run.input`, and `run.output`. Options: `{ timeoutMs?: number }` (default `10_000`). |
-| `waitForEnd` | `<TId?>(runId, options?) => Promise<PipeRun>` | Calls `client.waitForRun<TId>(runId, { timeoutMs: options?.timeoutMs ?? 10_000, pollIntervalMs: 10 })`, resolving once status is `"completed"`, `"failed"`, or `"canceled"`. Pass `<"workflow-id">` in multi-workflow servers to narrow the returned `PipeRun` instead of receiving a union across all workflows. |
+| `retry` | `(runId, options?) => Promise<PipeRun>` | Delegates to `client.retry(runId, options)` (supporting `{ startAt?, stopAfter?, patch?, input?, note? }`). |
+| `waitFor` | `<TId?, TStopAfter?>(runId, target, options?) => Promise<PipeRun>` | Polls via `client.waitForRun<TId, TStopAfter>(runId, { until, pollIntervalMs: 10 })` until `target` matches — pass any `RunStatus` string (for example `"waiting"` or `"sleeping"`) or a predicate `(run) => boolean`. Pass `<"workflow-id">` (and optionally `TStopAfter`) in multi-workflow servers to narrow `run.state`, `run.input`, and `run.output`. Options: `{ timeoutMs?: number }` (default `10_000`). |
+| `waitForEnd` | `<TId?, TStopAfter?>(runId, options?) => Promise<PipeRun>` | Calls `client.waitForRun<TId, TStopAfter>(runId, { timeoutMs: options?.timeoutMs ?? 10_000, pollIntervalMs: 10 })`, resolving once status is `"completed"`, `"stopped"`, `"failed"`, or `"canceled"`. Pass `<"workflow-id">` (and optionally `TStopAfter`) in multi-workflow servers to narrow the returned `PipeRun` instead of receiving a union across all workflows. |
 | `recordedHooks` | `(name?) => readonly HookEvent[]` | Returns every recorded lifecycle hook delivery so far, or narrows to a single hook name (`HookEvent<K>[]`) when `name` is provided. |
 | `hooksOf` | `(name) => readonly HookEvent<K>[]` | Alias for `recordedHooks(name)`: returns every delivery of hook `name` recorded so far, oldest first, with narrowed `args` tuple typing. |
 | `waitForHook` | `(name, options?) => Promise<HookEvent>` | Resolves immediately with the first recorded delivery of `name` with `index >= after`, or waits for the next matching delivery. Options: `{ after?: number, timeoutMs?: number }` (defaults: `after: 0`, `timeoutMs: 5_000`). |
@@ -104,7 +104,7 @@ const remote = PipeClient.http<typeof harness.server>({
 
 ## Recorded hook events
 
-Every entry in `test.events`, `test.recordedHooks(name?)`, `test.hooksOf(name)`, and `test.waitForHook(name)` is a `HookEvent<K>` with three fields: `index` (0-based position in `test.events`), `hook` (one of the 14 [`PipeHooks`](/docs/reference/hooks/#all-14-lifecycle-hooks) names), and `args` (the narrowed argument tuple passed to that hook's handlers, including `workflowId` and `externalKey` on step, transition, and wait events).
+Every entry in `test.events`, `test.recordedHooks(name?)`, `test.hooksOf(name)`, and `test.waitForHook(name)` is a `HookEvent<K>` with three fields: `index` (0-based position in `test.events`), `hook` (one of the 15 [`PipeHooks`](/docs/reference/hooks/#all-15-lifecycle-hooks) names), and `args` (the narrowed argument tuple passed to that hook's handlers, including `workflowId` and `externalKey` on step, transition, and wait events).
 
 Capture `const checkpoint = test.events.length` before triggering a new phase when calling `waitForHook(..., { after: checkpoint })` so earlier deliveries do not satisfy the waiter:
 

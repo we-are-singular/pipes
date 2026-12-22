@@ -205,7 +205,7 @@ defineWorkflow({
 
 **`key` and `overlap` (`WorkflowOverlap`) rules:**
 
-- **`"reject"` (default when `key` is set):** Rejects overlapping active runs (`pending`, `running`, `waiting`, or `sleeping`) for `(namespaceId, workflowId, key)` at `trigger()` / `retry()` with HTTP `409` ([`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors)). Once prior runs finish (`completed`, `failed`, or `canceled`), a new run with the same key is allowed.
+- **`"reject"` (default when `key` is set):** Rejects overlapping active runs (`pending`, `running`, `waiting`, or `sleeping`) for `(namespaceId, workflowId, key)` at `trigger()` / `retry()` with HTTP `409` ([`external_key_conflict`](/docs/reference/errors/#client-and-control-plane-errors)). Once prior runs finish (`completed`, `stopped`, `failed`, or `canceled`), a new run with the same key is allowed.
 - **`"queue"`:** Permits overlapping triggers and serializes step execution via `pipes_entity_locks` (namespace-wide across workflows; released while parked in `"waiting"` or `"sleeping"`).
 - **`"allow"` (default when `key` is omitted):** Concurrent runs execute in parallel; `externalKey` acts purely as correlation metadata.
 - **Property ordering tip for inline workflows:** In inline `steps: ({ step }) => [...]` workflows, put `key: ({ input, state }) => ...` **after** `steps` so TypeScript infers `input` from `steps[0].input` (flat `steps: [...]` infers `input` in any property order).
@@ -275,7 +275,7 @@ Extract workflow input, completion output, and state shapes directly from a `Wor
 | `InferWorkflowOutput<TSource, TId?>` | Union of completion outputs from any step that can return `done()` and from the final step when it can return `next()`. | Typing callers reading `run.output` after `status === "completed"`. |
 | `InferWorkflowStateInput<TSource, TId?>` | Raw initial state accepted by `workflow.state` (`StandardSchemaV1.InferInput`). | Typing `client.trigger(id, { state })` wrappers. |
 | `InferWorkflowState<TSource, TId?>` | Frozen `DeepReadonly` snapshot type of `PipeRun["state"]`. | Typing read-only UI components or selectors inspecting `run.state`. |
-| `WorkflowInputOf<TWf>`, `WorkflowOutputOf<TWf>`, `WorkflowStepInputOf<TWf, TStepId>` | Direct single-workflow extractors (`WorkflowStepInputOf` extracts a specific `startAt` step's input). | Low-level generic utilities over a single `WorkflowDefinition`. |
+| `WorkflowInputOf<TWf>`, `WorkflowOutputOf<TWf>`, `WorkflowStepInputOf<TWf, TStepId>`, `WorkflowStepOutputOf<TWf, TStepId>` | Direct single-workflow extractors (`WorkflowStepInputOf` extracts a specific `startAt` step's input; `WorkflowStepOutputOf` extracts a specific `stopAfter` step's output). | Low-level generic utilities over a single `WorkflowDefinition`. |
 
 ```ts
 import type {

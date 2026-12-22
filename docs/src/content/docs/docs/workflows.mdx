@@ -228,7 +228,7 @@ export const accountSync = defineWorkflow({
 
 | `overlap` | Default when | Behavior for same `(namespaceId, workflowId, key)` |
 | --- | --- | --- |
-| **`"reject"`** | `key` is defined | Rejects overlapping active runs (`pending`, `running`, `waiting`, `sleeping`) at `trigger()` / `retry()` with HTTP `409` (`external_key_conflict`). Once the prior run reaches a terminal status (`completed`, `failed`, or `canceled`), a new run with the same key is permitted. |
+| **`"reject"`** | `key` is defined | Rejects overlapping active runs (`pending`, `running`, `waiting`, `sleeping`) at `trigger()` / `retry()` with HTTP `409` (`external_key_conflict`). Once the prior run reaches a terminal status (`completed`, `stopped`, `failed`, or `canceled`), a new run with the same key is permitted. |
 | **`"queue"`** | Explicit | Permits overlapping triggers and serializes step execution via `pipes_entity_locks`. Competing runs yield without occupying worker slots or spending `maxAttempts`, `maxVisits`, or `maxTransitions`, and locks release immediately while parked in `waitFor()` or `delayMs` sleep. |
 | **`"allow"`** | `key` is omitted | Concurrent runs execute in parallel; `externalKey` acts purely as a query, hook, and log correlation identifier. |
 

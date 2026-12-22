@@ -115,7 +115,7 @@ console.log(retried.externalKey) // Inherited from failedRun.externalKey
 
 Key rules for [`RetryOptions`](/docs/reference/pipe-client/):
 
-- **Only `failed` or `canceled` runs are retryable:** Active or `completed` runs throw `PipeError` (`409` [`run_not_retryable`](/docs/reference/errors/)).
+- **Only `failed` or `canceled` runs are retryable:** Active, `completed`, or `stopped` runs throw `PipeError` (`409` [`run_not_retryable`](/docs/reference/errors/)).
 - **Not idempotent:** `RetryOptions` has no `idempotencyKey`; calling `retry()` twice creates two new runs.
 - **`startAt`:** Omit (`undefined`) to resume at `failedRun.currentStep`; pass `null` to restart at `steps[0]`; or pass any declared step ID.
 - **Target step `input` replay or override:** Pass explicit `input` to override the target step's payload (validated eagerly against that step's `input` schema). When `input` is omitted, Pipes replays `failedRun.input` when starting at `steps[0]` or the target step's last recorded `input` from `pipes_step_attempts`, throwing HTTP `400` [`step_input_missing`](/docs/reference/errors/) eagerly if the target step requires input and none was ever recorded.
