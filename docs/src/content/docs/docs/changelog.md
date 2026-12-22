@@ -3,6 +3,19 @@ title: Changelog
 description: Release history for @we-are-singular/pipes.
 ---
 
+## v1.0.0 (2026-12-22)
+
+### Features
+
+- **root:** #2 add stop-after bounded execution, status stopped, and migration v6
+- **root:** add declarative cron schedules, migration v5, and priority dispatch
+
+### Documentation
+
+- #2 document stop-after, status stopped, workflow:stop hook, and migration v6
+- document declarative cron schedules, cookbook recipe, and migration v5
+- credit openworkflow across readme and website
+
 ## v0.4.0 (2026-12-14)
 
 ### Breaking Changes
