@@ -4,9 +4,9 @@ export const siteMeta = {
   name: "Pipes — Durable TypeScript Workflows",
   shortName: "Pipes",
   docsTitle: "Pipes Docs",
-  title: "Pipes — Embeddable Durable Workflows in TypeScript",
+  title: "Pipes — Durable Workflows in TypeScript",
   description:
-    "Embeddable TypeScript durable workflow orchestrator built on OpenWorkflow, with immutable Immer state, Standard Schema validation, bounded step transitions, and framework-agnostic HTTP control APIs.",
+    "Run multi-step TypeScript jobs that survive crashes, pause for webhooks or approvals, and expose a built-in HTTP API. Built on OpenWorkflow for SQLite and PostgreSQL.",
   packageName: "@we-are-singular/pipes",
   locale: "en_US",
   repository: "https://github.com/we-are-singular/pipes",

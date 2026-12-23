@@ -6,19 +6,19 @@ const docAreas = [
     title: "Learn",
     href: withBase("docs/"),
     dot: "bg-[var(--home-blue)]",
-    description: "Guides, testing, deploying, and cookbook recipes.",
+    description: "Quick start, core guides, testing, deploying, and recipes.",
   },
   {
     title: "Adapters",
     href: withBase("docs/adapters/"),
     dot: "bg-[var(--home-gold)]",
-    description: "Node, Fastify, Express, Hono, SQLite, and PostgreSQL.",
+    description: "Plug into Node, Fastify, Express, or Hono, backed by SQLite or PostgreSQL.",
   },
   {
     title: "Reference",
     href: withBase("docs/reference/"),
     dot: "bg-[var(--home-emerald)]",
-    description: "Context, workflows, steps, directives, PipeServer, PipeClient, runs, and /v1 API.",
+    description: "Full API reference for workflows, steps, server, client, and HTTP endpoints.",
   },
 ] as const
 ---
@@ -60,6 +60,7 @@ const docAreas = [
 
   <!-- Quiet agent index links -->
   <div class="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 px-0.5">
+    <span class="home-mono text-[12px] text-[var(--home-muted)]">For AI agents:</span>
     <a
       href={withBase("llms.txt")}
       class="home-mono text-[12px] font-semibold text-[var(--home-link)] no-underline hover:text-[var(--home-link-hover)] hover:underline hover:underline-offset-4"
@@ -71,7 +72,7 @@ const docAreas = [
       href={withBase("docs/llms.txt")}
       class="home-mono text-[12px] font-semibold text-[var(--home-link)] no-underline hover:text-[var(--home-link-hover)] hover:underline hover:underline-offset-4"
     >
-      /docs/llms.txt
+      Full docs (/docs/llms.txt)
     </a>
   </div>
 </section>

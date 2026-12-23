@@ -9,7 +9,8 @@ const blueprintParts = [
     id: "ctx",
     label: "Context",
     href: withBase("docs/reference/context/"),
-    code: `const ctx = defineContext(() => ({
+    code: `// 1. Share services your steps need
+const ctx = defineContext(() => ({
   mailer: new Mailer(),
 }))`,
   },
@@ -17,7 +18,8 @@ const blueprintParts = [
     id: "step",
     label: "Step",
     href: withBase("docs/reference/steps/"),
-    code: `const sendWelcome = defineStep<{ sent: boolean }>()({
+    code: `// 2. Define a step: do the work in run, update state in pipe
+const sendWelcome = defineStep<{ sent: boolean }>()({
   id: "send-email",
   input: z.object({ email: z.email(), msg: z.string() }),
   run: ({ input, ctx }) => ctx.mailer.send(input.email, input.msg),
@@ -28,7 +30,8 @@ const blueprintParts = [
     id: "wf",
     label: "Workflow",
     href: withBase("docs/reference/workflows/"),
-    code: `const welcome = defineWorkflow({
+    code: `// 3. Group steps around a shared state schema
+const welcome = defineWorkflow({
   id: "welcome",
   state: z.object({ sent: z.boolean().default(false) }),
   steps: [sendWelcome],
@@ -38,11 +41,10 @@ const blueprintParts = [
     id: "run",
     label: "Run",
     href: withBase("docs/reference/pipe-server/"),
-    code: `// start the server
+    code: `// 4. Start the worker and trigger a run
 const server = new PipeServer({ workflows: [welcome], ctx })
 await server.start()
 
-// trigger the workflow with a typed input
 await server.client.trigger("welcome", {
   input: { email: "ada@acme.io", msg: "Welcome!" },
 })`,
@@ -100,14 +102,14 @@ const highlightedParts = await Promise.all(
       </h1>
 
       <p class="mt-3.5 max-w-2xl text-[1.05rem] leading-[1.55] text-[var(--home-ink-soft)] sm:text-[1.15rem]">
-        Built on top of{" "}
+        Write multi-step background jobs that survive crashes, wait for external events, and resume safely. Powered by{" "}
         <a
           href={siteMeta.openworkflow}
           target="_blank"
           rel="noreferrer"
           class="font-semibold text-[var(--home-ink)] underline decoration-[var(--home-rule-strong)] underline-offset-4 hover:text-[var(--home-link)]"
-        >OpenWorkflow</a>. Write typed async steps that do the work in <code>run</code> and route in <code>pipe</code>—Pipes
-        adds frozen Immer state, bounded loops, buffered signals, overlap policies, and an embeddable HTTP API.
+        >OpenWorkflow</a>, Pipes runs in your Node.js app over SQLite or PostgreSQL with validated state and a built-in
+        HTTP API.
       </p>
 
       <div class="mt-5 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
@@ -133,7 +135,7 @@ const highlightedParts = await Promise.all(
 
         <div class="flex flex-wrap items-center gap-2.5">
           <a href={withBase("docs/getting-started/")} class="ink-btn ink-btn-primary">
-            Read the docs
+            Get Started
             <span class="ink-btn-arrow" aria-hidden="true">→</span>
           </a>
           <a href={withBase("docs/cookbook/")} class="ink-btn ink-btn-secondary"> Cookbook </a>

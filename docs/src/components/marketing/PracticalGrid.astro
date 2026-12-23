@@ -5,15 +5,15 @@ const topologies = [
   {
     railColor: "bg-[var(--home-blue)]",
     title: "SQLite & PostgreSQL",
-    body: "Start with built-in SQLite in development or connect directly to PostgreSQL—same workflow code.",
+    body: "Develop locally with built-in SQLite, then switch to PostgreSQL in production without changing your workflow code.",
     snippet: 'database: { sqlite: ":memory:" }\n// or postgresUrl',
     href: withBase("docs/adapters/#storage-backends"),
     linkLabel: "Storage adapters",
   },
   {
     railColor: "bg-[var(--home-gold)]",
-    title: "Embedded HTTP",
-    body: "Mount fail-closed /v1 routes on Node, Fastify v5, Express, or Hono.",
+    title: "Built-in HTTP API",
+    body: "Mount HTTP endpoints to trigger, signal, and inspect runs inside your Node, Fastify, Express, or Hono app. Every endpoint requires auth by default.",
     snippet: 'server.api({\n  auth: { type: "bearer", token },\n})',
     href: withBase("docs/adapters/"),
     linkLabel: "HTTP adapters",
@@ -21,7 +21,7 @@ const topologies = [
   {
     railColor: "bg-[var(--home-emerald)]",
     title: "Multi-node workers",
-    body: "Scale stateless PipeApi pods independently from PipeServer workers over a shared database.",
+    body: "Run your HTTP API and background workers in separate processes, and scale each on its own over a shared PostgreSQL database.",
     snippet: "PipeApi.open({\n  workflows, database, auth,\n})",
     href: withBase("docs/deploying/"),
     linkLabel: "Deploying guide",
@@ -29,19 +29,54 @@ const topologies = [
 ] as const
 
 const pipesOwns = [
-  { term: "Structured steps & state", detail: "Strict run + pipe steps, frozen Immer state, Standard Schema validation, and RFC-6902 diffs" },
-  { term: "Bounded loops", detail: "Enforced maxAttempts, maxVisits, maxTransitions, and onExhausted escalation" },
-  { term: "Signals & overlap", detail: "Race-free buffered signals and per-workflow key overlap policies" },
-  { term: "Safe retries & cancel", detail: "Cross-node AbortSignal cancellation, NonRetriableError, and maximumAttempts: 1 default" },
-  { term: "Stateless /v1 API", detail: "Fail-closed auth with PipeClient.http parity" },
+  {
+    term: "Validated steps & state",
+    detail:
+      "Every step validates its input, output, and shared state with Zod, Valibot, or ArkType, and saves a diff of every change.",
+  },
+  {
+    term: "Loop & retry limits",
+    detail: "Cap step retries, revisits, and total transitions so buggy jobs or AI agent loops cannot run forever.",
+  },
+  {
+    term: "Pauses & deduplication",
+    detail:
+      "Pause runs to wait for webhooks or approvals without holding a worker, and reject or queue duplicate runs for the same entity.",
+  },
+  {
+    term: "Safe retries & cancellation",
+    detail:
+      "Cancel in-flight work across workers with AbortSignal, and never silently re-run crashed steps unless you opt in.",
+  },
+  {
+    term: "HTTP API & typed client",
+    detail:
+      "Trigger, signal, cancel, and inspect runs over an auth-protected HTTP API using the same typed client you use in-process.",
+  },
 ] as const
 
 const youKeep = [
-  { term: "Any AI or SDK", detail: "Inject any AI SDK, HTTP client, or service via defineContext()" },
-  { term: "Prompts & tools", detail: "Plain TypeScript modules with zero vendor lock-in" },
-  { term: "Auth & tenancy", detail: "Bearer tokens, JWTs, or custom verify(req) checks" },
-  { term: "Your database", detail: "Keep your ORM and tables; Pipes uses its own schema" },
-  { term: "Frontend & ops UI", detail: "Render runs, inputs/outputs, diffs, and WaitInfo from /v1" },
+  {
+    term: "Any AI SDK or library",
+    detail: "Pass your own AI clients, browsers, or services into steps with zero framework lock-in.",
+  },
+  {
+    term: "Plain TypeScript code",
+    detail: "Keep prompts, tools, and business logic in normal modules you can unit-test on their own.",
+  },
+  {
+    term: "Your auth rules",
+    detail: "Protect the HTTP API with bearer tokens, JWTs, or your own request check.",
+  },
+  {
+    term: "Your database",
+    detail: "Keep your ORM and tables. Pipes stores its own data in separate tables.",
+  },
+  {
+    term: "Your own UI",
+    detail:
+      "Build dashboards or approval screens on top of the HTTP API using saved inputs, outputs, state diffs, and pending waits.",
+  },
 ] as const
 ---
 
