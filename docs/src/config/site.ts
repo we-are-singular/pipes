@@ -6,7 +6,7 @@ export const siteMeta = {
   docsTitle: "Pipes Docs",
   title: "Pipes — Durable Workflows in TypeScript",
   description:
-    "Run multi-step TypeScript jobs that survive crashes, pause for webhooks or approvals, and expose a built-in HTTP API. Built on OpenWorkflow for SQLite and PostgreSQL.",
+    "Build multi-step TypeScript jobs with persistent state without maintaining retry loops, status tables, and queue glue. Powered by OpenWorkflow.",
   packageName: "@we-are-singular/pipes",
   locale: "en_US",
   repository: "https://github.com/we-are-singular/pipes",
