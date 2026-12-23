@@ -5,93 +5,95 @@ description: Compare HTTP framework adapters and storage backends for Pipes depl
 
 import { Aside, Card, CardGrid } from "@astrojs/starlight/components"
 
-Pipes separates its [pure functional core](/docs/concepts/) from two pluggable boundaries: the **HTTP host** serving [`PipeApi`](/docs/reference/pipe-api/) and the **storage backend** configured via [`DatabaseConfig`](/docs/reference/pipe-server/).
+Mount the Pipes HTTP control plane in your Node.js web server and pick a storage backend for durable runs. Both boundaries are pluggable, so your workflow definitions stay unchanged when you switch HTTP frameworks or move from SQLite to PostgreSQL.
+
+## Prerequisites
+
+Pipes requires **Node.js 26+** (ESM only). Install optional peer dependencies only for the adapters you use:
+
+| Package | Version range | Required by | Install command |
+| --- | --- | --- | --- |
+| `postgres` | `^3.4.0 \|\| ^4.0.0` | [PostgreSQL](/docs/adapters/postgresql/) | `npm install postgres` |
+| `fastify` | `^5.0.0` | [Fastify](/docs/adapters/fastify/) | `npm install fastify` |
+| `express` | `^4.18.0 \|\| ^5.0.0` | [Express](/docs/adapters/express/) | `npm install express && npm install -D @types/express` |
+
+`hono` (`^4.7.0`) is bundled with `@we-are-singular/pipes`. You do not need to install it unless your own application imports `"hono"` under a strict package manager like `pnpm`.
 
 ## HTTP framework adapters
 
-[`PipeApi`](/docs/reference/pipe-api/) is a stateless Web Standard Fetch handler (`fetch(request: Request): Promise<Response>`). Every adapter forwards to `PipeApi`, keeping [`PipeAuth`](/docs/reference/pipe-api/), `basePath` routing (default [`/v1`](/docs/reference/http-endpoints/)), payload limits, and `{ data }` / `{ error }` JSON envelopes identical across hosts. See [HTTP API](/docs/http-api/) and [HTTP /v1 endpoints](/docs/reference/http-endpoints/).
+[`PipeApi`](/docs/reference/pipe-api/) is a stateless Web Standard Fetch handler (`fetch(request: Request): Promise<Response>`). Every HTTP adapter forwards requests to `PipeApi`. That keeps [`PipeAuth`](/docs/reference/pipe-api/), `basePath` routing (default [`/v1`](/docs/reference/http-endpoints/)), body limits, and `{ data }` / `{ error }` JSON responses identical across hosts.
 
-| Adapter | Import path | Dependency | Best for |
+| Adapter | Import path | Extra package | Use when |
 | --- | --- | --- | --- |
-| **Built-in TCP server** | `@we-are-singular/pipes` | None | Standalone control planes or worker+API processes |
-| **[Node.js HTTP](/docs/adapters/node/)** | `@we-are-singular/pipes/http/node` | None | Existing `node:http` or `node:https` servers |
-| **[Fastify](/docs/adapters/fastify/)** | `@we-are-singular/pipes/http/fastify` | `fastify@^5` | Co-hosting domain routes and `/pipes` in Fastify v5 |
-| **[Express](/docs/adapters/express/)** | `@we-are-singular/pipes/http/express` | `express@^4.18 \|\| ^5` | Mounting `/pipes` in Express 4 or Express 5 apps |
-| **[Hono](/docs/adapters/hono/)** | `@we-are-singular/pipes/http/hono` | Bundled (`hono@^4.7`) | Composing in a Hono app with static or dynamic prefixes |
-| **Web Standard Fetch** | `@we-are-singular/pipes` | None | Custom Fetch hosts, middleware, and in-process tests |
+| **Built-in TCP server** | `@we-are-singular/pipes` | None | You want a standalone control plane or worker + API process. |
+| **[Node.js HTTP](/docs/adapters/node/)** | `@we-are-singular/pipes/http/node` | None | You already run a `node:http` or `node:https` server. |
+| **[Fastify](/docs/adapters/fastify/)** | `@we-are-singular/pipes/http/fastify` | `fastify` (`^5.0.0`) | You co-host domain routes and `/pipes` in Fastify v5. |
+| **[Express](/docs/adapters/express/)** | `@we-are-singular/pipes/http/express` | `express` (`^4.18.0 \|\| ^5.0.0`) + `@types/express` | You mount `/pipes` in an Express 4 or Express 5 app. |
+| **[Hono](/docs/adapters/hono/)** | `@we-are-singular/pipes/http/hono` | Bundled (`hono` `^4.7.0`) | You compose `/pipes` inside a Hono app with static or dynamic prefixes. |
+| **Web Standard Fetch** | `@we-are-singular/pipes` | None | You call `api.fetch()` or `api.request()` in custom hosts or tests. |
 
-Need another HTTP framework adapter (such as H3, Koa, or Elysia)? Adapter PRs are welcome—follow the adapter contract and submission checklist in [Building adapters & contributing](/docs/extending/contributing/).
+To add an adapter for another framework such as H3, Koa, or Elysia, follow the checklist in [Building adapters & contributing](/docs/extending/contributing/).
 
 ## Shared embedded lifecycle pattern
 
-Mount a [`PipeApi`](/docs/reference/pipe-api/) from a running [`PipeServer`](/docs/reference/pipe-server/) (`server.api(...)`) or standalone (`PipeApi.open(...)`). Embedded hosts share one startup and shutdown sequence:
+You can mount a [`PipeApi`](/docs/reference/pipe-api/) from a running [`PipeServer`](/docs/reference/pipe-server/) via `server.api(...)`, or open a standalone API with `PipeApi.open(...)`. Embedded servers follow one startup and shutdown order:
 
 ```ts
 import { PipeServer } from "@we-are-singular/pipes"
 import { triageWorkflow } from "./workflows/triage.ts"
 
-// SQLite paths must live in an existing directory (node:sqlite does not create missing folders like .pipes/).
+// SQLite paths must live in an existing folder (node:sqlite does not create missing directories).
 const server = new PipeServer({
   workflows: [triageWorkflow],
   database: { sqlite: "./pipes.db" },
 })
 
-// 1. Always await server.start() before server.api() (otherwise throws PipeError code: "server_not_started").
+// 1. Start the server before calling server.api(). Calling it early throws PipeError "server_not_started".
 await server.start()
 
 const api = server.api({
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
 })
 
-// 2. Mount `api` on your HTTP server (Node, Fastify, Express, or Hono).
-// 3. On SIGINT/SIGTERM, close the HTTP listener FIRST, then await server.stop() so in-flight steps drain cleanly.
+// 2. Mount `api` on your HTTP host (Node, Fastify, Express, or Hono).
+// 3. On SIGINT/SIGTERM, close the HTTP listener first, then await server.stop() to drain in-flight steps.
 ```
 
-<Aside type="note" title="Check host adapter caveats">
-  Every adapter exposes the same [`/v1` endpoints](/docs/reference/http-endpoints/), but body parsing, response hooks (`reply.hijack()`), and proxy headers differ by framework. Read your adapter page before deploying.
+<Aside type="note" title="Check framework caveats before deploying">
+  Every adapter serves the same [`/v1` endpoints](/docs/reference/http-endpoints/), but body parsing, middleware and response hook behavior, and proxy headers differ by framework. Read your adapter page before you deploy.
 </Aside>
 
 ## Storage backends
 
-[`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`PipeClient.open()`](/docs/reference/pipe-client/) each accept one [`DatabaseConfig`](/docs/reference/pipe-server/) for both the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) engine and the [`pipes_*` tables](/docs/deploying/database/).
+[`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`PipeClient.open()`](/docs/reference/pipe-client/) each take one [`DatabaseConfig`](/docs/reference/pipe-server/). That setting configures both the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) engine and the [`pipes_*` tables](/docs/deploying/database/).
 
 | Backend | `DatabaseConfig` | Persistence | Multi-node & cancel |
 | --- | --- | --- | --- |
-| **[SQLite (`:memory:`)](/docs/adapters/sqlite/)** | Omitted or `":memory:"` | Process lifetime (isolated per call) | Single process; immediate in-process cancel |
-| **[SQLite (WAL file)](/docs/adapters/sqlite/)** | `{ sqlite: "./pipes.db" }` | Durable on local disk (`node:sqlite`) | Single host; in-process cancel or poll |
+| **[SQLite (`:memory:`)](/docs/adapters/sqlite/)** | Omitted, `":memory:"`, or `{ sqlite: ":memory:" }` | Process lifetime (isolated per call) | Single process; immediate in-process cancel |
+| **[SQLite (WAL file)](/docs/adapters/sqlite/)** | `{ sqlite: "./pipes.db" }` | Durable on local disk (`node:sqlite`) | Single host; in-process cancel or 15 s poll |
 | **[PostgreSQL](/docs/adapters/postgresql/)** | `{ postgresUrl, ... }` | Durable network DB (`postgres` peer) | Multi-node claiming; `LISTEN`/`NOTIFY` cancel |
 
-Read [SQLite](/docs/adapters/sqlite/) for zero-config `:memory:` tests, WAL persistence, and single-host boundaries. Read [PostgreSQL](/docs/adapters/postgresql/) for multi-node claiming, [`overlap: "queue"`](/docs/deploying/topologies/) entity locks, `LISTEN`/`NOTIFY`, TLS, and PgBouncer `listenUrl` setup. See [Database & migrations](/docs/deploying/database/) for role privileges, connection sizing, and retention.
+Read [SQLite](/docs/adapters/sqlite/) for `:memory:` tests, WAL files, and single-host limits. Read [PostgreSQL](/docs/adapters/postgresql/) for multi-node claiming, [`overlap: "queue"`](/docs/deploying/topologies/) locks, `LISTEN`/`NOTIFY`, TLS, and PgBouncer `listenUrl` setup. See [Database & migrations](/docs/deploying/database/) for role privileges, connection budgets, and retention.
 
-## Optional peer dependencies
-
-Pipes requires **Node.js 26+** (ESM only). Install optional peer dependencies only for the adapters you use:
-
-| Package | Version range | Required by | Install |
-| --- | --- | --- | --- |
-| `postgres` | `^3.4.0 \|\| ^4.0.0` | [PostgreSQL](/docs/adapters/postgresql/) | `npm install postgres` |
-| `fastify` | `^5.0.0` | [Fastify](/docs/adapters/fastify/) | `npm install fastify` |
-| `express` | `^4.18.0 \|\| ^5.0.0` | [Express](/docs/adapters/express/) | `npm install express` |
-
-## Choosing the right combination
+## Choose a combination
 
 <CardGrid>
   <Card title="Local development and tests" icon="approve-check">
-    Use default `sqlite: ":memory:"` ([SQLite](/docs/adapters/sqlite/)) with `api.request()` or [`createTestServer`](/docs/reference/testing/) ([Testing workflows](/docs/testing/)). Zero external services or open ports.
+    Use the default `sqlite: ":memory:"` ([SQLite](/docs/adapters/sqlite/)) with `api.request()` or [`createTestServer`](/docs/reference/testing/) ([Testing workflows](/docs/testing/)). No external services or open ports are needed.
   </Card>
   <Card title="Single-host embedded service" icon="laptop">
     Pair [SQLite WAL](/docs/adapters/sqlite/) (`{ sqlite: "./pipes.db" }`) with [Fastify](/docs/adapters/fastify/), [Express](/docs/adapters/express/), [Hono](/docs/adapters/hono/), or [Node.js HTTP](/docs/adapters/node/). See the [Fastify + SQLite service recipe](/docs/cookbook/fastify-sqlite/).
   </Card>
   <Card title="Multi-node production cluster" icon="rocket">
-    Use [PostgreSQL](/docs/adapters/postgresql/) with stateless `PipeApi.open()` replicas (importing [`defineWorkflow()`](/docs/reference/workflows/) definitions without worker `ctx` dependencies) and N `PipeServer` workers. See [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/).
+    Use [PostgreSQL](/docs/adapters/postgresql/) with stateless `PipeApi.open()` replicas (importing [`defineWorkflow()`](/docs/reference/workflows/) definitions without worker `ctx` dependencies) and multiple `PipeServer` workers. See [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/).
   </Card>
   <Card title="Standalone control plane" icon="setting">
-    Run `api.listen()` or `PipeServer({ http })` for a dedicated control plane with zero web-framework dependencies. See [Node.js HTTP](/docs/adapters/node/).
+    Run `api.listen()` or `PipeServer({ http })` for a dedicated control plane with zero web-framework packages. See [Node.js HTTP](/docs/adapters/node/).
   </Card>
 </CardGrid>
 
 ## Next steps
 
-- Configure your HTTP host: [Node.js HTTP](/docs/adapters/node/), [Fastify](/docs/adapters/fastify/), [Express](/docs/adapters/express/), or [Hono](/docs/adapters/hono/).
-- Configure persistence and scaling: [SQLite](/docs/adapters/sqlite/), [PostgreSQL](/docs/adapters/postgresql/), [Topologies & scaling](/docs/deploying/topologies/), and [Database & migrations](/docs/deploying/database/).
+- Wire your HTTP host: [Node.js HTTP](/docs/adapters/node/), [Fastify](/docs/adapters/fastify/), [Express](/docs/adapters/express/), or [Hono](/docs/adapters/hono/).
+- Configure storage and scaling: [SQLite](/docs/adapters/sqlite/), [PostgreSQL](/docs/adapters/postgresql/), [Topologies & scaling](/docs/deploying/topologies/), and [Database & migrations](/docs/deploying/database/).
 - Review control-plane APIs: [HTTP API](/docs/http-api/), [PipeApi reference](/docs/reference/pipe-api/), and [HTTP /v1 endpoints](/docs/reference/http-endpoints/).

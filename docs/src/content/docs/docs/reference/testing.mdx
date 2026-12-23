@@ -5,59 +5,61 @@ description: Reference for @we-are-singular/pipes/testing including createTestSe
 
 import { Aside } from "@astrojs/starlight/components"
 
-`@we-are-singular/pipes/testing` provides a deterministic in-memory test harness around a real [`PipeServer`](/docs/reference/pipe-server/). It preserves `TAppCtx` and `const TWorkflows` generics across `test.trigger()`, `test.runUntilDone()`, `test.runUntilWaiting()`, and `test.client`, replaces manual polling loops with bounded waiters, and records every [lifecycle hook](/docs/reference/hooks/) delivery (with `workflowId` and `externalKey`) from `"server:ready"` through `"server:stopped"`.
+`@we-are-singular/pipes/testing` wraps a real [`PipeServer`](/docs/reference/pipe-server/) in an in-memory test harness while preserving `TAppCtx` and `const TWorkflows` generics across `trigger()`, `runUntilDone()`, `runUntilWaiting()`, and `client`.
+
+It replaces manual polling loops with bounded waiters and records every [lifecycle hook](/docs/reference/hooks/) delivery (including `workflowId` and `externalKey`) from `"server:ready"` through `"server:stopped"`.
 
 For test patterns and Vitest examples, see [Testing workflows](/docs/testing/) and [Testing durable workflows](/docs/cookbook/testing-workflows/).
 
 ## `createTestServer`
 
-`createTestServer(options)` constructs a `PipeServer` on SQLite (`":memory:"` by default) with a silent logger, attaches recorders for all 15 lifecycle hooks, starts the server, and resolves once the worker is actively polling.
+`createTestServer(options)` builds a `PipeServer` on SQLite (`":memory:"` by default) with a silent logger. It attaches recorders for all 15 lifecycle hooks, starts the server, and resolves once the worker begins polling.
 
 ```ts
 import { createTestServer } from "@we-are-singular/pipes/testing"
 
-const test = await createTestServer({
+const harness = await createTestServer({
   workflows: [orderWorkflow],
   ctx: () => ({ db: fakeDb, mailer: fakeMailer }), // static, per-step, or two-tier defineContext()
-  database: ":memory:",          // default: ":memory:" (pass a file path for crash/restart tests)
-  logger: { level: "silent" },   // default: silent
-  worker: { concurrency: 2 },    // optional PipeServer worker overrides
-  http: false,                   // optional PipeApiListenOptions (see below)
+  database: ":memory:", // default: ":memory:" (pass a file path for crash/restart tests)
+  logger: { level: "silent" }, // default: silent
+  worker: { concurrency: 2 }, // optional PipeServer worker overrides
+  http: false, // optional PipeApiListenOptions (see below)
 })
 
-// Trigger and wait directly until parked on waitFor()
-const parked = await test.runUntilWaiting("order-fulfillment", {
+// Trigger and wait until the run parks on waitFor()
+const parked = await harness.runUntilWaiting("order-fulfillment", {
   input: { sku: "widget-1", qty: 2 },
   state: { orderId: "42" },
   externalKey: "order:42",
 })
 
-await test.signal(parked.id, "approval", { approved: true })
-const done = await test.waitForEnd(parked.id)
+await harness.signal(parked.id, "approval", { approved: true })
+const done = await harness.waitForEnd(parked.id)
 
-await test.stop()
+await harness.stop()
 ```
 
 ### `TestServerOptions`
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `workflows` | `readonly WorkflowDefinition[]` | *(required)* | Workflows registered on the test server (`const TWorkflows` tuple preserved for typed `trigger`, `runUntilDone`, `runUntilWaiting`, `signal`, and `client`). |
-| `ctx` | [`PipeContextDefinition<TAppCtx> \| PipeContextInput<TAppCtx>`](/docs/reference/context/) | `undefined` | Injects test doubles, fake clients, or disposable fixtures in all 3 `defineContext()` shapes. Required at compile time when `TAppCtx` (`RegisteredAppCtx`) is non-empty. |
-| `database` | `string` | `":memory:"` | SQLite target passed as `{ sqlite: database }`. Pass a temporary file path to test crash/restart recovery. |
-| `logger` | [`PipeLogger`](/docs/reference/pipe-server/#pipelogger) | `{ level: "silent" }` | Override to view logs while debugging a test. |
-| `worker` | [`PipeServerOptions["worker"]`](/docs/reference/pipe-server/#pipeserveroptions) | `PipeServer` defaults | Override `concurrency`, `stepTimeoutMs`, `cancelCheckMs`, `leaseDurationMs`, or `shutdownMs`. |
-| `http` | `false \|` [`PipeApiListenOptions`](/docs/reference/pipe-api/#option-interfaces) | `undefined` | Optionally bind a live [`PipeApi`](/docs/reference/pipe-api/) on an ephemeral port (`port: 0`) for HTTP integration tests. |
+| `workflows` | `readonly WorkflowDefinition[]` | Required | Workflows registered on the test server. Preserves the `const TWorkflows` tuple for typed `trigger`, `runUntilDone`, `runUntilWaiting`, `signal`, and `client`. |
+| `ctx` | [`PipeContextDefinition<TAppCtx> \| PipeContextInput<TAppCtx>`](/docs/reference/context/) | `undefined` | Injects test doubles, fake clients, or disposable fixtures in any of the 3 `defineContext()` shapes. Required at compile time when `TAppCtx` (`RegisteredAppCtx`) is non-empty. |
+| `database` | `string` | `":memory:"` | SQLite target passed as `{ sqlite: database }`. Pass a temporary file path to test crash and restart recovery. |
+| `logger` | [`PipeLogger`](/docs/reference/pipe-server/#pipelogger) | `{ level: "silent" }` | Override to inspect logs while debugging a test. |
+| `worker` | [`PipeServerOptions["worker"]`](/docs/reference/pipe-server/#pipeserveroptions) | `PipeServer` defaults | Overrides `concurrency`, `stepTimeoutMs`, `cancelCheckMs`, `leaseDurationMs`, or `shutdownMs`. |
+| `http` | `false \|` [`PipeApiListenOptions`](/docs/reference/pipe-api/#option-interfaces) | `undefined` | Binds a live [`PipeApi`](/docs/reference/pipe-api/) for HTTP integration tests. |
 
-`handleSignals` and `hooks` are omitted from `TestServerOptions`: test servers never attach `SIGINT`/`SIGTERM` handlers, and custom hook listeners can be registered on `test.hooks` after creation.
+`TestServerOptions` omits `handleSignals` and `hooks`. Test servers never attach `SIGINT`/`SIGTERM` handlers, and you can register custom listeners on `harness.hooks` after creation.
 
 <Aside type="note" title="server:ready fires before createTestServer() resolves">
-  Because `createTestServer()` awaits `server.start()` before resolving, `"server:ready"` fires before custom listeners can attach to `test.hooks`. The built-in recorder attaches before startup, so `"server:ready"` is always captured at `test.events[0]` and returned by `test.recordedHooks("server:ready")`.
+  `createTestServer()` awaits `server.start()` before resolving, so `"server:ready"` fires before custom listeners attach to `harness.hooks`. The built-in recorder attaches before startup, so `"server:ready"` is always stored at `harness.events[0]` and returned by `harness.recordedHooks("server:ready")`.
 </Aside>
 
 ### Testing live HTTP endpoints on an ephemeral port
 
-`PipeApi` stays fail-closed inside `createTestServer()`, so pass `auth` or `allowUnauthenticated: true` when enabling `http`. Pass `port: 0` to let the OS assign an ephemeral port so parallel test files never collide:
+`PipeApi` stays fail-closed inside `createTestServer()`, so pass `auth` or `allowUnauthenticated: true` when enabling `http`. Pass `port: 0` to assign an ephemeral port so parallel test files never collide.
 
 ```ts
 import { PipeClient } from "@we-are-singular/pipes"
@@ -74,51 +76,57 @@ const remote = PipeClient.http<typeof harness.server>({
 
 ## `TestPipeServer`
 
-`TestPipeServer<TAppCtx, TWorkflows>` is the handle returned by `createTestServer()` (exported as a type only for annotations).
+`TestPipeServer<TAppCtx, TWorkflows>` is the handle returned by `createTestServer()`. It is exported as a type only for annotations.
 
 ### Properties
 
 | Property | Type | Description |
 | --- | --- | --- |
-| `server` | [`PipeServer<TAppCtx, TWorkflows>`](/docs/reference/pipe-server/) | Underlying running `PipeServer` instance (`test.server.address`, `test.server.api()`, etc.). |
-| `client` | [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) | Shorthand for `test.server.client` for `getRun`, `listSteps`, `listHistory`, `listRuns`, and workflow inspection. |
-| `hooks` | [`PipeHookRegistry`](/docs/reference/hooks/#pipehooks) | Underlying `hookable` registry for registering custom handlers beyond built-in recording. |
-| `events` | [`HookEvent[]`](#recorded-hook-events) | Ordered log of every hook delivery recorded since `createTestServer()` started (`test.events[0]` is `"server:ready"`). |
+| `server` | [`PipeServer<TAppCtx, TWorkflows>`](/docs/reference/pipe-server/) | Underlying running `PipeServer` instance (`harness.server.address`, `harness.server.api()`). |
+| `client` | [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) | Shorthand for `harness.server.client` for `getRun`, `listSteps`, `listHistory`, `listRuns`, and workflow inspection. |
+| `hooks` | [`PipeHookRegistry`](/docs/reference/hooks/#pipehooks) | Underlying `hookable` registry for adding custom handlers alongside built-in recording. |
+| `events` | [`HookEvent[]`](#recorded-hook-events) | Ordered list of every hook delivery recorded since startup (`harness.events[0]` is `"server:ready"`). |
 
 ### Methods
 
+`trigger()`, `runUntilDone()`, and `runUntilWaiting()` accept `TestTriggerOptions<TState, TStepId, TInput>` (re-exported type alias of [`TriggerOptions`](/docs/reference/pipe-client/#trigger-options-and-triggerresult): `{ input?, state?, externalKey?, startAt?, stopAfter?, idempotencyKey? }`).
+
 | Method | Signature | Description |
 | --- | --- | --- |
-| `trigger` | `(workflowId, options?) => Promise<PipeRun>` | Calls [`client.trigger(workflowId, options)`](/docs/reference/pipe-client/#trigger-options-and-triggerresult) with the same `{ input?, state?, externalKey?, startAt?, stopAfter?, idempotencyKey? }` options object (or 1-arg `trigger(workflowId)` when both `input` and `state` are optional) and resolves with the created `PipeRun` directly. |
-| `runUntilDone` | `(workflowId, options?, wait?) => Promise<PipeRun>` | Triggers a run and resolves once it reaches a terminal status (`"completed"`, `"stopped"`, `"failed"`, or `"canceled"`). Default `wait.timeoutMs`: `10_000`. |
-| `runUntilWaiting` | `(workflowId, options?, wait?) => Promise<PipeRun>` | Triggers a run and resolves once it parks in `"waiting"` status. Default `wait.timeoutMs`: `10_000`. |
+| `trigger` | `(workflowId, options?) => Promise<PipeRun>` | Calls [`client.trigger(workflowId, options)`](/docs/reference/pipe-client/#trigger-options-and-triggerresult) with `{ input?, state?, externalKey?, startAt?, stopAfter?, idempotencyKey? }` (or 1-arg `trigger(workflowId)` when both `input` and `state` are optional) and returns the created `PipeRun` directly. |
+| `runUntilDone` | `(workflowId, options?, wait?) => Promise<PipeRun>` | Triggers a run and waits for a terminal status (`"completed"`, `"stopped"`, `"failed"`, or `"canceled"`). Default `wait.timeoutMs`: `10_000`. |
+| `runUntilWaiting` | `(workflowId, options?, wait?) => Promise<PipeRun>` | Triggers a run and waits until status becomes `"waiting"`. Default `wait.timeoutMs`: `10_000`. |
 | `signal` | `(runId, name, data?, options?) => Promise<SignalReceipt>` | Delegates to `client.signal(...)`. |
 | `cancel` | `(runId) => Promise<PipeRun>` | Delegates to `client.cancel(runId)`. |
-| `retry` | `(runId, options?) => Promise<PipeRun>` | Delegates to `client.retry(runId, options)` (supporting `{ startAt?, stopAfter?, patch?, input?, note? }`). |
-| `waitFor` | `<TId?, TStopAfter?>(runId, target, options?) => Promise<PipeRun>` | Polls via `client.waitForRun<TId, TStopAfter>(runId, { until, pollIntervalMs: 10 })` until `target` matches — pass any `RunStatus` string (for example `"waiting"` or `"sleeping"`) or a predicate `(run) => boolean`. Pass `<"workflow-id">` (and optionally `TStopAfter`) in multi-workflow servers to narrow `run.state`, `run.input`, and `run.output`. Options: `{ timeoutMs?: number }` (default `10_000`). |
-| `waitForEnd` | `<TId?, TStopAfter?>(runId, options?) => Promise<PipeRun>` | Calls `client.waitForRun<TId, TStopAfter>(runId, { timeoutMs: options?.timeoutMs ?? 10_000, pollIntervalMs: 10 })`, resolving once status is `"completed"`, `"stopped"`, `"failed"`, or `"canceled"`. Pass `<"workflow-id">` (and optionally `TStopAfter`) in multi-workflow servers to narrow the returned `PipeRun` instead of receiving a union across all workflows. |
-| `recordedHooks` | `(name?) => readonly HookEvent[]` | Returns every recorded lifecycle hook delivery so far, or narrows to a single hook name (`HookEvent<K>[]`) when `name` is provided. |
-| `hooksOf` | `(name) => readonly HookEvent<K>[]` | Alias for `recordedHooks(name)`: returns every delivery of hook `name` recorded so far, oldest first, with narrowed `args` tuple typing. |
-| `waitForHook` | `(name, options?) => Promise<HookEvent>` | Resolves immediately with the first recorded delivery of `name` with `index >= after`, or waits for the next matching delivery. Options: `{ after?: number, timeoutMs?: number }` (defaults: `after: 0`, `timeoutMs: 5_000`). |
-| `stop` | `() => Promise<void>` | Stops the underlying `PipeServer` and rejects pending `waitForHook()` promises so tests fail fast instead of hanging. Always call in `afterEach`, `afterAll`, or `try ... finally`. Waits up to ~1s for [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s background sweep loop even when idle; share one server in `beforeAll`/`afterAll` for faster suites (see [Faster suites with a shared server](/docs/testing/#faster-suites-with-a-shared-server)). |
+| `retry` | `(runId, options?) => Promise<PipeRun>` | Delegates to `client.retry(runId, options)` with `{ startAt?, stopAfter?, patch?, input?, note? }`. |
+| `waitFor` | `<TId?, TStopAfter?>(runId, target, options?) => Promise<PipeRun>` | Polls via `client.waitForRun<TId, TStopAfter>(runId, { until, pollIntervalMs: 10 })`. Accepts a `RunStatus` string (such as `"waiting"` or `"sleeping"`) or a predicate `(run) => boolean`. Pass `<"workflow-id">` (and optional `TStopAfter`) in multi-workflow servers to narrow `state`, `input`, and `output`. Default `timeoutMs`: `10_000`. |
+| `waitForEnd` | `<TId?, TStopAfter?>(runId, options?) => Promise<PipeRun>` | Calls `client.waitForRun<TId, TStopAfter>(runId, { timeoutMs: options?.timeoutMs ?? 10_000, pollIntervalMs: 10 })` and resolves on `"completed"`, `"stopped"`, `"failed"`, or `"canceled"`. Pass `<"workflow-id">` (and optional `TStopAfter`) in multi-workflow servers to narrow the returned `PipeRun`. |
+| `recordedHooks` | `(name?) => readonly HookEvent[]` | Returns all recorded hook deliveries so far, or narrows to `HookEvent<K>[]` when `name` is passed. |
+| `hooksOf` | `(name) => readonly HookEvent<K>[]` | Alias for `recordedHooks(name)`. Returns all deliveries of hook `name` oldest first with narrowed `args` tuple types. |
+| `waitForHook` | `(name, options?) => Promise<HookEvent>` | Resolves immediately with the first recorded delivery of `name` at `index >= after`, or waits for the next matching delivery. Options: `{ after?: number, timeoutMs?: number }` (defaults: `after: 0`, `timeoutMs: 5_000`). |
+| `stop` | `() => Promise<void>` | Stops the underlying `PipeServer` and rejects pending `waitForHook()` promises so tests fail fast. Always call in `afterEach`, `afterAll`, or `try ... finally`. Waits up to ~1s for [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s background sweep loop; share one server in `beforeAll`/`afterAll` for faster suites (see [Faster suites with a shared server](/docs/testing/#faster-suites-with-a-shared-server)). |
 
 ## Recorded hook events
 
-Every entry in `test.events`, `test.recordedHooks(name?)`, `test.hooksOf(name)`, and `test.waitForHook(name)` is a `HookEvent<K>` with three fields: `index` (0-based position in `test.events`), `hook` (one of the 15 [`PipeHooks`](/docs/reference/hooks/#all-15-lifecycle-hooks) names), and `args` (the narrowed argument tuple passed to that hook's handlers, including `workflowId` and `externalKey` on step, transition, and wait events).
+Each entry in `harness.events`, `harness.recordedHooks(name?)`, `harness.hooksOf(name)`, and `harness.waitForHook(name)` is a `HookEvent<K>` with three fields:
 
-Capture `const checkpoint = test.events.length` before triggering a new phase when calling `waitForHook(..., { after: checkpoint })` so earlier deliveries do not satisfy the waiter:
+- `index`: 0-based position in `harness.events`.
+- `hook`: One of the 15 [`PipeHooks`](/docs/reference/hooks/#all-15-lifecycle-hooks) names.
+- `args`: Narrowed argument tuple passed to that hook's handlers, including `workflowId` and `externalKey` on step, transition, and wait events.
+
+Save `const checkpoint = harness.events.length` before starting a new phase. Pass `{ after: checkpoint }` to `waitForHook()` so earlier events do not satisfy the waiter.
 
 ```ts
 import { expect } from "vitest"
 
-const parked = await test.runUntilWaiting("order-fulfillment", {
+const parked = await harness.runUntilWaiting("order-fulfillment", {
   input: { sku: "widget-1", qty: 2 },
   state: { orderId: "42" },
   externalKey: "order:42",
 })
 
-// Inspect already-recorded wait:parked deliveries with workflowId & externalKey
-const parkedEvents = test.recordedHooks("wait:parked")
+// Inspect already-recorded wait:parked deliveries
+const parkedEvents = harness.recordedHooks("wait:parked")
 expect(parkedEvents).toHaveLength(1)
 expect(parkedEvents[0]!.args[0]).toMatchObject({
   runId: parked.id,
@@ -127,11 +135,11 @@ expect(parkedEvents[0]!.args[0]).toMatchObject({
 })
 expect(parkedEvents[0]!.args[0].waiting.signal).toBe("approval")
 
-// Checkpoint before signaling so waitForHook ignores earlier hook deliveries
-const checkpoint = test.events.length
-await test.signal(parked.id, "approval", { approved: true })
+// Checkpoint before signaling so waitForHook skips earlier deliveries
+const checkpoint = harness.events.length
+await harness.signal(parked.id, "approval", { approved: true })
 
-const resolved = await test.waitForHook("wait:resolved", { after: checkpoint, timeoutMs: 2_000 })
+const resolved = await harness.waitForHook("wait:resolved", { after: checkpoint, timeoutMs: 2_000 })
 expect(resolved.index).toBeGreaterThanOrEqual(checkpoint)
 expect(resolved.args[0]).toMatchObject({
   runId: parked.id,
@@ -141,7 +149,7 @@ expect(resolved.args[0]).toMatchObject({
   data: { approved: true },
 })
 
-const completed = await test.waitForEnd<"order-fulfillment">(parked.id)
+const completed = await harness.waitForEnd<"order-fulfillment">(parked.id)
 expect(completed.status).toBe("completed")
 expect(completed.output).toBeDefined()
 ```
@@ -152,9 +160,9 @@ expect(completed.output).toBeDefined()
 | --- | --- | --- |
 | `waitFor` / `runUntilWaiting` | Target status or predicate not met before `timeoutMs` | Throws [`PipeError`](/docs/reference/errors/#pipeerror) (`code: "run_wait_timeout"`, `details: { runId, timeoutMs, status, currentStep }`). |
 | `waitForEnd` / `runUntilDone` | Run not terminal before `timeoutMs` | Throws `PipeError` (`code: "run_wait_timeout"`, `details: { runId, timeoutMs, status, currentStep }`). |
-| `waitForHook` | Hook not delivered before `timeoutMs` | Rejects with standard `Error`: `Hook "<name>" was not delivered within <timeoutMs>ms.` |
-| `waitForHook` (during `stop()`) | Server stops while waiter is pending | Rejects with standard `Error`: `Test server stopped before hook "<name>" was delivered.` |
+| `waitForHook` | Hook not delivered before `timeoutMs` | Rejects with `Error`: `Hook "<name>" was not delivered within <timeoutMs>ms.` |
+| `waitForHook` (during `stop()`) | Server stops while waiter is pending | Rejects with `Error`: `Test server stopped before hook "<name>" was delivered.` |
 
 <Aside type="caution" title="Do not enable fake timers with TestPipeServer waiters">
-  `waitFor`, `waitForEnd`, `runUntilDone`, `runUntilWaiting`, `waitForHook`, and the worker polling loop rely on real `setTimeout` timers. Enabling `vi.useFakeTimers()` in tests that await these helpers deadlocks polling and worker wakeups. Use short real durations (for example, `next(undefined, { delayMs: 50 })` or `timeoutMs: 100`) instead.
+  `waitFor`, `waitForEnd`, `runUntilDone`, `runUntilWaiting`, `waitForHook`, and the worker polling loop use real `setTimeout` timers. Calling `vi.useFakeTimers()` in tests that await these helpers deadlocks polling and wakeups. Use short real durations instead (for example, `next(undefined, { delayMs: 50 })` or `timeoutMs: 100`).
 </Aside>

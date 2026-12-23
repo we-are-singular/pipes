@@ -5,19 +5,17 @@ description: 'Configure PostgreSQL with the postgres Node.js client for multi-no
 
 import { Aside } from "@astrojs/starlight/components"
 
-[PostgreSQL](https://www.postgresql.org/) is an open-source relational database built for durable, high-concurrency workloads across multiple hosts. Pipes connects through the [`postgres`](https://github.com/porsager/postgres) (`postgres.js`) Node.js client so multiple [`PipeServer`](/docs/reference/pipe-server/) workers and stateless [`PipeApi`](/docs/reference/pipe-api/) replicas share one engine and [`pipes_*` store](/docs/deploying/database/).
+Run multiple [`PipeServer`](/docs/reference/pipe-server/) workers and stateless [`PipeApi`](/docs/reference/pipe-api/) replicas against one shared [PostgreSQL](https://www.postgresql.org/) database. Pipes connects through the [`postgres`](https://github.com/porsager/postgres) (`postgres.js`) client for both the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) engine and the [`pipes_*` tables](/docs/deploying/database/).
 
-## Install
-
-Install the optional `postgres` (`^3.4.0 || ^4.0.0`) peer dependency alongside `@we-are-singular/pipes`:
+**Prerequisites:** Node.js 26+ (ESM) and the optional `postgres` (`^3.4.0 || ^4.0.0`) peer dependency:
 
 ```bash
 npm install @we-are-singular/pipes postgres
 ```
 
-## `DatabaseConfig` for PostgreSQL
+## Configure `DatabaseConfig`
 
-Pass a `postgres://` / `postgresql://` connection string or an explicit options object to [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), or [`PipeClient.open()`](/docs/reference/pipe-client/):
+Pass a `postgres://` or `postgresql://` URL string, or an explicit options object, to [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), or [`PipeClient.open()`](/docs/reference/pipe-client/):
 
 ```ts
 import type { DatabaseConfig } from "@we-are-singular/pipes"
@@ -33,57 +31,59 @@ const postgresExplicit: DatabaseConfig = {
   maxConnections: 10,
   runMigrations: true,
   listen: true,
-  listenUrl: process.env.DATABASE_DIRECT_URL,
+  listenUrl: process.env.DATABASE_DIRECT_URL, // Optional unpooled URL for LISTEN/NOTIFY behind PgBouncer.
 }
 ```
 
 ### Configuration validation rules
 
-Validation runs eagerly and throws [`PipeError`](/docs/reference/errors/) (`code: "invalid_config"`) before opening any socket:
+Pipes validates `DatabaseConfig` eagerly and throws [`PipeError`](/docs/reference/errors/) (`code: "invalid_config"`) before opening any socket:
 
-| Field | Default | Validation / Contract |
+| Field | Default | Validation and behavior |
 | --- | --- | --- |
-| `postgresUrl` | — (required) | Must start with `postgres://` or `postgresql://`. Pass TLS options as query params. |
+| `postgresUrl` | Required | Must start with `postgres://` or `postgresql://`. Pass TLS options as query parameters. |
 | `schema` | `"pipes"` | Valid PostgreSQL identifier (`^[a-zA-Z_][a-zA-Z0-9_]*$`, max 63 UTF-8 bytes) holding engine and `pipes_*` tables. |
-| `namespace` | `"default"` | 1–100 chars (`^[a-z0-9][a-z0-9._-]{0,99}$/i`). Isolates runs, [signals](/docs/signals/), [`key` + `overlap`](/docs/workflows/) uniqueness and entity locks, and cancel channels. |
-| `maxConnections` | `10` | Integer `1..1000` capping the Pipes store pool. |
-| `runMigrations` | `true` | Controls [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) engine migrations on open (`pipes_*` still runs a fast idempotent version check). |
+| `namespace` | `"default"` | 1 to 100 chars (`^[a-z0-9][a-z0-9._-]{0,99}$/i`). Isolates runs, [signals](/docs/signals/), [`key` + `overlap`](/docs/workflows/) uniqueness and entity locks, and cancel channels. |
+| `maxConnections` | `10` | Integer from `1` to `1000` capping the `pipes_*` store pool only (OpenWorkflow keeps a separate default-10 pool). |
+| `runMigrations` | `true` | Skips **only** OpenWorkflow engine migrations when `false`. `pipes_*` DDL migrations still run on every open. |
 | `listen` | `true` | Enables cross-node `LISTEN`/`NOTIFY` cancel delivery. |
-| `listenUrl` | `postgresUrl` | Direct PostgreSQL URL used only for `LISTEN`/`NOTIFY` when `listen` is `true`. |
+| `listenUrl` | `postgresUrl` | Direct unpooled PostgreSQL URL used only for `LISTEN`/`NOTIFY` when `listen` is `true`. |
 
-## Multi-node worker claiming and `key` / `overlap` policies
+## Multi-node claiming, locking, and migrations
 
-PostgreSQL enables horizontal scaling of both workers and stateless HTTP control-plane pods (see [Topologies & scaling](/docs/deploying/topologies/) and [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/)):
+PostgreSQL lets you scale workers and stateless HTTP control-plane pods independently (see [Topologies & scaling](/docs/deploying/topologies/) and [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/)):
 
-- **Exclusive worker claiming:** Workers claim runnable workflow steps with MVCC row locks so two workers never execute the same step concurrently, and crashed workers' leases expire cleanly after `worker.leaseDurationMs`.
-- **Cross-node `overlap: "queue"` serialization:** Workflows using [`overlap: "queue"`](/docs/workflows/) serialize active runs per entity key using transaction-scoped advisory locks (`pg_advisory_xact_lock`) and database leases scoped by `namespace`.
-- **Database clock authority:** Signal ordering/expiry and `overlap: "queue"` entity leases use PostgreSQL `clock_timestamp()` rather than local host clocks, eliminating clock-skew bugs across nodes.
-- **Serialized, immutable startup migrations (`v1`–`v5`):** Multiple replicas booting at the same time serialize migrations safely via advisory locks. Shipped migrations `v1`, `v2`, `v3` (`003_inputs_outputs_and_outcome`), `v4` (`004_workflow_unique_key`, adding `pipes_runs.unique_key` and partial unique index `pipes_runs_unique_active_key_idx`), and `v5` (`005_run_schedule_id`, adding `pipes_runs.schedule_id` and `pipes_runs_schedule_created_idx`) are immutable and SHA-256 locked. Setting `runMigrations: false` skips [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s engine migration step when you run migrations in a dedicated release job; see [Database & migrations](/docs/deploying/database/).
-- **Active-key uniqueness (`overlap: "reject"`):** Workflows using `overlap: "reject"` (the default when `workflow.key` is defined) populate `pipes_runs.unique_key`, enforced atomically by `pipes_runs_unique_active_key_idx` (`WHERE unique_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')`). Overlapping active runs reject with `409 external_key_conflict`, while new runs are permitted once prior runs reach a terminal status.
+- **Exclusive worker claiming:** Workers claim runnable steps with MVCC row locks, so two workers never run the same step at once. Leases from crashed workers expire after `worker.leaseDurationMs`.
+- **Cross-node `overlap: "queue"` serialization:** Workflows with [`overlap: "queue"`](/docs/workflows/) serialize active runs per entity key using `pg_advisory_xact_lock` and database leases scoped to `namespace`.
+- **Active-key uniqueness (`overlap: "reject"`):** Active-key uniqueness applies when `workflow.key` is defined (`overlap: "reject"` default) or when you set `overlap: "reject"` explicitly and pass `externalKey` to `trigger()`. Overlapping active runs (`pending`, `running`, `waiting`, or `sleeping`) fail atomically with `409 external_key_conflict`, and new runs are allowed once prior runs reach a terminal status.
+- **Database clock authority:** Signal ordering, signal expiry, and `overlap: "queue"` leases use PostgreSQL `clock_timestamp()` instead of local host clocks.
+- **Serialized migrations (`v1` to `v6`):** Concurrent replica boots serialize `pipes_*` migrations (`v1` to `v6`) under advisory locks (see [Database & migrations](/docs/deploying/database/)). Setting `runMigrations: false` skips **only** OpenWorkflow engine migrations; `pipes_*` DDL still runs on every open.
 
 ## Cross-node cancellation (`LISTEN` / `NOTIFY`)
 
-When `listen` is `true` (default), each `PipeServer` maintains a dedicated `LISTEN` connection scoped to its `namespace` and `schema`. Calling [`client.cancel()`](/docs/cancellation/) from any node or stateless `PipeApi` pod:
+When `listen` is `true` (default), each `PipeServer` keeps a dedicated `LISTEN` connection scoped to its `schema` and `namespace`. Calling [`client.cancel()`](/docs/cancellation/) from any node or `PipeApi` pod runs two steps:
 
 1. Commits the canceled status durably to PostgreSQL first.
-2. Emits a `NOTIFY` event so the worker currently executing that run aborts its step `AbortSignal` immediately.
+2. Emits a `NOTIFY` event so the worker running that step aborts its `AbortSignal` right away.
 
-<Aside type="note" title="Cancels remain durable if LISTEN drops">
-  Because canceled status is committed to PostgreSQL **before** `NOTIFY` fires, a transient `LISTEN` disconnect never loses a cancel. `postgres.js` reconnects automatically, and `worker.cancelCheckMs` (default `15_000` ms) polls durable cancel state as a fallback.
+<Aside type="note" title="Cancels stay durable if LISTEN disconnects">
+  Pipes commits the canceled status to PostgreSQL **before** emitting `NOTIFY`, so a dropped `LISTEN` socket never loses a cancel. `postgres.js` reconnects automatically, and `worker.cancelCheckMs` (default `15_000` ms) polls durable cancel state as a fallback.
 </Aside>
 
 ## TLS / SSL configuration
 
-Configure TLS via `postgresUrl` (and `listenUrl`) query parameters or standard libpq environment variables (`PGSSLMODE`, `PGSSLROOTCERT`):
+Configure TLS with `postgresUrl` (and `listenUrl`) query parameters or standard libpq environment variables (`PGSSLMODE`, `PGSSLROOTCERT`):
 
 ```ts
 const database = {
-  postgresUrl: "postgresql://pipes_app:secret@db.example.com:5432/app?sslmode=verify-full&sslrootcert=/etc/ssl/certs/rds-ca.pem",
-  listenUrl: "postgresql://pipes_app:secret@db-direct.example.com:5432/app?sslmode=verify-full&sslrootcert=/etc/ssl/certs/rds-ca.pem",
+  postgresUrl:
+    "postgresql://pipes_app:secret@db.example.com:5432/app?sslmode=verify-full&sslrootcert=/etc/ssl/certs/rds-ca.pem",
+  listenUrl:
+    "postgresql://pipes_app:secret@db-direct.example.com:5432/app?sslmode=verify-full&sslrootcert=/etc/ssl/certs/rds-ca.pem",
 }
 ```
 
-Use `sslmode=require` for encrypted transport or `sslmode=verify-full` with `sslrootcert` (and optional client `sslcert` / `sslkey`) to verify server certificates.
+Use `sslmode=require` for encrypted transport, or `sslmode=verify-full` with `sslrootcert` (and optional client `sslcert` and `sslkey`) to verify server certificates.
 
 ## PgBouncer and transaction pooling
 
@@ -93,13 +93,14 @@ PgBouncer in **transaction pooling** mode does not support session-scoped `LISTE
 Node.js process (PipeServer)
   ├── OpenWorkflow pool (default 10) ──┐
   ├── Pipes store pool (maxConnections)├──► postgresUrl ──► PgBouncer (transaction pool) ──► PostgreSQL
-  └── Cancel LISTEN/NOTIFY (1–2 conns) └──► listenUrl   ───────────────────────────────────► PostgreSQL (direct)
+  ├── Schedule pool (max 2, if used) ──┘
+  └── Cancel LISTEN/NOTIFY (1-2 conns) ───► listenUrl   ───────────────────────────────────► PostgreSQL (direct)
                                             (or listen: false -> poll via worker.cancelCheckMs)
 ```
 
 ### Option 1: Direct `listenUrl` (recommended)
 
-Point `postgresUrl` at PgBouncer and `listenUrl` at a direct unpooled PostgreSQL host for instant cross-node cancellation:
+Point `postgresUrl` at PgBouncer (PgBouncer 1.21+ with `max_prepared_statements > 0`, because `postgres.js` enables `prepare: true` by default) and `listenUrl` at a direct unpooled PostgreSQL host for instant cross-node cancels. Run OpenWorkflow migrations in a pre-deploy job against the direct URL and boot pooled pods with `runMigrations: false`:
 
 ```ts
 import { PipeServer } from "@we-are-singular/pipes"
@@ -107,8 +108,9 @@ import { PipeServer } from "@we-are-singular/pipes"
 const server = new PipeServer({
   workflows: [publishWorkflow],
   database: {
-    postgresUrl: process.env.PGBOUNCER_URL!, // transaction-pooled endpoint
-    listenUrl: process.env.POSTGRES_DIRECT_URL!, // direct unpooled endpoint for LISTEN/NOTIFY
+    postgresUrl: process.env.PGBOUNCER_URL!, // Transaction-pooled endpoint for queries.
+    listenUrl: process.env.POSTGRES_DIRECT_URL!, // Direct unpooled endpoint for LISTEN/NOTIFY.
+    runMigrations: false, // Run OpenWorkflow migrations via direct URL before rolling pods.
     schema: "pipes",
     namespace: "production",
     maxConnections: 10,
@@ -118,7 +120,7 @@ const server = new PipeServer({
 
 ### Option 2: Pooler-only (`listen: false` + `cancelCheckMs`)
 
-If only a transaction-pooled endpoint is reachable, disable `LISTEN` and lower `worker.cancelCheckMs` from its `15_000` ms default:
+If only a transaction-pooled endpoint is reachable, disable `LISTEN`, keep `runMigrations: false` (running OpenWorkflow migrations via a direct URL during deploy), and lower `worker.cancelCheckMs` from its `15_000` ms default:
 
 ```ts
 import { PipeServer } from "@we-are-singular/pipes"
@@ -128,25 +130,37 @@ const server = new PipeServer({
   database: {
     postgresUrl: process.env.PGBOUNCER_URL!,
     listen: false,
+    runMigrations: false,
     schema: "pipes",
     namespace: "production",
   },
   worker: {
-    // Poll durable canceled status every 3s instead of the default 15s.
+    // Poll durable canceled status every 3 s instead of the 15 s default.
     cancelCheckMs: 3_000,
   },
 })
 ```
 
-## Role privileges, connection sizing, and retention
+## Pool ownership, privileges, and connection sizing
 
-Pipes opens and owns its PostgreSQL pools per process ([OpenWorkflow](https://github.com/openworkflowdev/openworkflow) engine pool, `pipes_*` store pool bounded by `maxConnections`, and `LISTEN`/`NOTIFY` connections) and drains them on `server.stop()`, `api.close()`, or `client.close()`.
+Pipes opens and owns its internal PostgreSQL pools per process from `postgresUrl` (and `listenUrl`) and drains them on `server.stop()`, `api.close()`, or `client.close()`. You cannot pass an existing `postgres.Sql` or `pg.Pool` instance into `database`.
 
-See [Database & migrations](/docs/deploying/database/) for the full production guide covering:
+Budget connections per process as the sum of:
+
+- **OpenWorkflow engine pool:** 10 connections by default (not capped by `maxConnections`).
+- **`pipes_*` store pool:** up to `maxConnections` (default `10`).
+- **Cancel control bus:** 1 `LISTEN` + 1 lazy `NOTIFY` on `PipeServer` when `listen: true` (`PipeApi.open()` holds `0` `LISTEN` connections at boot and opens 1 lazy `NOTIFY` connection on first `cancel()`).
+- **Schedule dispatcher pool:** up to 2 connections when any registered workflow declares `schedule`.
+
+<Aside type="note" title="External application pools stay under your control">
+  Pipes never calls `.end()` on externally created database pools. If your steps use your own PostgreSQL pool through [`defineContext()`](/docs/context/), your application owns that pool's lifecycle (or disposes it via `[Symbol.asyncDispose]`).
+</Aside>
+
+See [Database & migrations](/docs/deploying/database/) for the production guide covering:
 
 - Required PostgreSQL role privileges (`CREATE`, DML on `schema`, `pg_advisory_xact_lock`, `LISTEN`/`NOTIFY`).
-- Per-process connection budgeting for `PipeServer` workers vs stateless `PipeApi.open()` fleets.
-- Separate release-job migrations (`runMigrations: false`) and the 5 `pipes_*` tables.
+- Per-process connection budgeting for `PipeServer` workers and stateless `PipeApi.open()` fleets.
+- Separate release-job migrations (`runMigrations: false`) and the 6 `pipes_*` tables.
 - Run history retention and archival strategies.
 
 ## Troubleshooting
@@ -154,10 +168,10 @@ See [Database & migrations](/docs/deploying/database/) for the full production g
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | [`PipeError`](/docs/reference/errors/) `invalid_config` | Invalid `schema`, `namespace`, URL scheme, or `maxConnections` outside `1..1000`. | Match [Configuration validation rules](#configuration-validation-rules). |
-| `PipeError` `database_unavailable` | Database unreachable, bad credentials/TLS, or `postgres` peer not installed. | Check `error.cause`, verify network/TLS settings, or run `npm install postgres`. |
-| `PipeError` `external_key_conflict` (`409`) | Overlapping active runs share `(namespace_id, workflow_id, unique_key)` under `workflow.overlap: "reject"`. | Wait for, cancel, or resolve the active run before triggering another run with the same key, or switch the workflow to `overlap: "queue"` / `"allow"`. |
+| `PipeError` `database_unavailable` | Database unreachable, bad credentials or TLS settings, or `postgres` peer missing. | Inspect `error.cause`, check network and TLS settings, or run `npm install postgres`. |
+| `PipeError` `external_key_conflict` (`409`) | Active runs share `(namespace_id, workflow_id, unique_key)` under `overlap: "reject"`. | Wait for or cancel the active run first, or switch the workflow to `overlap: "queue"` or `"allow"`. |
 | Cross-node cancels take up to 15 s | `listen: false` or PgBouncer dropping `LISTEN` sessions. | Set a direct `listenUrl` or lower `worker.cancelCheckMs`. |
-| Connection exhaustion on large API fleets | Default `maxConnections: 10` multiplied across many `PipeApi.open()` pods. | Lower `maxConnections` (e.g., `3`–`5`) and budget total connections per [Database & migrations](/docs/deploying/database/). |
+| Connection exhaustion on large API fleets | Default `maxConnections: 10` multiplied across many `PipeApi.open()` pods. | Lower `maxConnections` (for example, `3` to `5`) and budget total connections per [Database & migrations](/docs/deploying/database/). |
 
 ## References
 

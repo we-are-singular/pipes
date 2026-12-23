@@ -1,0 +1,159 @@
+---
+title: The run() handler
+description: Property-by-property guide to step.run(). Read validated input and frozen state, call ctx services, forward AbortSignal, record metrics, and return validated output.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+`run()` is where a step does its work: calling APIs, querying a database, invoking an LLM, or transforming data. It receives validated `input` and frozen `state`, and returns an `output` value that Pipes validates and saves before calling [`pipe()`](/docs/steps/pipe/).
+
+```ts
+const chargeCard = step({
+  id: "charge",
+  input: z.object({ orderId: z.string(), amountCents: z.number().int().positive() }),
+  output: z.object({ chargeId: z.string(), status: z.enum(["paid", "declined"]) }),
+  timeoutMs: 15_000,
+  run: async ({ input, ctx, signal, runId, visit, attempt, recordMetrics }) => {
+    // 1. Include `visit` and `attempt` (but NOT `infraAttempt`) so transient retries deduplicate
+    //    while intentional `goto()`/`retry()` loops get fresh keys.
+    const res = await ctx.payments.charge({
+      orderId: input.orderId,
+      amountCents: input.amountCents,
+      idempotencyKey: `${runId}:charge:v${visit}:a${attempt}`,
+      signal,
+    })
+
+    // 2. Record optional counters, spans, or metadata for observability
+    recordMetrics({ counters: { paymentCalls: 1 } })
+
+    // 3. Return plain JSON matching the `output` schema
+    return { chargeId: res.id, status: res.status }
+  },
+})
+```
+
+## What `run()` can and cannot do
+
+- **Does:** Async or sync I/O, service calls through `ctx`, reading `input`, `state`, and `history`, logging, and calling `recordMetrics()`.
+- **Does not:** Mutate `state` (deeply frozen) or return directives (`next`, `goto`, `waitFor`, etc.). Returning a directive from `run()` fails immediately with `invalid_directive`.
+- **Skipped on `waitFor()` resume:** When `pipe()` pauses with `waitFor()` and a signal arrives later, Pipes skips `run()` and re-enters `pipe()` directly with `run()`'s saved `output`.
+
+## `StepRunContext` properties
+
+Every `run(context)` call receives a [`StepRunContext`](/docs/reference/steps/) object with these properties.
+
+### Data & services
+
+| Property | Type | Behavior & tips |
+| --- | --- | --- |
+| **`input`** | `TInput` | Validated payload from `step.input` (or `undefined` when no `input` schema is declared). On step 0, comes from `client.trigger({ input })`; on later steps, comes from the prior step's `output` or `goto(id, { input })`. |
+| **`state`** | `DeepReadonly<TStepState>` | Deeply frozen snapshot of the workflow state (or this step's declared slice). Mutating it fails `tsc` and throws `TypeError` at runtime. |
+| **`ctx`** | `TAppCtx` | Services resolved from [`defineContext()`](/docs/context/). Disposed automatically after `pipe()` finishes. |
+| **`history`** | `StepHistory` | Read-only ledger of previously committed attempts in this run: `history.last(step?)` and `history.all(step?)`. |
+
+### Execution identifiers & counters
+
+| Property | Type | Behavior & tips |
+| --- | --- | --- |
+| **`runId`** | `string` | Unique ID of this run. Combine with `stepId`, `visit`, and `attempt` for external idempotency keys (use a business key like `orderId` if keys must also survive `client.retry()`). |
+| **`workflowId`** | `string` | ID of the enclosing workflow. |
+| **`stepId`** | `TCurrentStepId` | ID of the current step. |
+| **`externalKey`** | `string \| null` | Business correlation key from `workflow.key()` or `trigger({ externalKey })`, or `null`. |
+| **`visit`** | `number` | 1-based total entries into this step across the run (incremented by `goto()`). |
+| **`attempt`** | `number` | 1-based semantic `retry()` count within the current `visit` (resets to `1` on a new `visit` and on `waitFor()` wakeup). |
+| **`infraAttempt`** | `number` | 1-based thrown-error retry count under `step.retryPolicy` (resets to `1` on a new `attempt` or `visit`). |
+
+### Cancellation, logging & telemetry
+
+| Property | Type | Behavior & tips |
+| --- | --- | --- |
+| **`signal`** | `AbortSignal` | Standard Web `AbortSignal`. Fires on step timeout, `client.cancel()`, graceful shutdown, or lease loss. Forward it to `fetch()` and SDK calls. |
+| **`logger`** | `PipeLogger` | Immutable child logger pre-bound with `{ workflowId, stepId, runId, externalKey, attempt, visit }`. |
+| **`recordMetrics(m)`** | `(m: StepMetrics) => void` | Records step telemetry. Multiple calls per attempt **overwrite** `durationMs`, **add** matching finite `counters`, **append** `spans`, and **shallow-merge** `meta`. |
+
+### `StepMetrics` & `StepSpan` fields
+
+| Field | Type | Rollup behavior |
+| --- | --- | --- |
+| **`durationMs`** | `number?` | Auto-measured from wall-clock time if omitted; summed into `run.metrics.durationMs`. |
+| **`counters`** | `Record<string, number>?` | Finite numeric counters summed across calls and rolled up into `run.metrics.counters`. Passing `NaN`, `Infinity`, or `-Infinity` fails a succeeding step with `state_not_serializable` (or degrades metrics to `{ durationMs }` if the step threw). |
+| **`spans`** | `Array<{ name: string; durationMs: number; attrs?: Record<string, unknown> }>?` | Stored per attempt on `StepAttemptRecord.metrics.spans`. |
+| **`meta`** | `Record<string, unknown>?` | Plain JSON metadata stored per attempt on `StepAttemptRecord.metrics.meta`. |
+
+Note that `run.metrics.stepCount` increments on every committed attempt (including retries, wait parks, and `pipe`-only wakeups).
+
+## Micro-examples
+
+### Forwarding `signal` and logging
+
+```ts
+run: async ({ input, signal, logger }) => {
+  logger.info("Fetching customer profile", { customerId: input.customerId })
+
+  const res = await fetch(`https://api.internal/customers/${input.customerId}`, { signal })
+  if (!res.ok) throw new Error(`Profile API returned ${res.status}`)
+
+  return await res.json()
+}
+```
+
+<Aside type="caution" title="Never swallow AbortError">
+  If you wrap `fetch` or an SDK call in `try / catch`, always re-throw when `signal.aborted` is `true`. Also note that `step.timeoutMs` aborts `signal` cooperatively (Pipes does not forcibly kill uncooperative promises), so handlers that ignore `signal` keep holding their worker slot until they settle.
+</Aside>
+
+### Recording counters and sub-operation spans
+
+```ts
+run: async ({ input, ctx, recordMetrics }) => {
+  const started = performance.now()
+  const result = await ctx.llm.summarize(input.document)
+
+  recordMetrics({
+    counters: { inputTokens: result.usage.input, outputTokens: result.usage.output },
+    spans: [{ name: "llm.summarize", durationMs: Math.round(performance.now() - started) }],
+    meta: { model: result.model },
+  })
+
+  return { summary: result.text }
+}
+```
+
+### Reading a previous step's output with `history`
+
+```ts
+import { NonRetriableError } from "@we-are-singular/pipes"
+import { draftStep } from "./draft.ts"
+
+// Pass the StepDefinition reference (not a string ID) so `prior.output` is typed
+run: async ({ history, ctx }) => {
+  const prior = history.last(draftStep)
+  if (!prior?.ok) throw new NonRetriableError("Expected a completed draft before publishing")
+
+  return await ctx.cms.publish(prior.output.draft)
+}
+```
+
+## Return value and error behavior
+
+- **Output validation & JSON check:** `run()`'s return value must be plain JSON (checked even when no `output` schema is declared) and satisfy `step.output` when declared. Failures stop the run immediately with `step_output_invalid`.
+- **Thrown `Error`:** Retried according to `step.retryPolicy` (defaults to `{ maximumAttempts: 1 }`, failing immediately unless you opt in).
+- **Thrown `NonRetriableError`:** Fails the run immediately even when `retryPolicy.maximumAttempts > 1`.
+- **Timeouts:** Exceeding `step.timeoutMs` aborts `signal`, classifies the attempt as `step_timeout`, and follows `step.retryPolicy`.
+
+<CardGrid>
+  <LinkCard
+    title="The pipe() handler"
+    href="/docs/steps/pipe/"
+    description="Receive run()'s output in pipe(), update state, and return control directives."
+  />
+  <LinkCard
+    title="Steps overview"
+    href="/docs/steps/"
+    description="Compare authoring styles and see all step configuration options."
+  />
+  <LinkCard
+    title="Errors & retries"
+    href="/docs/errors-and-retries/"
+    description="Configure retryPolicy, NonRetriableError, and semantic retry() loops."
+  />
+</CardGrid>

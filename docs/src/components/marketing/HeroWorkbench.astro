@@ -10,20 +10,20 @@ const blueprintParts = [
     label: "Context",
     href: withBase("docs/reference/context/"),
     code: `// 1. Share services your steps need
-const ctx = defineContext(() => ({
+const ctx = defineContext({
   mailer: new Mailer(),
-}))`,
+})`,
   },
   {
     id: "step",
     label: "Step",
     href: withBase("docs/reference/steps/"),
-    code: `// 2. Define a step: do the work in run, update state in pipe
+    code: `// 2. Define a step: do work in run, patch state & route in pipe
 const sendWelcome = defineStep<{ sent: boolean }>()({
   id: "send-email",
   input: z.object({ email: z.email(), msg: z.string() }),
   run: ({ input, ctx }) => ctx.mailer.send(input.email, input.msg),
-  pipe: ({ done }) => done({ sent: true }),
+  pipe: ({ done }) => done({ sent: true }), // marks run complete & patches state
 })`,
   },
   {
@@ -41,7 +41,7 @@ const welcome = defineWorkflow({
     id: "run",
     label: "Run",
     href: withBase("docs/reference/pipe-server/"),
-    code: `// 4. Start the worker and trigger a run
+    code: `// 4. Start the worker and trigger a run (defaults to SQLite :memory:)
 const server = new PipeServer({ workflows: [welcome], ctx })
 await server.start()
 

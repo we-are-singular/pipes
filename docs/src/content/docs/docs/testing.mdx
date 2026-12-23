@@ -1,60 +1,50 @@
 ---
 title: Testing workflows
-description: Test workflow schemas, graphs, and full durable runs deterministically with @we-are-singular/pipes/testing, fake defineContext() adapters, SQLite file restarts, and hook assertions.
+description: Test workflow schemas, durable runs, signal pauses, cancellations, restarts, and HTTP routes deterministically in Vitest using @we-are-singular/pipes/testing.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+import IllustrationFigure from "../../../components/docs/IllustrationFigure.astro"
 
-Test workflow state schemas and static graphs directly with zero runtime overhead, then execute full durable runs against in-memory SQLite using [`@we-are-singular/pipes/testing`](/docs/reference/testing/)—no Docker, external database, or module mocking needed.
+Test Pipes workflows in Vitest against in-memory SQLite using [`createTestServer()`](/docs/reference/testing/) from `@we-are-singular/pipes/testing`. You need no Docker container, external database, or module mocking; pass fake services straight into `ctx` (using `defineContext()` or a raw factory function).
 
-## Testing layers
+<IllustrationFigure
+  src="/illustrations/testing-bench.jpg"
+  alt="Compact green mini-pipeline loop on brass bench stands with a magnifying glass inspecting a golden capsule inside a clear glass tube."
+  eyebrow="Deterministic Test Bench"
+  caption="Run real durable workflows on in-memory SQLite in milliseconds with zero external services."
+/>
 
-| Layer | What to test | Tools |
+## What to test at each layer
+
+| Layer | What it verifies | How |
 | --- | --- | --- |
-| **1. Schemas & static graphs** | Initial state validation, defaults/transforms, `toGraph()`, `key` & `overlap`, [`definition_error`](/docs/reference/errors/) | Vitest + [`defineWorkflow`](/docs/reference/workflows/) |
-| **2. Full durable runs** | Transitions, [`goto`](/docs/reference/directives/) cycles, `retry()` + `onExhausted`, `waitFor` + `signal`, [`NonRetriableError`](/docs/reference/errors/), cancellation, `ctx` disposal, [hooks](/docs/reference/hooks/), metrics | [`createTestServer`](/docs/reference/testing/) |
-| **3. Restart & crash recovery** | Persistence across `stop()` and restart | `createTestServer({ database: tempFilePath })` |
-| **4. HTTP control plane** | Auth, `415`/`413`/`400` guards, idempotent triggers, [`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp) parity | `api.request(...)`, `api.fetch(...)`, or `TestServerOptions.http` (`port: 0`) |
+| **1. Schemas & graph** | State defaults, `key` & `overlap`, `toGraph()`, `definition_error` | Plain Vitest + `defineWorkflow()` |
+| **2. Durable runs** | `run()`/`pipe()`, `goto` loops, `retry()`, `waitFor` + `signal`, `fail()`, cancellation, `ctx` disposal, hooks | `createTestServer({ workflows, ctx })` |
+| **3. Restart recovery** | Paused runs survive `stop()` and resume after restart | `createTestServer({ database: tempFilePath })` |
+| **4. HTTP API** | Auth, `415`/`413`/`400` guards, `PipeClient.http` parity | `api.request(...)`, `api.fetch`, or `http: { port: 0 }` |
 
-## Layer 1: Schema & graph tests
+## Validating workflow graphs without a server
 
-```ts title="tests/workflow.test.ts"
-import { PipeError, defineWorkflow } from "@we-are-singular/pipes"
-import { describe, expect, it } from "vitest"
-import { ClaimState } from "../src/workflows/expense-claim/state.ts"
-import { expenseClaimWorkflow } from "../src/workflows/expense-claim/workflow.ts"
+Check static workflow structure with `toGraph()` and assert invalid definitions throw `definition_error` in pure unit tests:
 
-describe("expenseClaimWorkflow definition", () => {
-  it("validates state defaults, graph structure, key, and overlap", () => {
-    const parsed = ClaimState.parse({
-      claimId: "c-1",
-      employeeId: "emp-9",
-      amountCents: 4200,
-    })
-    expect(parsed.approved).toBe(false)
-    expect(expenseClaimWorkflow.key?.({ input: undefined, state: parsed })).toBe("employee:emp-9")
-    expect(expenseClaimWorkflow.overlap).toBe("queue")
+```ts
+import { defineStep, defineWorkflow } from "@we-are-singular/pipes"
+import { expect } from "vitest"
+import { z } from "zod"
+import { supportTriage } from "../src/triage.ts"
 
-    const graph = expenseClaimWorkflow.toGraph()
-    expect(graph.overlap).toBe("queue")
-    expect(graph.steps.map(s => s.id)).toEqual(["verify", "approve", "payout"])
-  })
+expect(supportTriage.toGraph().steps.map(s => s.id)).toEqual(["draft", "review"])
 
-  it("rejects invalid workflow IDs synchronously with definition_error", () => {
-    expect(() =>
-      defineWorkflow({
-        id: "bad id with spaces",
-        state: ClaimState,
-        steps: ({ step }) => [step("verify", { pipe: ({ done }) => done() })],
-      })
-    ).toThrow(PipeError)
-  })
-})
+const dup = defineStep({ id: "dup", pipe: ({ done }) => done() })
+expect(() =>
+  defineWorkflow({ id: "bad", state: z.object({ id: z.string() }), steps: [dup, dup] })
+).toThrow(expect.objectContaining({ code: "definition_error" }))
 ```
 
-## Full durable tests with `createTestServer`
+## Running durable workflow tests (`createTestServer`)
 
-[`createTestServer`](/docs/reference/testing/) starts a real [`PipeServer`](/docs/reference/pipe-server/) on SQLite `":memory:"` with silent logging, preserves `TAppCtx` and `const TWorkflows` type inference on `testServer.trigger` and `testServer.client`, captures every lifecycle hook from `server:ready` onward, and returns a [`TestPipeServer`](/docs/reference/testing/) tailored for Vitest.
+`createTestServer()` starts a real `PipeServer` on SQLite `":memory:"` with silent logging and records every lifecycle hook from `server:ready` onward.
 
 ```ts title="tests/triage.test.ts"
 import { defineContext } from "@we-are-singular/pipes"
@@ -85,180 +75,137 @@ describe("support-triage workflow", () => {
     })
     stopServer = () => testServer.stop()
 
-    // Trigger and wait in one call with `runUntilDone` (or call `trigger` + `waitForEnd`).
+    // Trigger and wait for completion in one call
     const done = await testServer.runUntilDone("support-triage", {
       input: { id: "t-1", subject: "Resetting MFA" },
     })
 
     expect(done.status).toBe("completed")
-    expect(done.input).toEqual({ id: "t-1", subject: "Resetting MFA" })
-    expect(done.output).toEqual({ ok: true, reason: "" })
     expect(done.state.approved).toBe(true)
     expect(done.state.notes).toEqual(["Add reproduction steps"])
     expect(done.stepVisits).toEqual({ draft: 2, review: 2 })
-
-    // Default listHistory limit is 50; pass `{ limit: 200 }` or paginate for long cycles.
-    const transitions = await testServer.client.listHistory(done.id)
-    expect(transitions.data.map(t => t.outcome)).toEqual([
-      "created",
-      "next",
-      "goto",
-      "next",
-      "next",
-    ])
   })
 })
 ```
 
-<Aside type="note" title="testServer.trigger vs client.trigger">
-  `testServer.trigger(workflowId, options?)` accepts the exact same `{ input?, state?, externalKey?, idempotencyKey?, startAt? }` object as [`PipeClient.trigger()`](/docs/reference/pipe-client/) (omitting the second argument when both `input` and `state` are optional), returning [`PipeRun`](/docs/reference/runs/#piperun) directly instead of `{ run, created }`. Use `testServer.runUntilDone(workflowId, options?)` or `testServer.runUntilWaiting(workflowId, options?)` to trigger and wait in a single call.
-</Aside>
+### `TestPipeServer` helper drill-down
 
-Key `TestPipeServer` helpers: `trigger`, `runUntilDone`, `runUntilWaiting`, `signal`, `cancel`, `retry`, `waitFor(runId, status | predicate, { timeoutMs? })`, `waitForEnd(runId, { timeoutMs? })` (10s default timeout), `events`, `hooksOf(name)`, `recordedHooks(name?)`, `waitForHook(name, { after?, timeoutMs? })` (5s default timeout; rejects with a plain `Error`—not [`PipeError`](/docs/reference/errors/)—on timeout or `stop()`), and `stop()`. See [Testing harness reference](/docs/reference/testing/) for full signatures.
+| Helper | Purpose |
+| --- | --- |
+| `trigger(workflowId, opts?)` | Same options as `client.trigger()`, but returns `PipeRun` directly instead of `{ run, created }`. |
+| `runUntilDone(workflowId, opts?)` | Triggers and waits for any terminal status (`10s` default timeout). |
+| `runUntilWaiting(workflowId, opts?)` | Triggers and waits until `run.status === "waiting"`. |
+| `waitFor(runId, status \| predicate, opts?)` | Polls until `run.status` matches or `predicate(run)` returns `true`. |
+| `waitForEnd(runId, opts?)` | Polls until terminal status (`10s` default). |
+| `signal`, `cancel`, `retry` | Shorthands forwarding to `testServer.client`. |
+| `events`, `hooksOf(name)`, `recordedHooks(name?)` | Inspect captured lifecycle hooks. `recordedHooks()` returns all events; `recordedHooks(name)` and `hooksOf(name)` return the same filtered list. |
+| `waitForHook(name, { after?, timeoutMs? })` | Resolves when hook fires (`5s` default; rejects with plain `Error` on timeout or `stop()`). |
 
-### Faster suites with a shared server
+## Faster suites with a shared server
 
-Idle `PipeServer.stop()` drains, `wait_timeout` expiry, and `delayMs` wakeups follow [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s ~1s background sweep loop. Sharing **one** `createTestServer` per `describe` block in `beforeAll`/`afterAll` (and resetting mutable fake stubs behind `defineContext()` in `beforeEach`) avoids paying that ~1s stop cadence on every test:
+Idle `server.stop()` drains follow OpenWorkflow's ~1-second sweep loop. To keep large Vitest suites fast, create **one** `createTestServer` in `beforeAll` / `afterAll` and reset mutable stubs behind `ctx` in `beforeEach`. Both `defineContext()` and raw context factories work in `ctx`:
 
 ```ts
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
 import { createTestServer, type TestPipeServer } from "@we-are-singular/pipes/testing"
-import { type ctx, supportTriage } from "../src/triage.ts"
-import type { InferContext } from "@we-are-singular/pipes"
+import { afterAll, beforeAll, beforeEach } from "vitest"
+import type { AppCtx } from "../src/ctx.ts"
+import { supportTriage } from "../src/triage.ts"
 
-type AppCtx = InferContext<typeof ctx>
-// For factory-built contexts or workflows, unwrap ReturnType directly:
-// type AppCtx = InferContext<ReturnType<typeof createAppContext>>
-// let testServer: TestPipeServer<AppCtx, readonly [ReturnType<typeof createWorkflow>]>
+let reviewStub: (draft: string) => Promise<{ ok: boolean; reason: string }>
+let testServer: TestPipeServer<AppCtx, readonly [typeof supportTriage]>
 
-describe("support-triage (shared server)", () => {
-  let reviewStub: (draft: string) => Promise<{ ok: boolean; reason: string }>
-  let testServer: TestPipeServer<AppCtx, readonly [typeof supportTriage]>
-
-  beforeAll(async () => {
-    testServer = await createTestServer({
-      workflows: [supportTriage],
-      ctx: () => ({ review: draft => reviewStub(draft) }),
-    })
-  })
-
-  beforeEach(() => {
-    reviewStub = async () => ({ ok: true, reason: "" })
-  })
-
-  afterAll(async () => {
-    await testServer.stop()
-  })
-
-  it("completes with the active stub", async () => {
-    const done = await testServer.runUntilDone("support-triage", {
-      input: { id: "t-1", subject: "SSO login" },
-    })
-    expect(done.status).toBe("completed")
+beforeAll(async () => {
+  testServer = await createTestServer({
+    workflows: [supportTriage],
+    ctx: () => ({ review: draft => reviewStub(draft) }),
   })
 })
+
+beforeEach(() => {
+  reviewStub = async () => ({ ok: true, reason: "" })
+})
+
+afterAll(() => testServer.stop())
 ```
 
-When reusing a server across tests, use unique keys/`idempotencyKey` values per test and pass `{ after: testServer.events.length }` to `waitForHook()`.
+When reusing a server across tests, use unique `externalKey`/`idempotencyKey` values per test and pass `{ after: testServer.events.length }` to `waitForHook()`.
 
-<Aside type="caution" title="Do not use fake timers with createTestServer">
-  `TestPipeServer` and Pipes' worker loop rely on real Node timers (`setTimeout` / `setInterval`). Never call `vi.useFakeTimers()` in tests using `createTestServer`. Pass short `timeoutMs` or `delayMs` values (`50`–`150ms`) in fixtures instead, and keep `waitForEnd` timeouts at `2_000ms` or higher—both `wait_timeout` expiry and early buffered-signal sweeps follow [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s ~1s background sweep cadence.
+<Aside type="caution" title="Do not use vi.useFakeTimers() with createTestServer">
+  Pipes' worker loop and wait helpers rely on real Node timers. Instead of fake timers, pass short `timeoutMs` or `delayMs` values (`50` to `150ms`) via workflow factory config and keep `waitForEnd` timeouts at `2_000ms` or higher so OpenWorkflow's ~1s timer sweep has room to fire.
 </Aside>
 
-## Testing `waitFor`, signals, and hooks
+## Testing signals and hooks
 
-Use `runUntilWaiting()` / `waitFor(run.id, "waiting")` and `waitForHook()` to assert pause/resume sequences and enriched hook payloads deterministically:
+Suppose `approvalFlow` (`id: "manual-approval"`) parks on `waitFor("specialist_help")` and saves `signalData.advice` onto `state.resolution` (see [Waiting for signals](/docs/directives/wait-for/) or [Quick start](/docs/getting-started/)):
 
 ```ts
-it("parks on specialist_help and resumes directly into pipe with validated advice", async () => {
-  const testServer = await createTestServer({
-    workflows: [approvalFlow],
-    ctx,
-  })
-  stopServer = () => testServer.stop()
+import { createTestServer } from "@we-are-singular/pipes/testing"
+import { expect } from "vitest"
+import { approvalFlow } from "../src/approval.ts"
 
-  const parked = await testServer.runUntilWaiting("manual-approval", {
-    externalKey: "ticket-7",
-    state: { ticketId: "t-7" },
-  })
+const testServer = await createTestServer({ workflows: [approvalFlow] })
 
-  expect(parked.waiting?.signal).toBe("specialist_help")
-
-  const parkedHook = await testServer.waitForHook("wait:parked")
-  expect(parkedHook.args[0].workflowId).toBe("manual-approval")
-  expect(parkedHook.args[0].externalKey).toBe("ticket-7")
-  expect(parkedHook.args[0].waiting.signal).toBe("specialist_help")
-
-  await testServer.signal(parked.id, "specialist_help", { advice: "Rotate API key" })
-
-  const finished = await testServer.waitForEnd(parked.id)
-  expect(finished.status).toBe("completed")
-  expect(finished.state.resolution).toBe("Rotate API key")
-  expect(testServer.recordedHooks("wait:resolved")).toHaveLength(1)
+const parked = await testServer.runUntilWaiting("manual-approval", {
+  externalKey: "ticket-7",
+  state: { ticketId: "t-7" },
 })
+expect(parked.waiting?.signal).toBe("specialist_help")
+
+const parkedHook = await testServer.waitForHook("wait:parked")
+expect(parkedHook.args[0].waiting.signal).toBe("specialist_help")
+
+await testServer.signal(parked.id, "specialist_help", { advice: "Rotate API key" })
+
+const finished = await testServer.waitForEnd(parked.id)
+expect(finished.status).toBe("completed")
+expect(finished.state.resolution).toBe("Rotate API key")
+await testServer.stop()
 ```
 
-`waitFor(run.id, condition)` accepts either a `RunStatus` string (`"waiting"`, `"sleeping"`) or an arbitrary predicate `(run: PipeRun) => boolean` (delegating to `client.waitForRun(runId, { until })`). To await a *second* occurrence of the same hook (such as a second `step:after` after a retry), capture `const cursor = testServer.events.length` before triggering the action and pass `{ after: cursor }` to `waitForHook()`.
+To await a *second* occurrence of the same hook (such as after a retry), capture `const cursor = testServer.events.length` beforehand and pass `{ after: cursor }`.
 
-## Testing `defineContext()` disposal and restarts
+## Testing HTTP routes in memory (no TCP ports)
 
-- **Cooperative cancellation & `ctx` disposal:** Pass a per-step `defineContext(({ signal }) => ({ ..., [Symbol.asyncDispose]() { ... } }))` factory, await `waitForHook("step:before")`, call `await testServer.cancel(run.id)`, and assert both `signal.aborted` and disposal ran.
-- **Restart persistence:** Pass a temporary file path to `createTestServer({ workflows, database: dbPath, ctx })`, await `waitFor(run.id, "waiting")`, call `await first.stop()`, open a second `createTestServer` on `dbPath`, send the signal, and assert `waitForEnd` completes.
-
-See [Testing durable workflows](/docs/cookbook/testing-workflows/) for complete Vitest suites covering both patterns.
-
-## Testing HTTP routes in memory and on ephemeral ports
-
-Exercise [`PipeApi`](/docs/reference/pipe-api/) in memory via `api.request(...)` or bind [`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp) to `api.fetch`:
+Test auth, request guards, and `PipeClient.http` parity in memory by wiring `fetch: req => api.fetch(req)`:
 
 ```ts
 import { PipeClient } from "@we-are-singular/pipes"
+import { expect } from "vitest"
 
-const api = testServer.server.api({
-  auth: { type: "bearer", token: "secret" },
+const api = testServer.server.api({ auth: { type: "bearer", token: "secret" } })
+
+// Check auth and Content-Type guards directly
+expect((await api.request("/v1/workflows")).status).toBe(401)
+const badMedia = await api.request("/v1/workflows/support-triage/runs", {
+  method: "POST",
+  headers: { Authorization: "Bearer secret", "Content-Type": "text/plain" },
+  body: "not-json",
 })
+expect(badMedia.status).toBe(415)
 
-// 1. Direct in-memory request test (no TCP socket)
-const unauthorized = await api.request("/v1/workflows")
-expect(unauthorized.status).toBe(401)
-
-// 2. Full typed PipeClient.http parity test in memory
+// Exercise the full typed HTTP client in memory
 const remote = PipeClient.http<typeof testServer.server>({
   baseUrl: "http://pipes.local/v1",
   token: "secret",
   fetch: req => api.fetch(req),
 })
-
 const { run } = await remote.trigger("support-triage", {
   input: { id: "t-http", subject: "HTTP test" },
 })
-const done = await remote.waitForRun(run.id)
-expect(done.status).toBe("completed")
+expect((await remote.waitForRun(run.id)).status).toBe("completed")
 ```
 
-For real TCP tests (webhooks or external HTTP clients), pass `http` to [`TestServerOptions`](/docs/reference/testing/) with `port: 0`:
-
-```ts
-const testServer = await createTestServer({
-  workflows: [supportTriage],
-  ctx,
-  http: { port: 0, allowUnauthenticated: true },
-})
-
-const remote = PipeClient.http<typeof testServer.server>({
-  baseUrl: testServer.server.address!.url, // http://127.0.0.1:<ephemeral-port>/v1
-})
-```
+If you need a real TCP socket (for external HTTP clients or webhook tests), pass `http: { port: 0, allowUnauthenticated: true }` to `createTestServer()` and connect to `testServer.server.address!.url`. Calling `testServer.stop()` automatically closes APIs created via `testServer.server.api()` or `http: { port: 0 }`.
 
 <CardGrid>
   <LinkCard
-    title="Testing durable workflows cookbook"
+    title="Testing with Vitest cookbook"
     href="/docs/cookbook/testing-workflows/"
-    description="Complete Vitest suite covering signal races, goto cycles, NonRetriableError, restarts, authenticated HTTP, and cancels."
+    description="Annotated recipes for signal races, goto loops, restarts, cancellation, and ctx disposal."
   />
   <LinkCard
     title="Testing harness reference"
     href="/docs/reference/testing/"
-    description="Full API signatures for createTestServer, TestPipeServer, waitFor, and HookEvent."
+    description="Complete API signatures for createTestServer and TestPipeServer."
   />
 </CardGrid>

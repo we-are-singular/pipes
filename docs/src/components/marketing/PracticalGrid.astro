@@ -6,7 +6,7 @@ const topologies = [
     railColor: "bg-[var(--home-blue)]",
     title: "SQLite & PostgreSQL",
     body: "Develop locally with built-in SQLite, then switch to PostgreSQL in production without changing your workflow code.",
-    snippet: 'database: { sqlite: ":memory:" }\n// or postgresUrl',
+    snippet: 'database: { sqlite: ":memory:" }\n// or { postgresUrl }',
     href: withBase("docs/adapters/#storage-backends"),
     linkLabel: "Storage adapters",
   },
@@ -22,7 +22,7 @@ const topologies = [
     railColor: "bg-[var(--home-emerald)]",
     title: "Multi-node workers",
     body: "Run your HTTP API and background workers in separate processes, and scale each on its own over a shared PostgreSQL database.",
-    snippet: "PipeApi.open({\n  workflows, database, auth,\n})",
+    snippet: "await PipeApi.open({\n  workflows, database, auth,\n})",
     href: withBase("docs/deploying/"),
     linkLabel: "Deploying guide",
   },
@@ -46,7 +46,7 @@ const pipesOwns = [
   {
     term: "Safe retries & cancellation",
     detail:
-      "Cancel in-flight work across workers with AbortSignal, and never silently re-run crashed steps unless you opt in.",
+      "Cancel in-flight work across workers with AbortSignal, and never silently retry steps that throw an error unless you opt in.",
   },
   {
     term: "HTTP API & typed client",

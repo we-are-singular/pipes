@@ -1,147 +1,108 @@
 ---
 title: Core concepts
-description: Understand Pipes' process boundaries, ambient context lifecycles, deterministic replay guarantees, immutable state, and agent-framework-agnostic execution model.
+description: Understand how Pipes splits workflow definitions, workers, and clients, how crash replay and worker leases work, and what each run status means.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 import ArchitectureMap from "../../../components/docs/ArchitectureMap.astro"
 import IllustrationFigure from "../../../components/docs/IllustrationFigure.astro"
 
-Pipes separates **workflow authoring** from **durable worker execution** and the **stateless HTTP control plane**. Web servers and CLIs trigger, signal, cancel, and inspect runs over HTTP or direct database access without running a worker loop, while `PipeServer` nodes execute steps durably over SQLite or PostgreSQL.
+Pipes splits your system into three parts: **workflow definitions**, **workers**, and the **control plane**. Your web server or CLI can start, signal, cancel, and inspect runs without polling for jobs, while one or more worker processes execute steps over SQLite or PostgreSQL.
 
 <IllustrationFigure
   src="/illustrations/durable-pipeline.jpg"
   alt="Durable warp-pipe workflow carrying typed JSON capsules across stages with a pressure gauge and retry bypass pipe."
   eyebrow="Durable Pipeline"
-  caption="Immutable JSON state flows through explicit stages, bounded retries, and durable checkpoints."
+  caption="Validated JSON state moves through explicit steps, bounded retries, and durable checkpoints."
 />
 
-## Process roles and boundaries
+## The three parts of a Pipes app
 
 <ArchitectureMap />
 
-Codebases divide cleanly into three runtime roles:
+- **Workflow and context definitions ([`defineWorkflow`](/docs/workflows/), [`defineStep`](/docs/steps/), [`defineContext`](/docs/context/)):** Plain TypeScript modules describing your state schema, steps (`run` and `pipe`), signals, overlap rules, and injected services.
+- **Worker process ([`PipeServer`](/docs/reference/pipe-server/)):** Polls the database for queued runs, executes steps with your `ctx` services, commits state patches, and fires [lifecycle hooks](/docs/deploying/hooks/).
+- **Control plane ([`PipeApi`](/docs/http-api/) and [`PipeClient`](/docs/reference/pipe-client/)):** Triggers runs, sends signals, cancels or retries runs, and reads history. Call it in-process, directly against the database, or over HTTP.
 
-- **Workflow & context definitions ([`defineContext`](/docs/reference/context/), [`defineStep`](/docs/reference/steps/), [`defineWorkflow`](/docs/reference/workflows/)):** Typed state schemas, ordered step handlers, compile-time `goto()` target verification, declarative signal schemas, `key` + `overlap` policies, and transition limits.
-- **Worker process ([`PipeServer`](/docs/reference/pipe-server/)):** Registers `WorkflowDefinition` values, resolves `ctx`, claims runs from storage, commits state transitions, emits [lifecycle hooks](/docs/reference/hooks/), and exports `export type WorkerServer = typeof server` for remote callers.
-- **Control plane ([`PipeApi`](/docs/reference/pipe-api/) & [`PipeClient`](/docs/reference/pipe-client/)):** Stateless operations (`trigger`, `signal`, `cancel`, `retry`, `getRun`, `listRuns`, `listSteps`, `listHistory`, `waitForRun`) over `server.client`, `PipeClient.open({ workflows, database })`, standalone `PipeApi.open({ workflows, database, auth })`, or remote [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp).
+In development or small apps, all three run inside one Node.js process. When you need horizontal scale, split the HTTP API and workers into separate processes sharing one PostgreSQL database—your workflow code stays unchanged.
 
-## Ambient context & end-to-end client typing
+## Three ways to get a typed `PipeClient`
 
-Register your application context once via [`defineContext()`](/docs/reference/context/) and TypeScript module augmentation on `PipeRegister`. Every `defineStep`, `defineWorkflow`, and `new PipeServer(...)` in the project then infers `ctx` automatically without repeating generic parameters:
+Every client mode shares the exact same methods (`trigger`, `signal`, `cancel`, `retry`, `getRun`, `listRuns`, `listSteps`, `listHistory`, `waitForRun`) and the same [`PipeError`](/docs/reference/errors/) codes:
 
-```ts
-import {
-  type InferContext,
-  PipeClient,
-  PipeServer,
-  defineContext,
-  defineWorkflow,
-} from "@we-are-singular/pipes"
-import { z } from "zod"
-
-export const ctx = defineContext(() => ({
-  sendEmail: async (to: string, body: string) => {
-    console.log(`Email -> ${to}: ${body}`)
-  },
-}))
-
-declare module "@we-are-singular/pipes" {
-  interface PipeRegister {
-    ctx: InferContext<typeof ctx>
-  }
-}
-
-export const onboarding = defineWorkflow({
-  id: "onboarding",
-  state: z.object({ welcomed: z.boolean().default(false) }),
-  steps: ({ step }) => [
-    step("welcome", {
-      input: z.object({ email: z.string().email() }),
-      run: ({ input, ctx }) => ctx.sendEmail(input.email, "Welcome aboard!"),
-      pipe: ({ done }) => done({ welcomed: true }),
-    }),
-  ],
-})
-
-// `ctx` is required at compile time when RegisteredAppCtx is non-empty.
-const server = new PipeServer({
-  workflows: [onboarding],
-  database: { sqlite: ":memory:" },
-  ctx,
-})
-export type WorkerServer = typeof server
-```
-
-When `PipeRegister` is left unaugmented (`RegisteredAppCtx = Record<string, never>`), `ctx` stays optional on `new PipeServer(...)`.
-
-### Three ways to obtain a typed `PipeClient`
-
-All three client modes share the exact [`PipeClient`](/docs/reference/pipe-client/) interface and [`PipeError`](/docs/reference/errors/) model:
-
-| Mode | Factory | Runtime dependencies | Best for |
+| Mode | How you create it | What it needs at runtime | Best for |
 | --- | --- | --- | --- |
-| **In-process** | `server.client` | Shares `PipeServer` pool & bus | Single-process apps and tests |
-| **Direct DB** | `await PipeClient.open({ workflows, database })` | `WorkflowDefinition[]` + DB connection (no worker loop) | Admin scripts, cron jobs, and internal backend services on the DB network |
-| **Remote HTTP** | `PipeClient.http<WorkerServer>({ baseUrl, token })` | Zero worker or DB imports (`import type` is erased at compile time) | SSR/BFF backends and server-side services (never browser bundles — see [Remote client & parity](/docs/remote-client/)) |
+| **In-process** | `server.client` | Shares your running `PipeServer` | Single-process apps and tests |
+| **Direct DB** | `await PipeClient.open({ workflows, database })` | Workflow definitions and database access (no worker loop) | Cron jobs, CLI scripts, and internal backend services |
+| **Remote HTTP** | `PipeClient.http<WorkerServer>({ baseUrl, token })` | HTTP URL and auth token only (zero worker or DB imports) | Backend-for-frontend (BFF) web servers and microservices |
 
-## Zero agent-framework coupling
-
-Pipes embeds no LLM clients, prompt templates, token schemas, or tool loops:
-
-- **Three [`defineContext()`](/docs/reference/context/) lifecycles:** Supply a **static object** shared across attempts (disposed on `PipeServer.stop()`), a **per-step factory** `({ signal, logger, runId }) => ...` invoked per step attempt, or a **two-tier memoized closure** `async () => ({ signal, logger }) => ...` that initializes heavy pools or SDKs once per server start/stop cycle and derives lightweight per-step handles.
-- **Deterministic cleanup:** Top-level `[Symbol.asyncDispose]()` on per-step context objects runs in `finally` after every attempt (whether it returned, threw, timed out, or aborted); static objects and two-tier inner functions dispose cleanly on `PipeServer.stop()`.
-- **Generic telemetry:** [`StepMetrics`](/docs/reference/steps/#recording-metrics) records `durationMs`, additive numeric `counters` (such as `inputTokens`, `costUsd`, or `rowsProcessed`), `spans`, and `meta`. [`RunMetrics`](/docs/reference/steps/#recording-metrics) rolls up `durationMs`, `stepCount`, and `counters` with no AI-specific fields.
-
-## Durable execution and replay contract
-
-When a run wakes from a `delayMs` sleep, receives a signal after [`waitFor()`](/docs/reference/directives/), or recovers after a crash, Pipes replays history without re-running committed work. Rely on three guarantees:
-
-1. **Completed steps are memoized.** Committed directives never re-execute on replay. Revisiting a step via [`goto()`](/docs/reference/directives/), calling [`retry()`](/docs/reference/directives/), or retrying an uncaught error starts a new tracked attempt.
-2. **`waitFor()` wakes directly into `pipe()` without re-running `run()`.** Because `waitFor()` is returned from `pipe` after `run` already completed and persisted its validated `output`, a signal wakeup (or `onTimeout: "retry"`) skips `run()`, preserves `input` and `output`, and enters `pipe()` with `signalName` and `signalData` (or `timedOutSignal`) set. Chained `waitFor()` calls keep preserving `input` and `output`.
-3. **Stale workers cannot overwrite newer state.** If a worker crashes after committing a transition, the next worker adopts it. If a slow worker loses its lease or a run is canceled mid-step, its late commit is discarded.
-
-Curious how replay, leases, and the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) bridge work under the hood? See [How Pipes works internally](/docs/extending/architecture/).
-
-<Aside type="caution" title="Keep external side effects idempotent">
-  Replay skips committed steps, and `waitFor()` never re-runs `run()`, but a crash *during* an external HTTP or database call—before commit—can re-run that attempt after lease expiry. Derive idempotency keys for external APIs from `runId`, `stepId`, `visit`, and `attempt` (or `externalKey`).
+<Aside type="caution" title="Keep PipeClient.http on the server">
+  `PipeClient.http` sends an API token on every request. Call it from backend servers and BFFs, never from browser bundles. See [Remote client & parity](/docs/remote-client/).
 </Aside>
 
-## Run lifecycle statuses
+## Shared services without framework lock-in
 
-Every [`PipeRun`](/docs/reference/runs/#piperun) has one of seven [`RunStatus`](/docs/reference/runs/#piperun) values (four active, three terminal):
+Pipes includes no built-in LLM client, prompt format, or agent loop. Inject your own services into steps with [`defineContext()`](/docs/context/):
+
+- **Three lifecycles:** Pass a static object (lives as long as the server), a per-step factory (fresh per attempt), or a pooled two-tier factory (shared pool per server, lightweight session per step).
+- **Automatic cleanup:** Add `[Symbol.asyncDispose]()` to your context object. Pipes awaits it after every step attempt (or on `server.stop()` for server-scoped objects).
+- **Generic telemetry:** Record custom counters (such as `inputTokens`, `costUsd`, or `rowsProcessed`) and sub-operation timings (`spans`) with `recordMetrics()`. Pipes sums counters onto each run without assuming AI-specific fields.
+
+## How crash recovery, replay, and retries work
+
+When a run wakes from a delay, receives a signal after `waitFor()`, or recovers after a hard process crash, Pipes replays its saved history instead of repeating finished work:
+
+1. **Finished steps do not re-run.** Once a step commits its directive, replay skips past it. Revisiting a step with `goto()`, calling `retry()`, or retrying a thrown error starts a new tracked attempt.
+2. **`waitFor()` wakes directly into `pipe()`.** `run()` already finished and saved its validated `output` before `pipe()` paused. When a signal arrives, Pipes skips `run()` and enters `pipe()` with the saved `input`, saved `output`, and signal payload.
+3. **Worker leases protect state.** Each active worker holds a time-bounded lock (**lease**) on the run. If a worker hangs or loses its lease, or if a run is canceled mid-step, Pipes discards the stale worker's late write.
+
+Pipes also keeps **two separate retry systems**:
+
+- **Thrown errors (`step.retryPolicy`):** Defaults to `maximumAttempts: 1` (no automatic retries) so a failing step does not silently double-charge paid APIs. Opt in per step for idempotent calls.
+- **Business retries (`retry()` directive from `pipe()`):** Defaults to `maxAttempts: 3` for steps that returned valid output but missed quality checks.
+
+<Aside type="caution" title="Keep external calls idempotent">
+  If a Node.js process is hard-killed (`SIGKILL`/OOM) *in the middle* of an external HTTP or payment call before committing, another worker will run that attempt again once the lease expires. Pass an idempotency key built from `runId`, `stepId`, `visit`, and `attempt` (or a business key like `orderId`).
+</Aside>
+
+Want the internal mechanics (leases, fencing, OpenWorkflow bridge)? See [How Pipes works internally](/docs/extending/architecture/).
+
+## Run statuses
+
+Every [`PipeRun`](/docs/reference/runs/#piperun) has one of eight statuses: four active and four terminal.
 
 | Status | Category | Meaning |
 | --- | --- | --- |
-| `pending` | Active | Queued for a worker to claim. |
-| `running` | Active | Actively executing on a worker. |
-| `waiting` | Active | Parked on `waitFor(signal)` at 0 worker slots; `run.waiting` holds [`WaitInfo`](/docs/reference/runs/#piperun). |
-| `sleeping` | Active | Parked on `delayMs` (`next`, `goto`, or `retry`), infrastructure retry backoff, or graceful shutdown pause at 0 worker slots. |
-| `completed` | Terminal | Finished via `done()` or `next()` on the final step, persisting final step output on `run.output`. |
-| `failed` | Terminal | Stopped via `fail()`, `NonRetriableError`, or exhausted retries with a persisted [`RunError`](/docs/reference/runs/#piperun). Eligible for [`client.retry()`](/docs/reference/pipe-client/). |
-| `canceled` | Terminal | Stopped by [`client.cancel()`](/docs/reference/pipe-client/). Eligible for `client.retry()`. |
+| `pending` | Active | Queued in the database and waiting for a worker to claim it. |
+| `running` | Active | Executing a step on a worker right now. |
+| `waiting` | Active | Paused on `waitFor(signal)` without holding a worker slot. `run.waiting` holds wait metadata and expiry. |
+| `sleeping` | Active | Paused on a `delayMs` timer, retry backoff, or a 1-second handoff pause during graceful shutdown (`server.stop()`). Holds zero worker slots. |
+| `completed` | Terminal | Finished via `done()` or `next()` on the final step. `run.output` holds the final step's output. |
+| `stopped` | Terminal | Finished early at a caller-requested `stopAfter` step boundary. `run.output` holds that step's output. Not eligible for `client.retry()`. |
+| `failed` | Terminal | Stopped by `fail()`, `NonRetriableError` (permanent thrown error), or exhausted retries. `run.error` holds details. Eligible for `client.retry()`. |
+| `canceled` | Terminal | Stopped by `client.cancel()`. Eligible for `client.retry()`. |
 
 ## Where to go next
 
 <CardGrid>
   <LinkCard
+    title="Context & dependencies"
+    href="/docs/context/"
+    description="Wire static, per-step, or pooled services with defineContext() and automatic cleanup."
+  />
+  <LinkCard
     title="Workflows & state"
     href="/docs/workflows/"
-    description="Define workflows with structural state slices, linear A.output -> B.input & goto() checking, immutable Immer JSON state, and key/overlap policies."
+    description="Define workflow schemas, connect step inputs and outputs, and set overlap rules."
   />
   <LinkCard
-    title="Steps"
+    title="Steps overview"
     href="/docs/steps/"
-    description="Write strict run() and optional pipe() handlers, validate input/output, read history, and configure defineContext() dependencies."
-  />
-  <LinkCard
-    title="Directives & loops"
-    href="/docs/directives/"
-    description="Use next, goto, retry (with delayMs), waitFor, done, fail, Immer patches, and bounded loops."
+    description="Learn how run() and pipe() split work from state updates and routing."
   />
   <LinkCard
     title="Deploying & operations"
     href="/docs/deploying/"
-    description="Run single-process SQLite or multi-node PostgreSQL topologies, worker lifecycle, and telemetry."
+    description="Run single-process SQLite or multi-node PostgreSQL workers in production."
   />
 </CardGrid>

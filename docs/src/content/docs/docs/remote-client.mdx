@@ -1,41 +1,58 @@
 ---
 title: Remote client & parity
-description: Use PipeClient.http and PipeClient.open from server-side services, BFFs, and CLIs with full TypeScript inference, PipeError parity, bounded waitForRun deadlines, idempotency, and pagination.
+description: Call Pipes from separate services, BFFs, or CLIs with PipeClient.http and PipeClient.open with full TypeScript types and PipeError parity.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 
-Code written against [`PipeClient`](/docs/reference/pipe-client/) runs unchanged whether talking to an embedded worker in memory, directly to PostgreSQL, or over HTTPS to a remote [`PipeApi`](/docs/reference/pipe-api/).
+Code written against [`PipeClient`](/docs/reference/pipe-client/) works identically whether you talk to a local worker in memory, directly to PostgreSQL, or over HTTPS to a remote [`PipeApi`](/docs/http-api/).
 
-## Three ways to get a `PipeClient`
+## Three ways to create a `PipeClient`
 
-| Factory | Transport | Owns DB connection? | Use when |
+| Factory | Transport | Owns DB pool? | Best for |
 | --- | --- | --- | --- |
-| **`server.client`** | In-process (shared [`PipeServer`](/docs/reference/pipe-server/)) | Owned by `PipeServer` | Running inside the same process as `PipeServer`. |
-| **[`PipeClient.open(options)`](/docs/reference/pipe-client/#pipeclientopen)** | Direct database (SQLite or PostgreSQL; publishes cancels via `LISTEN`/`NOTIFY`) | Yes — call `await client.close()` | Backend cron job, CLI, or workerless service with direct DB access. |
-| **[`PipeClient.http<TSource>(options)`](/docs/reference/pipe-client/#pipeclienthttp)** | HTTP / HTTPS (`fetch`) against any `PipeApi` | No | Server-side callers: BFFs, Next.js/Remix server routes, microservices, and CLIs. |
+| **`server.client`** | In-process | Owned by `PipeServer` | Same process as your worker |
+| **`await PipeClient.open(opts)`** | Direct DB (SQLite or PostgreSQL) | Yes (call `client.close()`) | Workerless backend scripts, cron jobs, internal services |
+| **`PipeClient.http<TSource>(opts)`** | HTTP / HTTPS (`fetch`) | No | Web apps, BFFs, Next.js/Remix server routes, microservices |
 
-<Aside type="caution" title="Server-side only — call PipeApi through a BFF from browsers">
-  `PipeClient.http` targets **server-side** Node.js callers, not browser bundles: `@we-are-singular/pipes` has no browser entrypoint, `PipeApi` emits no CORS headers (`OPTIONS` returns `401`), and `BearerAuth` is a single admin secret that must never ship to browsers. Authenticate browser users in your BFF and call `PipeClient.http` from the server side.
+<Aside type="caution" title="Server-side only">
+  `PipeClient.http` is for Node.js backend callers, not browsers. Pipes has no browser bundle, `PipeApi` sends no CORS headers, and bearer tokens must stay on the server. Authenticate browser users in your BFF and call `PipeClient.http` from there.
 </Aside>
 
-## Connecting with `PipeClient.http<TSource>()`
+## Connecting over HTTP (`PipeClient.http`)
 
-Pass your worker's `typeof server` (or `typeof api`, a workflow tuple, or a single workflow definition) as the type argument using `import type` so TypeScript infers workflow IDs, primer `input`, final `output`, state schemas, typed workflow `meta`, and signal payloads with zero runtime worker imports:
+Export your worker's server type once from the worker module:
+
+```ts title="server.ts"
+import { PipeServer } from "@we-are-singular/pipes"
+import { supportTriage } from "./workflows/triage.ts"
+
+const server = new PipeServer({
+  workflows: [supportTriage],
+  database: { postgresUrl: process.env.DATABASE_URL! },
+  ctx,
+})
+
+export type WorkerServer = typeof server
+```
+
+In a monorepo, import `WorkerServer` with `import type` from the worker package (or re-export it from a shared types-only package) so TypeScript infers workflow IDs, inputs, outputs, state, and signals without bundling worker code:
 
 ```ts
 import { PipeClient } from "@we-are-singular/pipes"
 import type { WorkerServer } from "./server.ts"
 
 const client = PipeClient.http<WorkerServer>({
-  // Include the API base path (default "/v1" or "<prefix>/v1"), or pass `server.address!.url`.
-  // Omitting "/v1" causes every method call to return 404 not_found.
+  // Include any mount prefix and the API basePath (default "/v1"), e.g. ".../pipes/v1".
+  // Trailing slashes are stripped automatically; omitting "/v1" causes 404 not_found.
   baseUrl: "https://workflows.internal.example/v1",
+  // Omitting `token` (or passing `undefined`) omits the Authorization header;
+  // authenticated APIs then reject requests with `401 unauthorized`.
   token: process.env.PIPES_TOKEN,
   timeoutMs: 15_000, // Per-request timeout (default: 30_000; 0 disables)
 })
 
-const { run, created } = await client.trigger("support-triage", {
+const { run } = await client.trigger("support-triage", {
   input: { id: "t-42", subject: "Resetting MFA" },
   externalKey: "ticket-42",
   idempotencyKey: "webhook-evt-9981",
@@ -47,157 +64,153 @@ const finalRun = await client.waitForRun(run.id, {
 })
 ```
 
-When `TSource` is omitted (`PipeClient.http({ baseUrl, token })`), workflow IDs widen gracefully to `string` and `input`/`state` widen to untyped JSON payloads.
+You can also pass `typeof api`, a workflow tuple, or a single workflow as `<TSource>`, or omit `<TSource>` completely for untyped dynamic callers (the server still validates every payload at runtime).
 
-### Typing domain client wrappers
+### Next.js App Router BFF route handler
 
-When wrapping `PipeClient.http<WorkerServer>()` inside a domain service or SDK module with zero runtime worker imports, extract primer inputs, final outputs, [`DeepReadonly`](/docs/reference/runs/#piperun) frozen `run.state` snapshots, and signal payloads directly with [`InferWorkflowInput`](/docs/reference/pipe-client/#type-inference-helpers), `InferWorkflowOutput`, `InferWorkflowState`, and `InferSignalPayload`:
+Pin the route handler to the Node.js runtime, authenticate the user, disable Next.js fetch caching, and map `PipeError` to `NextResponse.json`:
+
+```ts title="app/api/triage/route.ts"
+import { NextResponse } from "next/server"
+import { PipeClient, PipeError } from "@we-are-singular/pipes"
+import type { WorkerServer } from "@acme/workflows/server"
+import { getSessionUser } from "@/lib/auth"
+
+export const runtime = "nodejs"
+
+// Initialize lazily so `next build` does not fail when env vars are injected at runtime
+let cachedClient: ReturnType<typeof PipeClient.http<WorkerServer>> | undefined
+function getPipesClient() {
+  if (!cachedClient) {
+    const baseUrl = process.env.PIPES_API_URL
+    if (!baseUrl) throw new Error("Missing PIPES_API_URL")
+    cachedClient = PipeClient.http<WorkerServer>({
+      baseUrl, // e.g. "https://workflows.internal.example/pipes/v1"
+      token: process.env.PIPES_TOKEN,
+      fetch: req => fetch(req, { cache: "no-store" }),
+    })
+  }
+  return cachedClient
+}
+
+export async function POST(request: Request) {
+  const user = await getSessionUser(request)
+  if (!user) return NextResponse.json({ error: "unauthorized" }, { status: 401 })
+
+  try {
+    const body = (await request.json()) as { id: string; subject: string }
+    const { run, created } = await getPipesClient().trigger("support-triage", {
+      input: { id: body.id, subject: body.subject },
+      idempotencyKey: `triage:${user.id}:${body.id}`,
+    })
+    return NextResponse.json({ runId: run.id, status: run.status }, { status: created ? 201 : 200 })
+  } catch (error) {
+    if (error instanceof PipeError) {
+      return NextResponse.json({ error: { code: error.code, message: error.message } }, { status: error.status ?? 502 })
+    }
+    throw error
+  }
+}
+```
+
+### Dynamic headers and custom `fetch`
+
+- **`headers`:** Pass a static object or an async `() => Record<string, string>` function for rotating JWTs or trace headers. `headers` merges over `token` on every request; errors inside `headers()` throw `PipeError` (`invalid_config`).
+- **`fetch`:** Pass a custom `fetch` for mTLS, proxies, Next.js `{ cache: "no-store" }`, or in-memory testing (`fetch: req => api.fetch(req)`).
+
+### Extracting types for wrapper classes
+
+Use [`InferWorkflowInput`](/docs/reference/pipe-client/#type-inference-helpers), `InferWorkflowOutput`, `InferWorkflowState`, and `InferSignalPayload` to type your own domain SDK without importing runtime worker files:
 
 ```ts
-import {
-  type InferSignalPayload,
-  type InferWorkflowInput,
-  type InferWorkflowOutput,
-  type InferWorkflowState,
-  PipeClient,
-  type SignalOptions,
+import type {
+  InferSignalPayload,
+  InferWorkflowInput,
+  InferWorkflowOutput,
+  InferWorkflowState,
 } from "@we-are-singular/pipes"
 import type { WorkerServer } from "./server.ts"
 
-export class TriageRemoteClient {
-  readonly #client: ReturnType<typeof PipeClient.http<WorkerServer>>
-
-  constructor(baseUrl: string, token: string) {
-    this.#client = PipeClient.http<WorkerServer>({ baseUrl, token })
-  }
-
-  startTriage(input: InferWorkflowInput<WorkerServer, "support-triage">) {
-    return this.#client.trigger("support-triage", { input })
-  }
-
-  submitDecision(
-    runId: string,
-    payload: InferSignalPayload<WorkerServer, "manager_decision">,
-    options?: SignalOptions
-  ) {
-    return this.#client.signal(runId, "manager_decision", payload, options)
-  }
-
-  async readOutcome(runId: string): Promise<{
-    state: InferWorkflowState<WorkerServer, "support-triage">
-    output: InferWorkflowOutput<WorkerServer, "support-triage"> | null
-  }> {
-    const run = await this.#client.getRun<"support-triage">(runId)
-    return { state: run.state, output: run.output }
-  }
-}
+type TriageInput = InferWorkflowInput<WorkerServer, "support-triage">
+type TriageState = InferWorkflowState<WorkerServer, "support-triage">
+type TriageOutput = InferWorkflowOutput<WorkerServer, "support-triage">
+type Decision = InferSignalPayload<WorkerServer, "manager_decision">
 ```
 
-### Dynamic `headers` and custom `fetch`
+## Full error parity (`PipeError`)
 
-- **Rotating credentials (`headers`):** Pass a static header map or async `headers()` factory (such as short-lived OIDC/JWT tokens or trace headers). `headers` merges over `token` on every request; errors inside `headers()` raise [`PipeError`](/docs/reference/errors/) (`code: "invalid_config"`).
-- **Custom `fetch`:** Pass `fetch` for mTLS agents, proxies, or in-process testing without sockets (`fetch: request => api.fetch(request)`).
+`PipeClient.http` reconstructs every remote error as a [`PipeError`](/docs/reference/errors/) with the same `code` and HTTP `status`:
 
-See [`PipeClient.http` in the PipeClient reference](/docs/reference/pipe-client/#pipeclienthttp) for all `HttpPipeClientOptions`.
+| Error code | HTTP `status` | Meaning |
+| --- | --- | --- |
+| `invalid_request`, `invalid_cursor`, `signal_invalid`, `state_not_serializable` | `400` | Invalid body, query param, cursor, empty key, or non-JSON payload/state |
+| `step_input_missing`, `step_input_invalid`, `state_validation_failed` | `400` | Input or state failed schema validation |
+| `unauthorized` | `401` | Missing or rejected credentials |
+| `not_found`, `workflow_not_found`, `run_not_found` | `404` | Unknown route, workflow ID, or run ID |
+| `external_key_conflict`, `idempotency_conflict`, `run_not_retryable` | `409` | Overlap conflict, mismatched idempotency payload, or non-retryable status |
+| `run_finished` | `410` (signal) / `409` (cancel) | Run already reached a terminal status |
+| `payload_too_large` | `413` | Request body exceeded `maxBodyBytes` |
+| `unsupported_media_type` | `415` | Non-empty body sent without `Content-Type: application/json` |
+| `internal_error` | `500` | Unhandled server exception inside `PipeApi` |
+| `api_error` | Proxy status (e.g. `502`) | Non-Pipes HTTP error from a gateway, or unparseable JSON in a `2xx` response |
+| `api_timeout`, `api_unreachable` | `undefined` | Per-request timeout or network/TLS/DNS failure |
+| `run_wait_timeout`, `invalid_config` | `undefined` | `waitForRun()` deadline expired, invalid client `timeoutMs`, or `headers()` threw |
 
-## Full error and method parity (`PipeError`)
+## Waiting for runs (`waitForRun`)
 
-`PipeClient.http` implements the complete `PipeClient` surface (`trigger`, `getRun`, `listRuns`, `waitForRun`, `signal`, `cancel`, `retry`, `listWorkflows`, `getWorkflow`, `getWorkflowSummary`, `listSteps`, `listHistory`). Remote `PipeApi` errors reconstruct identically as [`PipeError`](/docs/reference/errors/) instances:
-
-```ts
-import { PipeError } from "@we-are-singular/pipes"
-
-try {
-  await client.signal(runId, "manager_decision", { approved: true })
-} catch (error) {
-  if (error instanceof PipeError) {
-    switch (error.code) {
-      case "step_input_missing": // status 400
-      case "step_input_invalid": // status 400
-      case "state_validation_failed": // status 400
-      case "unauthorized": // status 401
-      case "workflow_not_found": // status 404
-      case "run_not_found": // status 404
-      case "external_key_conflict": // status 409 (workflow.overlap: "reject")
-      case "idempotency_conflict": // status 409
-      case "run_not_retryable": // status 409
-      case "run_finished": // status 410 (signal) or 409 (cancel)
-      case "api_timeout": // status: undefined (per-request timeoutMs exceeded)
-      case "api_unreachable": // status: undefined (DNS, TCP, or TLS failure)
-      case "api_error": // non-Pipes HTTP error (e.g. reverse proxy 502)
-    }
-  }
-}
-```
-
-`api_timeout` and `api_unreachable` have `error.status === undefined` because no HTTP response was received.
-
-## Bounded `waitForRun()` deadlines
-
-`client.waitForRun(runId, { timeoutMs?, pollIntervalMs?, until? })` polls `getRun(runId)` until `until(run)` returns `true`—or, when `until` is omitted, until `run.status` is terminal (`completed`, `stopped`, `failed`, or `canceled`). Defaults are `timeoutMs: 300_000` (5 minutes) and `pollIntervalMs: 100` (see [`WaitForRunOptions`](/docs/reference/pipe-client/)).
+`client.waitForRun(runId, { timeoutMs?, pollIntervalMs?, until? })` polls `getRun(runId)` until `until(run)` returns `true` (or until `run.status` is terminal when `until` is omitted). Defaults are `timeoutMs: 300_000` (5 minutes) and `pollIntervalMs: 100`.
 
 ```ts
+// Wait until the run pauses for human input instead of waiting for completion
 const parked = await client.waitForRun(run.id, { until: r => r.status === "waiting" })
 ```
 
-- **Per-poll clamping:** Each HTTP `GET /runs/:runId` timeout clamps to `min(remainingMs, clientTimeoutMs)` so a hung socket never exceeds `timeoutMs`.
-- **Zero/negative timeout:** `timeoutMs <= 0` runs one bounded `getRun()` check before throwing [`run_wait_timeout`](/docs/reference/errors/).
-- **No automatic transport retries:** A `502`/`api_error` or `api_unreachable` error aborts `waitForRun()`. Wrap `waitForRun()` in a retry loop if traversing flaky gateways.
+- **Terminal outcomes resolve:** `waitForRun()` resolves (never throws) when a run reaches `completed`, `stopped`, `failed`, or `canceled`. Inspect `finalRun.status` and `finalRun.error` after awaiting it.
+- **Clamped timeouts:** Each HTTP poll clamps its socket timeout to the remaining `waitForRun` deadline and converts a clamped `api_timeout` into `run_wait_timeout`.
+- **Immediate check:** `timeoutMs <= 0` runs one check and throws `run_wait_timeout` if not matched.
+- **Transport failures:** Network errors (`api_unreachable`, `502`) abort `waitForRun()` immediately; wrap it in your own retry loop if calling across flaky networks.
 
 ## Idempotent `trigger()` and `signal()`
 
-Pass a non-empty `idempotencyKey` to make network retries safe (see [`TriggerOptions`](/docs/reference/pipe-client/) and [`SignalOptions`](/docs/reference/pipe-client/)):
+Pass a non-empty `idempotencyKey` so retried requests never create duplicate runs or duplicate signals. Passing an empty string (`idempotencyKey: ""`) throws `400 invalid_request`.
 
 ```ts
 const first = await client.trigger("invoice-sync", {
   input: { invoiceId: "inv-7" },
   idempotencyKey: "sync-inv-7",
-})
-// first.created === true (HTTP 201)
+}) // first.created === true (HTTP 201)
 
 const replay = await client.trigger("invoice-sync", {
   input: { invoiceId: "inv-7" },
   idempotencyKey: "sync-inv-7",
-})
-// replay.created === false (HTTP 200), replay.run.id === first.run.id
+}) // replay.created === false (HTTP 200), same run ID
 ```
 
-- **Key scoping:** Triggers scope per **`(workflowId, idempotencyKey)`** (checking `{ input, state, startAt, externalKey }`); signals scope per **`(runId, signal, idempotencyKey)`** (checking `{ signal, data, patch, goto, note }`).
-- **Replay vs conflict:** Matching content returns the original result (`created: false` / `duplicate: true`); differing content throws `409` [`idempotency_conflict`](/docs/reference/errors/). Key order differences never trigger false conflicts.
-- **Caveats:** `client.retry()` is **not** idempotent (no `idempotencyKey`), and `PipeClient.http` ignores empty-string `idempotencyKey: ""`.
+- **Return shapes:** `trigger()` returns `{ run, created }`, `signal()` returns `SignalReceipt` (`{ id, runId, name, status, createdAt, delivered, duplicate }`), and `retry()` returns `PipeRun` directly.
+- **Scoping:** Triggers scope per `(workflowId, idempotencyKey)`; signals scope per `(runId, signal, idempotencyKey)`.
+- **Conflicts:** Same key with a different payload throws `409 idempotency_conflict`. Object key order does not cause false conflicts.
+- **Note:** `client.retry()` is not idempotent (no `idempotencyKey`).
 
-## Keyset cursor pagination
+## Cursor pagination
 
-`listRuns`, `listSteps`, and `listHistory` return cursor-paginated [`Page<T>`](/docs/reference/runs/#pagination-and-filtering) envelopes (`{ data, pagination: { next } }`) with default `limit: 50` and max `limit: 200`:
+`listRuns`, `listSteps`, and `listHistory` return `{ data, pagination: { next } }` (`limit` defaults to `50`, max `200`). `listRuns` sorts newest-first (`createdAt` descending) and filters by `{ workflowId?, status?, step?, externalKey?, scheduleId? }`.
 
 ```ts
 import type { PipeRun } from "@we-are-singular/pipes"
 
-async function collectWaitingRuns(
-  client: PipeClient,
-  workflowId: string
-): Promise<PipeRun[]> {
-  const results: PipeRun[] = []
-  let cursor: string | undefined
+const waiting: PipeRun[] = []
+let cursor: string | undefined
 
-  do {
-    const page = await client.listRuns(
-      { workflowId, status: "waiting" },
-      { limit: 100, cursor }
-    )
-    results.push(...page.data)
-    cursor = page.pagination.next ?? undefined
-  } while (cursor !== undefined)
-
-  return results
-}
+do {
+  const page = await client.listRuns({ workflowId: "order-fulfillment", status: "waiting" }, { limit: 100, cursor })
+  waiting.push(...page.data)
+  cursor = page.pagination.next ?? undefined
+} while (cursor !== undefined)
 ```
 
-`listRuns` filters on `{ workflowId?, status?, step?, externalKey? }` (see [`PipeRun`](/docs/reference/runs/#piperun) and [Pagination and filtering](/docs/reference/runs/#pagination-and-filtering)).
+## Direct database access (`PipeClient.open`)
 
-## Direct DB access without a worker (`PipeClient.open`)
-
-When a long-lived service or CLI sits inside the same VPC as PostgreSQL and needs no HTTP hop, use [`PipeClient.open`](/docs/reference/pipe-client/):
+When an internal backend service or CLI sits on the same network as PostgreSQL and needs no HTTP hop, use `PipeClient.open()`. Unlike `PipeClient.http`, `PipeClient.open` owns a database pool and exposes `ping()` and `close()`:
 
 ```ts
 import { PipeClient } from "@we-are-singular/pipes"
@@ -210,33 +223,24 @@ const client = await PipeClient.open({
 
 try {
   await client.ping()
-  const summary = await client.getWorkflowSummary("order-fulfillment")
-  console.log(summary)
+  console.log(await client.getWorkflowSummary("order-fulfillment"))
 } finally {
   await client.close()
 }
 ```
 
-Operational rules:
-
-- **`workflows` is required for writes & lookups:** Supply every [`WorkflowDefinition`](/docs/reference/workflows/) you pass to `trigger()`, `getWorkflow()`, or `retry()`, or calls fail with [`workflow_not_found`](/docs/reference/errors/).
-- **Pool ownership:** Reuse one shared `PipeClient.open` instance per process and call `await client.close()` on shutdown. Do not open and close it per request in serverless functions (use `PipeClient.http` against a persistent `PipeApi`).
-- **SQLite WAL cancel latency:** Calling `cancel()` from `PipeClient.open` on a SQLite WAL file shared with a separate `PipeServer` process marks the run canceled durably, but the worker observes it on `cancelCheckMs` (default 15s). Use PostgreSQL for multi-process setups.
+- Include every workflow you call `trigger()`, `getWorkflow()`, or `retry()` on, or calls fail with `workflow_not_found`.
+- Reuse one shared `PipeClient.open` instance per long-lived process. In serverless functions, prefer `PipeClient.http` against a persistent `PipeApi`.
 
 <CardGrid>
   <LinkCard
-    title="HTTP /v1 endpoints reference"
-    href="/docs/reference/http-endpoints/"
-    description="Exact endpoint URLs, headers, query parameters, status codes, and JSON shapes."
-  />
-  <LinkCard
     title="PipeClient reference"
     href="/docs/reference/pipe-client/"
-    description="Unified API reference for server.client, PipeClient.open, PipeClient.http, type inference helpers, timeouts, and error parity."
+    description="Full signatures for server.client, PipeClient.open, PipeClient.http, and inference helpers."
   />
   <LinkCard
-    title="Runs & history reference"
-    href="/docs/reference/runs/"
-    description="PipeRun, StepAttemptRecord, TransitionRecord, and keyset cursor pagination contracts."
+    title="HTTP /v1 endpoints"
+    href="/docs/reference/http-endpoints/"
+    description="Exact URLs, headers, query params, and JSON payloads."
   />
 </CardGrid>

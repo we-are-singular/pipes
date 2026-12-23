@@ -5,9 +5,9 @@ description: Mount PipeApi as Express 4 or Express 5 middleware with pipesExpres
 
 import { Aside } from "@astrojs/starlight/components"
 
-[Express](https://expressjs.com/) is a minimalist, middleware-based Node.js web framework for HTTP APIs and web applications. `@we-are-singular/pipes/http/express` mounts [`PipeApi`](/docs/reference/pipe-api/) in Express 4 or Express 5, supporting both raw request streams and pre-parsed `req.body` when `express.json()` runs globally.
+Mount [`PipeApi`](/docs/reference/pipe-api/) inside an [Express](https://expressjs.com/) 4 or Express 5 application. The middleware streams raw request bodies when mounted first, and also handles pre-parsed `req.body` values when `express.json()` runs globally.
 
-Install the optional `express` peer dependency (`^4.18.0 || ^5.0.0`, plus `@types/express` for TypeScript):
+**Prerequisites:** Node.js 26+ (ESM) and the optional `express` peer dependency (`^4.18.0 || ^5.0.0`, plus `@types/express` for TypeScript):
 
 ```bash
 npm install @we-are-singular/pipes express
@@ -27,9 +27,11 @@ import {
 | Export | Signature | Purpose |
 | --- | --- | --- |
 | `pipesExpressMiddleware` | `(api: FetchHandler, options?: PipesExpressMiddlewareOptions) => RequestHandler` | Converts Express requests to Web Standard `Request` (streaming raw bodies or re-serializing `req.body`) and streams `api.fetch()` responses back. |
-| `pipesExpressErrorHandler` | `ErrorRequestHandler` | Maps upstream `express.json()` / `body-parser` errors (`entity.parse.failed` -> `400 invalid_request`, `entity.too.large` -> `413 payload_too_large`) into [Pipes JSON error envelopes](/docs/reference/errors/) and forwards other errors via `next(error)`. |
+| `pipesExpressErrorHandler` | `ErrorRequestHandler` | Maps upstream `express.json()` / `body-parser` errors (`entity.parse.failed` to `400 invalid_request`, `entity.too.large` to `413 payload_too_large`) into [Pipes JSON error envelopes](/docs/reference/errors/). Forwards other errors via `next(error)`. |
 
-| Option | Type | Default | Contract |
+### `PipesExpressMiddlewareOptions`
+
+| Option | Type | Default | Behavior |
 | --- | --- | --- | --- |
 | `prefix` | `string` | `""` | Prefix to strip **only** when mounted at root (`app.use(pipesExpressMiddleware(api, { prefix: "/pipes" }))`). Non-matching paths call `next()`. **Omit** `prefix` when using `app.use("/pipes", ...)`, because Express already strips the mount path. |
 
@@ -38,7 +40,7 @@ import {
 Mount Pipes either **before** `express.json()` (recommended) or **after** a global `express.json()`:
 
 ```text
-Layout A (recommended — zero buffering before PipeApi):
+Layout A (recommended, zero buffering before PipeApi):
   Request ─► app.use("/pipes", pipesExpressMiddleware(api)) ─► raw stream ─► api.fetch()
           └─► app.use(express.json()) ─► domain routes
 
@@ -50,7 +52,7 @@ Layout B (existing global express.json() ahead of Pipes):
 
 ### Layout A: Mount before `express.json()` (recommended)
 
-Mounting ahead of `express.json()` streams the raw body (`duplex: "half"`) straight into [`PipeApi`](/docs/reference/pipe-api/), which enforces its 1 MiB `maxBodyBytes` limit and JSON guards directly:
+Mounting ahead of `express.json()` streams the raw body (`duplex: "half"`) straight into [`PipeApi`](/docs/reference/pipe-api/). `PipeApi` then enforces its 1 MiB `maxBodyBytes` limit and JSON validation directly:
 
 ```ts
 import express from "express"
@@ -60,7 +62,7 @@ import { triageWorkflow } from "./workflows/triage.ts"
 
 const server = new PipeServer({
   workflows: [triageWorkflow],
-  database: { sqlite: "./pipes.db" }, // create parent folders first if using a subfolder like .pipes/
+  database: { sqlite: "./pipes.db" }, // Create parent folders first if using a subfolder like .pipes/.
 })
 await server.start()
 
@@ -84,27 +86,31 @@ const httpServer = app.listen(3000, "127.0.0.1")
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
     httpServer.close(() => {
-      server.stop().then(
+      void server.stop().then(
         () => process.exit(0),
-        error => {
-          console.error(error)
-          process.exit(1)
-        }
+        error => { console.error(error); process.exit(1) }
       )
     })
+    // Drop idle keep-alive sockets so httpServer.close() returns right away.
     httpServer.closeIdleConnections()
   })
 }
 ```
 
-With default `basePath: "/v1"`, routes are served at `/pipes/v1/...` (see [HTTP endpoints](/docs/reference/http-endpoints/)).
+With the default `basePath: "/v1"`, routes live at `/pipes/v1/...` (see [HTTP /v1 endpoints](/docs/reference/http-endpoints/)).
 
-### Layout B: Global `express.json()` first
+### Layout B: Mount after a global `express.json()`
 
-When `app.use(express.json())` stays at the top of the stack:
+<Aside type="caution" title="Express defaults to a 100kb limit and mutates raw body bytes">
+  Two caveats apply when `express.json()` runs ahead of `pipesExpressMiddleware`:
+  1. `express.json()` defaults to `100kb`, while `PipeApi` defaults to `1_048_576` bytes (1 MiB). Raise `express.json({ limit: "1mb" })` or use Layout A.
+  2. Re-serializing `req.body` with `JSON.stringify` changes whitespace and key formatting, so raw-byte HMAC signature checks in `auth.verify(request)` will fail. Use Layout A whenever `auth.verify()` hashes the raw request body.
+</Aside>
+
+When `app.use(express.json())` stays at the top of your middleware stack:
 
 1. `pipesExpressMiddleware` re-serializes parsed `req.body` (`Buffer`, `Uint8Array`, `string`, or JSON object), recalculates `Content-Length`, clears `Transfer-Encoding`, and calls `api.fetch()`.
-2. Register `pipesExpressErrorHandler` under the same prefix so parser failures return [Pipes JSON error envelopes](/docs/reference/http-endpoints/) instead of Express HTML error pages:
+2. `pipesExpressErrorHandler` translates upstream `express.json()` errors on `/pipes/*` into [Pipes JSON error envelopes](/docs/reference/http-endpoints/) instead of Express HTML error pages.
 
 ```ts
 import express from "express"
@@ -117,41 +123,42 @@ app.use(express.json({ limit: "1mb" }))
 
 app.use("/pipes", pipesExpressMiddleware(api))
 
-// Translate upstream express.json() errors on /pipes/* into Pipes JSON error envelopes.
+// Convert upstream express.json() errors on /pipes/* into Pipes JSON error envelopes.
 app.use("/pipes", pipesExpressErrorHandler)
 
-// Host error handler still owns all non-parser domain errors.
-app.use((error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+// Your host error handler still handles all other domain errors.
+app.use((error: Error, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(error)
   res.status(500).json({ error: { code: "internal_error", message: error.message } })
 })
 ```
 
-<Aside type="caution" title="Express defaults to a 100kb body limit">
-  `express.json()` defaults to `100kb`, while `PipeApi` defaults to `1_048_576` bytes (1 MiB). Raise `express.json({ limit: "1mb" })` or mount `pipesExpressMiddleware` before `express.json()`.
+### Mount at root with `options.prefix`
+
+<Aside type="caution" title="Do not double-prefix">
+  Never combine `app.use("/pipes", ...)` with `{ prefix: "/pipes" }`. Express strips `"/pipes"` first, so routes end up at `/pipes/pipes/v1/...`.
 </Aside>
 
-### Mounting with `options.prefix` at root
-
-When mounting without Express's path argument, pass `{ prefix }`:
+Pass `{ prefix }` only when you mount without Express's path argument. Non-matching paths call `next()`:
 
 ```ts
 app.use(pipesExpressMiddleware(api, { prefix: "/pipes" }))
 ```
 
-Non-matching paths call `next()`. Never combine `app.use("/pipes", ...)` with `{ prefix: "/pipes" }`, or routes become `/pipes/pipes/v1/...`.
-
 ## Express caveats
 
-- **`app.set("trust proxy", true)` is ignored:** The adapter builds the `Request` URL via [`requestHead()`](/docs/adapters/node/) (`req.socket.encrypted` + `Host`), ignoring `X-Forwarded-*` to prevent spoofing. Read trusted proxy headers explicitly inside [`auth.verify(request)`](/docs/reference/pipe-api/) when needed.
-- **Await [`server.start()`](/docs/reference/pipe-server/) before `server.api()`:** Calling `server.api(...)` early throws [`PipeError`](/docs/reference/errors/) (`code: "server_not_started"`).
+- **`express.Router()` and `cors()` ordering:** Mount `pipesExpressMiddleware(api)` on an `express.Router()` with `router.use("/pipes", pipesExpressMiddleware(api))` and omit `options.prefix` (Express strips the router mount path). If an internal gateway or admin tool needs CORS headers or `OPTIONS` preflight responses on `/pipes/*`, mount `cors(...)` **before** `pipesExpressMiddleware(api)` so preflights return `204` before `PipeApi` rejects unauthenticated `OPTIONS` with `401`.
+- **`app.set("trust proxy", true)` is ignored:** The adapter builds the `Request` URL with [`requestHead()`](/docs/adapters/node/) (`req.socket.encrypted` and `Host`). It ignores `X-Forwarded-*` headers to prevent spoofing. Read trusted proxy headers inside [`auth.verify(request)`](/docs/reference/pipe-api/) when needed.
+- **Await [`server.start()`](/docs/reference/pipe-server/) before `server.api()`:** Calling `server.api(...)` before startup completes throws [`PipeError`](/docs/reference/errors/) (`code: "server_not_started"`).
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| [`PipeError`](/docs/reference/errors/) `server_not_started` | `server.api()` called before `await server.start()`. | Await `server.start()` first. |
-| `request.url` is `http://` with `trust proxy` enabled | `requestHead()` ignores Express's `trust proxy`. | Read trusted `X-Forwarded-Proto` / `X-Forwarded-Host` inside `auth.verify(request)`. |
-| `404` on `/pipes/v1/health` | Double prefix: `app.use("/pipes", ...)` combined with `{ prefix: "/pipes" }`. | Omit `{ prefix }` when using `app.use("/pipes", ...)`. |
+| [`PipeError`](/docs/reference/errors/) `server_not_started` | You called `server.api()` before `await server.start()`. | Await `server.start()` first. |
+| `request.url` is `http://` with `trust proxy` enabled | `requestHead()` ignores Express's `trust proxy`. | Read trusted `X-Forwarded-Proto` and `X-Forwarded-Host` inside `auth.verify(request)`. |
+| Express HTML `404` (`Cannot GET /pipes/v1/health`) | Double prefix (`app.use("/pipes", ...)` with `{ prefix: "/pipes" }`) or mismatched `{ prefix }` caused the middleware to call `next()`. | Omit `{ prefix }` when using `app.use("/pipes", ...)`, or match `{ prefix }` to the request path. |
+| HMAC check fails in `auth.verify()` | Layout B (`express.json()`) parsed and re-serialized `req.body`, changing raw wire bytes. | Mount `pipesExpressMiddleware(api)` before `express.json()` (Layout A). |
 | HTML error page on malformed JSON under `/pipes` | Global `express.json()` ran first without `pipesExpressErrorHandler`. | Mount `pipesExpressErrorHandler` on `/pipes`, or move Pipes before `express.json()`. |
 | `413 payload_too_large` at 100 KiB | Global `express.json()` kept its default `100kb` limit. | Mount Pipes before `express.json()`, or set `express.json({ limit: "1mb" })`. |
 | Empty `500` on malformed `Host` header | Invalid `Host` header failed `new URL()`. | Check reverse-proxy `Host` header forwarding. |

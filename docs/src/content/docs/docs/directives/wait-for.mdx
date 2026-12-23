@@ -1,0 +1,98 @@
+---
+title: waitFor()
+description: Parameter guide to waitFor(). Pause runs at zero worker slots, attach wait metadata, configure timeouts, and wake directly into pipe().
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Use **`waitFor()`** from [`pipe()`](/docs/steps/pipe/) to pause a workflow until an external event arrives (a human approval, webhook callback, or operator override). While parked, `run.status` is `"waiting"`, the run holds **zero worker slots**, and any `overlap: "queue"` lock is released.
+
+## `waitFor(signal, options?)`
+
+### Parameters
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| **`signal`** | `string` | Required | Non-empty signal name (`waitFor()` trims leading/trailing whitespace; note that `signals: { ... }` schema map keys reject leading/trailing whitespace with `definition_error`). |
+| **`options.patch`** | `StatePatch<TStepState>` | `undefined` | Optional state patch committed before entering `"waiting"`. |
+| **`options.meta`** | `Record<string, unknown>` | `undefined` | Plain JSON object saved on `run.waiting.meta` (useful for UI prompts, approval links, or request IDs). Arrays, primitives, or non-JSON values fail with `state_not_serializable`. |
+| **`options.timeoutMs`** | `number` | `1_209_600_000` (14 days) | Positive finite duration in ms up to 100 years (`<= 0`, `NaN`, `Infinity`, or `> 100y` throws `invalid_directive`). Sets `run.waiting.expiresAt`. |
+| **`options.onTimeout`** | `"fail" \| "retry" \| { goto: stepId }` | `"fail"` | Policy when `timeoutMs` expires before a signal arrives. |
+
+<Aside type="note" title="Inline { schema } is deprecated">
+  Do not pass `{ schema }` inside `waitFor()`. Declare signal schemas statically on `defineWorkflow({ signals })` or `step({ signals })` so every worker validates payloads consistently after a restart and TypeScript narrows `signalData` automatically.
+</Aside>
+
+## Direct wakeup into `pipe()` (no duplicate `run()`)
+
+When a signal arrives via [`client.signal()`](/docs/signals/#sending-signals-with-clientsignal) (or when `onTimeout: "retry"` fires), Pipes skips `run()` and re-enters `pipe()` directly with the saved `input` and saved `output`.
+
+```ts
+const approve = step({
+  id: "approve",
+  output: z.object({ requestId: z.string() }),
+  signals: {
+    manager_decision: z.object({ approved: z.boolean(), note: z.string().optional() }),
+  },
+  // Runs once: notifies the manager and returns `{ requestId }`
+  run: ({ state, ctx }) => ctx.notifier.requestApproval(state.claimId),
+  pipe: ({ output, signalName, signalData, waitFor, next, fail }) => {
+    // Always check `signalName` (not `!signalData`) so empty/null payloads never re-park
+    if (signalName !== "manager_decision") {
+      return waitFor("manager_decision", {
+        meta: { requestId: output.requestId, prompt: "Approve expense claim?" },
+        timeoutMs: 7 * 24 * 60 * 60 * 1000, // 7 days
+        onTimeout: { goto: "escalate" },
+      })
+    }
+    return signalData.approved
+      ? next({ approved: true, reviewerNote: signalData.note })
+      : fail("Declined", { code: "claim_declined" })
+  },
+})
+```
+
+## Timeout policies (`onTimeout`)
+
+| Value | What happens on expiry |
+| --- | --- |
+| **`"fail"`** *(default)* | Marks the run `"failed"` with `code: "wait_timeout"`. |
+| **`"retry"`** | Re-enters the same step's `pipe()` directly with `timedOutSignal` set to the signal name, resets `attempt = 1` and `infraAttempt = 1`, and costs 1 transition (`signalName` and `signalData` are `undefined`). |
+| **`{ goto: "step_id" }`** | Jumps to `step_id` (running `run()` + `pipe()`) with `timedOutSignal` set in `pipe()`. Cannot pass `{ input }`—replays `step_id`'s last saved input (fails with `step_input_missing` on a first-time jump if `step_id` requires input). Counts against `step_id.maxVisits` and `maxTransitions`. |
+
+<Aside type="caution" title="Guard timedOutSignal when using onTimeout: 'retry'">
+  Always check `if (timedOutSignal === "...")` before falling through to `waitFor(...)`, or the step will park again on every timeout until `maxTransitions` is exceeded.
+</Aside>
+
+```ts
+const awaitApproval = step({
+  id: "await_approval",
+  signals: { approval: z.object({ approved: z.boolean() }) },
+  pipe: ({ signalName, signalData, timedOutSignal, waitFor, next, fail }) => {
+    if (signalName === "approval") return next({ approved: signalData.approved })
+    if (timedOutSignal === "approval") {
+      return fail("Approval timed out", { code: "approval_timeout", patch: { timedOut: true } })
+    }
+    return waitFor("approval", { timeoutMs: 86_400_000, onTimeout: "retry" })
+  },
+})
+```
+
+## Reading pending wait info (`run.waiting`)
+
+While a run is parked, `run.waiting` holds a [`WaitInfo`](/docs/reference/runs/#piperun) object (`{ signal, stepId, waitKey, meta, requestedAt, expiresAt }`). Use it in dashboards to list runs waiting for a user action.
+
+For race-free signal buffering, webhook correlation, and `client.signal()` options, see [Signals & waits](/docs/signals/).
+
+<CardGrid>
+  <LinkCard
+    title="Signals & waits"
+    href="/docs/signals/"
+    description="Deliver buffered signals, validate at your API edge, and correlate webhooks."
+  />
+  <LinkCard
+    title="fail()"
+    href="/docs/directives/fail/"
+    description="Fail runs cleanly with an atomic state patch and custom error code."
+  />
+</CardGrid>

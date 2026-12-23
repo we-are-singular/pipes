@@ -5,45 +5,38 @@ sidebar:
   label: OpenCode SDK
 ---
 
-import { Aside, Badge, Steps } from "@astrojs/starlight/components"
+import { Aside, Badge } from "@astrojs/starlight/components"
 
 <div class="cookbook-intro">
-  <p>Run <a href="https://opencode.ai/">OpenCode</a> coding-agent sessions inside durable Pipes workflows with one disposable session per step attempt, explicit step timeouts, remote abort propagation, and cost telemetry.</p>
+  <p>Run <a href="https://opencode.ai/">OpenCode</a> coding-agent sessions inside durable Pipes steps with one disposable session per attempt, explicit step timeouts, remote abort handling, and cost telemetry.</p>
   <div class="cookbook-intro__badges">
     <Badge text="OpenCode" variant="note" />
     <Badge text="SQLite" variant="note" />
   </div>
 </div>
 
-[OpenCode](https://opencode.ai/) is an AI coding agent, and the [OpenCode SDK](https://opencode.ai/docs/) (`@opencode-ai/sdk`) exposes programmable coding-agent sessions with tool execution over HTTP. Wiring `createOpencodeClient` inside a two-tier [`defineContext()`](/docs/reference/context/) closure shares one client per worker lifecycle while giving each step attempt its own isolated session with automatic `[Symbol.asyncDispose]()` cleanup and clean cancellation.
-
 ```text
-  implement (OpenCode session, timeoutMs: 10m) ──▶ finalize (done)
+  implement (OpenCode session, timeoutMs: 10m) ──▶ done
 ```
 
-Adapted standalone recipe distilled from [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps). The snippets below focus solely on OpenCode SDK sessions with per-step `[Symbol.asyncDispose]()` cleanup; in the runnable example package, OpenCode is combined with the [Vercel AI SDK](/docs/cookbook/vercel-ai/) across `examples/ai-steps/src/adapters/sdks.ts`, `examples/ai-steps/src/workflows/inbox.ts`, and `examples/ai-steps/src/server.ts`.
+Use this pattern when a workflow drives an [OpenCode](https://opencode.ai/) coding agent over HTTP (`@opencode-ai/sdk`). A two-tier [`defineContext()`](/docs/context/) closure creates one `OpencodeClient` per worker process while opening and deleting an isolated OpenCode session for every step attempt.
 
-## Goal
-
-- Initialize one `OpencodeClient` per server lifecycle and open one disposable OpenCode session per step attempt using a two-tier [`defineContext()`](/docs/reference/context/) closure (`() => () => createCodingSession(opencode)`), deleting the session in `[Symbol.asyncDispose]()` when the attempt returns, throws, or cancels.
-- Set an explicit `timeoutMs` on the coding step so long-running edits do not hit the 5-minute default `worker.stepTimeoutMs`.
-- Forward `AbortSignal` to `session.create()`, `session.prompt()`, and `session.abort()` so [`client.cancel(runId)`](/docs/reference/pipe-client/) stops the remote agent immediately.
-- Record token usage, USD cost, and elapsed duration into [`StepMetrics`](/docs/reference/steps/#recording-metrics) via [`recordMetrics()`](/docs/reference/steps/#recording-metrics).
+This recipe is distilled from [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps), which pairs OpenCode with [Vercel AI SDK](/docs/cookbook/vercel-ai/) triage.
 
 ## Prerequisites
 
-- Node.js 26+ (`"type": "module"`), `@we-are-singular/pipes`, `@opencode-ai/sdk` (`^1.19.0`), and `zod` (`^4.0.0`).
-- A running OpenCode server for live runs (for example `http://127.0.0.1:4096`), or the offline `src/adapters/fake-opencode.ts` stub in [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps).
+- Node.js 26+ with `"type": "module"` in `package.json`.
+- `@we-are-singular/pipes`, `@opencode-ai/sdk` (`^1.19.0`), and `zod` (`^4.0.0`).
+- A running OpenCode server (for example `http://127.0.0.1:4096`), or the offline stub in [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps).
 
-## Standalone recipe
+## 1. Create a disposable session with remote abort handling
 
-### 1. Disposable OpenCode SDK adapter & two-tier context (`src/adapters/opencode.ts`)
+Canceling a step must stop the remote coding agent, not only close the HTTP socket. Forward `signal` to `session.create()` and `session.prompt()`, check `if (signal.aborted)` right after creation, and register a `{ once: true }` listener that calls `opencode.session.abort()`. Wrap permanent HTTP `400`, `401`, and `403` responses in `NonRetriableError`, and log remote abort or delete failures with the step logger instead of swallowing them silently.
 
-```ts title="src/adapters/opencode.ts"
+```ts title="src/adapters/opencode.ts (1/2: per-attempt session)"
 import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk"
-import { defineContext, type InferContext, type StepMetrics } from "@we-are-singular/pipes"
+import { defineContext, NonRetriableError, type InferContext, type PipeCtxInfo, type StepMetrics } from "@we-are-singular/pipes"
 
-/** One per-attempt OpenCode session disposed when the step attempt ends. */
 export interface CodingContext {
   prompt(
     title: string,
@@ -53,23 +46,39 @@ export interface CodingContext {
   [Symbol.asyncDispose](): Promise<void>
 }
 
-export function createCodingSession(opencode: OpencodeClient): CodingContext {
+function classifyOpenCodeError(error: unknown): never {
+  const status = (error as { readonly status?: unknown; readonly response?: { readonly status?: unknown } })?.status
+    ?? (error as { readonly response?: { readonly status?: unknown } })?.response?.status
+  if (status === 400 || status === 401 || status === 403) {
+    throw new NonRetriableError(`OpenCode rejected request with HTTP ${status}.`, {
+      code: status === 400 ? "opencode_bad_request" : "opencode_auth_failed",
+      cause: error,
+    })
+  }
+  throw error
+}
+
+export function createCodingSession(opencode: OpencodeClient, logger: PipeCtxInfo["logger"]): CodingContext {
   let activeSessionId: string | null = null
 
   return {
     async prompt(title, instruction, signal) {
       const startedAt = performance.now()
-      const { data: session } = await opencode.session.create({
-        body: { title },
-        signal,
-        throwOnError: true,
-      })
-      activeSessionId = session.id
+      let sessionId: string
+      try {
+        const { data: session } = await opencode.session.create({ body: { title }, signal, throwOnError: true })
+        sessionId = session.id
+      } catch (error) {
+        classifyOpenCodeError(error)
+      }
+      activeSessionId = sessionId
 
       const stop = (): void => {
-        void opencode.session.abort({ path: { id: session.id } }).catch(() => {})
+        void opencode.session.abort({ path: { id: sessionId } }).catch(error => {
+          logger.warn("OpenCode session abort failed", { sessionId, err: error })
+        })
       }
-      // Handle aborts that landed while `session.create()` was still in flight.
+      // Catch cancels that landed while `session.create()` was still in flight.
       if (signal.aborted) {
         stop()
         signal.throwIfAborted()
@@ -78,7 +87,7 @@ export function createCodingSession(opencode: OpencodeClient): CodingContext {
 
       try {
         const { data: answer } = await opencode.session.prompt({
-          path: { id: session.id },
+          path: { id: sessionId },
           body: { parts: [{ type: "text", text: instruction }] },
           signal,
           throwOnError: true,
@@ -94,30 +103,39 @@ export function createCodingSession(opencode: OpencodeClient): CodingContext {
           spans: [{ name: "opencode.prompt", durationMs: Math.round(performance.now() - startedAt) }],
         }
         return { summary, telemetry }
+      } catch (error) {
+        classifyOpenCodeError(error)
       } finally {
         signal.removeEventListener("abort", stop)
       }
     },
+```
 
+## 2. Clean up sessions and register a two-tier context
+
+Implement `[Symbol.asyncDispose]()` on the session object so Pipes deletes the ephemeral OpenCode session whenever an attempt finishes, throws, or cancels. Wrap `createOpencodeClient` in the outer `defineContext()` function to create one HTTP client per `PipeServer`. The inner function receives `{ logger }` and runs before each step attempt.
+
+```ts title="src/adapters/opencode.ts (2/2: disposal and context)"
     async [Symbol.asyncDispose]() {
       if (!activeSessionId) return
       const sessionId = activeSessionId
       activeSessionId = null
-      // Clean up the ephemeral session once the step finishes, throws, or cancels.
-      await opencode.session.delete({ path: { id: sessionId } }).catch(() => {})
+      // Delete the ephemeral session after the step returns, throws, or aborts.
+      await opencode.session.delete({ path: { id: sessionId } }).catch(error => {
+        logger.warn("OpenCode session delete failed", { sessionId, err: error })
+      })
     },
   }
 }
 
 export function createCodingContext(options: { readonly baseUrl: string; readonly directory: string }) {
-  // Two-tier defineContext: outer setup runs once per PipeServer start/stop lifecycle;
-  // inner factory runs per step attempt and disposes via `[Symbol.asyncDispose]()`.
+  // Outer function runs once per PipeServer lifecycle; inner factory runs per step attempt.
   return defineContext(() => {
     const opencode = createOpencodeClient({
       baseUrl: options.baseUrl,
       directory: options.directory,
     })
-    return (): CodingContext => createCodingSession(opencode)
+    return ({ logger }): CodingContext => createCodingSession(opencode, logger)
   })
 }
 
@@ -128,29 +146,21 @@ declare module "@we-are-singular/pipes" {
 }
 ```
 
-### 2. Workflow & steps with `timeoutMs` (`src/workflows/code-fix.ts`)
+## 3. Write the workflow with an extended `timeoutMs`
+
+Coding sessions often run longer than Pipes' 5-minute default `worker.stepTimeoutMs`. Set `timeoutMs: 10 * 60_000` on `implement` so `signal` aborts only when a session is truly stuck, record tokens and USD cost with `recordMetrics(telemetry)`, and call `done()` directly from `implement.pipe`.
 
 ```ts title="src/workflows/code-fix.ts"
 import { defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 
-/** Immutable primer `input` submitted for a code-fix run (`implement.input`). */
 export const FixRequest = z.object({
   issueId: z.string(),
   area: z.string().min(1),
   description: z.string().min(1),
 })
 
-/** Output produced by `implement` and handed linearly into `finalize.input`. */
-export const FixSummary = z.object({
-  issueId: z.string(),
-  changeSummary: z.string(),
-})
-
-/** Final workflow output persisted on `PipeRun.output`. */
-export const FixReceipt = FixSummary.extend({
-  status: z.literal("fixed"),
-})
+export const FixSummary = z.object({ issueId: z.string(), changeSummary: z.string() })
 
 export const FixTask = z.object({
   issueId: z.string().default(""),
@@ -158,15 +168,13 @@ export const FixTask = z.object({
   status: z.enum(["queued", "fixed"]).default("queued"),
 })
 
-export type FixTask = z.infer<typeof FixTask>
-
 export const codeFixWorkflow = defineWorkflow({
   id: "code-fix",
   state: FixTask,
   maxTransitions: 8,
   steps: ({ step }) => [
     step("implement", {
-      // Coding-agent sessions often outlast the 5-minute default `worker.stepTimeoutMs`.
+      // Override the 5-minute default `worker.stepTimeoutMs` for coding sessions.
       timeoutMs: 10 * 60_000,
       input: FixRequest,
       output: FixSummary,
@@ -179,19 +187,16 @@ export const codeFixWorkflow = defineWorkflow({
         recordMetrics(telemetry)
         return { issueId: input.issueId, changeSummary: summary }
       },
-      pipe: ({ output, next }) => next({ issueId: output.issueId, changeSummary: output.changeSummary }),
-    }),
-    step("finalize", {
-      input: FixSummary,
-      output: FixReceipt,
-      run: ({ input }) => ({ ...input, status: "fixed" as const }),
-      pipe: ({ done }) => done({ status: "fixed" }),
+      pipe: ({ output, done }) =>
+        done({ issueId: output.issueId, changeSummary: output.changeSummary, status: "fixed" }),
     }),
   ],
 })
 ```
 
-### 3. `PipeServer` wiring over SQLite (`src/server.ts`)
+## 4. Wire `PipeServer`
+
+Pass `createCodingContext()` to [`PipeServer`](/docs/reference/pipe-server/) with `worker: { concurrency: 1 }` whenever all runs share one workspace `directory`. Because default concurrency is `4`, concurrent coding sessions would collide on the same working tree. Provision a dedicated Git worktree per `runId` (for example inside the inner `defineContext(({ runId }) => ...)` factory) before raising `concurrency` above `1`.
 
 ```ts title="src/server.ts"
 import { PipeServer, type DatabaseConfig, type PipeLogger } from "@we-are-singular/pipes"
@@ -209,13 +214,17 @@ export async function startCodeFixWorker(options: {
     ctx: createCodingContext({ baseUrl: options.baseUrl, directory: options.directory }),
     database: options.database,
     logger: options.logger,
+    // Keep concurrency at 1 when runs share one directory; use per-run Git worktrees before raising it.
+    worker: { concurrency: 1 },
   })
   await server.start()
   return server
 }
 ```
 
-To see `createOpencodeClient` exercised offline against a local stub (including mid-run cancellation), run [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps):
+## Run the offline smoke test
+
+Run [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps) to test `createOpencodeClient` and mid-run cancellation against a local stub:
 
 ```sh
 npm install && npm run build
@@ -223,27 +232,29 @@ cd examples/ai-steps
 npm install && npm run smoke
 ```
 
-## Key takeaways
-
-<Steps>
-1. **Two-tier context & per-step session disposal.** `createCodingContext` uses a two-tier [`defineContext()`](/docs/reference/context/) closure so `createOpencodeClient` runs once per `PipeServer` start/stop lifecycle, while the inner factory runs before every step attempt and `ctx[Symbol.asyncDispose]()` deletes ephemeral OpenCode sessions automatically on return, throw, or abort.
-2. **Pre-create and post-create `AbortSignal` handling.** Canceling or timing out `implement` must stop the remote coding agent, not just drop the HTTP socket. Forwarding `signal` to `session.create()`, checking `if (signal.aborted)` right after creation, and registering a `{ once: true }` listener calling `opencode.session.abort(...)` covers the full window.
-3. **Explicit `timeoutMs`.** Setting `timeoutMs: 10 * 60_000` on `implement` overrides the 5-minute default `worker.stepTimeoutMs`, ensuring `signal` aborts only when a coding session is genuinely stuck.
-4. **Native token and cost telemetry.** OpenCode returns token counts and USD spend on `answer.info`, which roll up directly onto [`run.metrics.counters`](/docs/reference/steps/#recording-metrics) alongside `opencode.prompt` spans.
-</Steps>
-
-## Failure and security notes
-
-- **Isolate the OpenCode workspace.** `input.description` often originates from untrusted issue trackers or users. Lock down `directory`, shell commands, and network egress at the OpenCode server boundary.
-- **Keep sessions for audit if needed.** Delete ephemeral sessions in `[Symbol.asyncDispose]()` for stateless automation, or omit `session.delete()` and store `session.id` in workflow state when operators need to inspect full tool transcripts later.
-- **At-least-once execution on worker crash.** If a worker dies mid-edit before `implement` commits, the retry runs in a fresh session. Run each workflow run on a dedicated branch or worktree so retries start from a clean checkout.
-
-<Aside type="tip" title="Pairing OpenCode with fast triage models">
-  Use the [Vercel AI SDK](/docs/cookbook/vercel-ai/) for cheap structured triage before spawning a coding-agent session — see [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps) for a full triage, fix, and changelog pipeline.
+<Aside type="tip" title="Pair OpenCode with a fast triage model">
+  Run cheap structured triage with the [Vercel AI SDK](/docs/cookbook/vercel-ai/) before starting an OpenCode session. See [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps) for a full triage, fix, and changelog pipeline.
 </Aside>
+
+<Aside type="caution" title="Rolling deploys and Kubernetes sandboxing">
+  - **10-minute sessions vs. `shutdownMs` (`30_000ms`):** On `SIGTERM` during a rolling deploy, `server.stop()` aborts `signal` immediately and waits at most `worker.shutdownMs` (default `30_000ms`) for the session to unwind and park cleanly. Keep `shutdownMs` below `terminationGracePeriodSeconds` and ensure your OpenCode server stops promptly on `session.abort()`, otherwise the pod exits and another worker restarts the session after `leaseDurationMs`.
+  - **Sandbox the OpenCode pod:** Coding agents execute shell commands from issue text. Run OpenCode in an isolated Kubernetes pod as a non-root user with a read-only root filesystem (writable only on an ephemeral workspace volume), dropped Linux capabilities (`capabilities: { drop: ["ALL"] }`), a strict `NetworkPolicy` egress allowlist, and short-lived least-privilege Git credentials.
+</Aside>
+
+## What happens when things go wrong
+
+| Failure case | What happens | How to handle it |
+| --- | --- | --- |
+| Coding session runs longer than 5 minutes | Default `worker.stepTimeoutMs` aborts `signal`. | Set an explicit `timeoutMs` on the coding step. |
+| Rolling deploy sends `SIGTERM` mid-session | `server.stop()` aborts `signal` and waits up to `worker.shutdownMs` (default `30_000ms`) before closing pools. | Keep `shutdownMs` under `terminationGracePeriodSeconds` and ensure `session.abort()` stops the remote agent quickly; the parked run resumes on a new pod without burning retry attempts. |
+| OpenCode returns `400`, `401`, or `403` | `classifyOpenCodeError()` throws `NonRetriableError` and fails the run immediately. | Inspect `run.error.code` (`opencode_bad_request` or `opencode_auth_failed`). |
+| `client.cancel(runId)` lands mid-`session.create()` | Without a post-create check, the remote session keeps running. | Check `if (signal.aborted)` right after `session.create()` and call `session.abort()`. |
+| Worker crashes mid-edit before `implement` commits | A retry opens a new OpenCode session in the same directory. | Keep `concurrency: 1` per directory, or give each workflow run its own Git branch or worktree so retries start cleanly. |
+| Operators need tool transcripts after completion | `[Symbol.asyncDispose]()` deletes the session by default. | Omit `session.delete()` and save `session.id` in workflow state when you need audit logs. |
+| Untrusted text enters `input.description` | Prompts from issue trackers can trigger unsafe shell or network actions. | Isolate OpenCode in a locked-down container/pod with strict `NetworkPolicy`, non-root UID, dropped capabilities, and scoped credentials. |
 
 ## Related docs
 
-- [Vercel AI SDK](/docs/cookbook/vercel-ai/) · [Recipe index](/docs/cookbook/) · [Cancellation & recovery](/docs/cancellation/) · [Telemetry & metrics](/docs/deploying/telemetry/)
-- Reference: [Context](/docs/reference/context/) · [Steps](/docs/reference/steps/) · [Steps — Recording metrics](/docs/reference/steps/#recording-metrics) · [Workflows](/docs/reference/workflows/) · [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/)
+- [Vercel AI SDK](/docs/cookbook/vercel-ai/) · [Context and dependencies](/docs/context/) · [Executing work in `run`](/docs/steps/run/) · [Cancellation and recovery](/docs/cancellation/) · [Telemetry and metrics](/docs/deploying/telemetry/)
+- Reference: [Context](/docs/reference/context/) · [Steps](/docs/reference/steps/) · [Workflows](/docs/reference/workflows/) · [PipeServer](/docs/reference/pipe-server/)
 - Example source: [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps)

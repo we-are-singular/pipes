@@ -1,0 +1,68 @@
+---
+title: fail()
+description: Parameter guide to the fail() directive—recording intentional domain failures with atomic state patches, custom error codes, and preserved step output.
+---
+
+import { CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Use **`fail()`** from [`pipe()`](/docs/steps/pipe/) when a step fails for a **business or domain reason** (such as a declined card, rejected approval, or policy violation) and you want to record a clean error code and state update before stopping the run.
+
+## `fail(message, options?)`
+
+### Parameters
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| **`message`** | `string` | Required | Human-readable error message saved on `run.error.message` (non-string values coerce via `String(message)`). |
+| **`options.code`** | `string` | `"step_failed"` | Machine-readable error code saved on `run.error.code` (trimmed; empty or whitespace-only throws `invalid_directive`). |
+| **`options.patch`** | `StatePatch<TStepState>` | `undefined` | Optional state patch committed atomically before marking the run `"failed"`. |
+| **`options.note`** | `string` | `undefined` | Audit note stored on the transition record. |
+
+### What Pipes saves on `fail()`
+
+- Commits `patch` and `note` atomically (validated against `workflow.state`), counts `1` transition, and is never blocked by `maxTransitions`.
+- Preserves `run()`'s validated `output` on [`StepAttemptRecord.output`](/docs/reference/runs/#stepattemptrecord) (queryable via `client.listSteps()`), while `history` records `{ ok: false, output: undefined }` and `run.output` stays `null`.
+- Skips `step.retryPolicy` (never auto-retries a `fail()`).
+- Marks the run `"failed"` with `run.error = { code, message, stepId, retryable: false }`. Failed runs can later be recovered with [`client.retry()`](/docs/cancellation/#recovering-failed-or-canceled-runs-with-clientretry).
+
+## Micro-example
+
+```ts
+const charge = step({
+  id: "charge",
+  retryPolicy: { maximumAttempts: 4 }, // Retries thrown transient errors, never `fail()`
+  run: ({ state, ctx, signal }) =>
+    ctx.payments.charge(state.orderId, { idempotencyKey: `order:${state.orderId}`, signal }),
+  pipe: ({ output, next, fail }) => {
+    if (output.status === "declined") {
+      return fail(`Card declined: ${output.reason}`, {
+        code: "payment_declined",
+        note: output.reason,
+        patch: { paymentStatus: "declined" },
+      })
+    }
+    return next({ chargeId: output.id, paymentStatus: "paid" })
+  },
+})
+```
+
+## `fail()` vs. `NonRetriableError` vs. `throw new Error()`
+
+| Situation | What to do | Retried by `retryPolicy`? | Patches `state`? |
+| --- | --- | --- | --- |
+| Business rejection in `pipe()` (declined card, policy violation, wait timeout handled in `pipe()`) | `return fail(msg, { code, patch })` | No | Yes (atomic) |
+| Permanent failure inside `run()`, `ctx`, or a helper (400 Bad Request, invalid credentials) | `throw new NonRetriableError(msg, { code })` | No | No |
+| Transient failure (network timeout, 503, 429, or `step.timeoutMs` exceeded) | `throw new Error(msg)` | Yes (up to `retryPolicy.maximumAttempts`) | No |
+
+<CardGrid>
+  <LinkCard
+    title="Errors & retries"
+    href="/docs/errors-and-retries/"
+    description="Full breakdown of semantic retries, infrastructure retries, and every error code."
+  />
+  <LinkCard
+    title="Cancellation & recovery"
+    href="/docs/cancellation/"
+    description="Recover failed runs with client.retry() and optional state patches."
+  />
+</CardGrid>

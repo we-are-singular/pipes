@@ -1,13 +1,13 @@
 ---
 title: Topologies & scaling
-description: Deploy Pipes embedded, standalone, or as split stateless PipeApi replicas and multi-node PipeServer workers with entity locks, crash takeover, and instant cancellation.
+description: Run Pipes embedded in one process, as a standalone service, or split across stateless PipeApi replicas and multi-node PipeServer workers over PostgreSQL.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 import IllustrationFigure from "../../../../components/docs/IllustrationFigure.astro"
 import TopologyDiagram from "../../../../components/docs/TopologyDiagram.astro"
 
-[`PipeServer`](/docs/reference/pipe-server/) executes workflows against SQLite or PostgreSQL and coordinates claims, leases, entity locks, and cancellation across nodes. You can embed it inside an existing web app, run it as a standalone service, or split stateless HTTP nodes from horizontally scaled worker fleets.
+You can run Pipes inside your existing web app, as a standalone Node.js service, or split into stateless HTTP API processes and a horizontally scaled worker fleet sharing PostgreSQL.
 
 <IllustrationFigure
   src="/illustrations/multi-node.jpg"
@@ -16,34 +16,27 @@ import TopologyDiagram from "../../../../components/docs/TopologyDiagram.astro"
   caption="Scale stateless PipeApi processes and PipeServer workers independently over one PostgreSQL database."
 />
 
-## Deployment topologies
+## Three deployment topologies
 
 <TopologyDiagram />
 
-| Topology | Process shape | Storage | Best for |
-| --- | --- | --- | --- |
-| **1. Embedded single-process** | Host HTTP app ([Node.js](/docs/adapters/node/), [Fastify](/docs/adapters/fastify/), [Express](/docs/adapters/express/), [Hono](/docs/adapters/hono/)) + `PipeServer` in one process | [SQLite WAL](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Internal tools, sidecars, monoliths, local-first apps |
-| **2. Standalone worker + HTTP** | One `PipeServer` with `http: { port, auth }` | [SQLite WAL](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Dedicated workflow service with minimal glue |
-| **3. Multi-node split** | Stateless `PipeApi.open({ workflows: [orderWorkflow] })` nodes + N `PipeServer` replicas | [PostgreSQL](/docs/adapters/postgresql/) | High availability, independent API/worker scaling, isolating worker SDKs from API pods |
-
 ### 1. Embedded single-process
 
-Mount [`server.api(options)`](/docs/reference/pipe-server/) directly on your host HTTP server so triggers, signals, and cancels share one database connection and abort local steps immediately. Keep `handleSignals: false` (the default) and call `await server.stop()` inside your host application's shutdown hook. See [Single-process Fastify + SQLite](/docs/cookbook/fastify-sqlite/).
+Mount `server.api(options)` inside your Fastify, Express, Hono, or Node HTTP server. Triggers, signals, and cancels share one database connection and abort local steps immediately. Leave `handleSignals: false` (default) and call `await server.stop()` in your app's shutdown handler. See [Fastify + SQLite service](/docs/cookbook/fastify-sqlite/).
 
 ### 2. Standalone worker + HTTP
 
-Pass `http: { port, auth }` and `handleSignals: true` directly to `PipeServer` when you want a dedicated workflow service without maintaining a separate web framework wrapper. Upstream services interact with it through [`PipeClient.http()`](/docs/remote-client/).
+Pass `http: { port, auth }` and `handleSignals: true` directly to `PipeServer` for a dedicated workflow service without a separate web framework. Other services call it via [`PipeClient.http()`](/docs/remote-client/).
 
 ### 3. Multi-node split (`PipeApi` + `PipeServer` fleet)
 
-For horizontal scaling and failure isolation, separate HTTP ingress from workflow execution over one PostgreSQL database:
+For high availability and independent scaling, separate HTTP ingress from background execution over one PostgreSQL database:
 
-- **Worker pods** run [`PipeServer`](/docs/reference/pipe-server/) with [`defineWorkflow()`](/docs/reference/workflows/) definitions and your [`defineContext()`](/docs/reference/context/) dependencies, exporting `export type WorkerServer = typeof server` for remote callers.
-- **API pods** call [`PipeApi.open({ workflows: [orderWorkflow], database, auth })`](/docs/reference/pipe-api/) importing only the `WorkflowDefinition`. Because external SDKs live inside `defineContext()` (`ctx.ts`), API pods validate triggers, buffer signals, serve run queries, and commit cancels without loading worker SDKs or running a worker loop.
-- **Web and edge callers** use [`PipeClient.http<WorkerServer>({ baseUrl, token })`](/docs/reference/pipe-client/#pipeclienthttp) with TypeScript `import type`, preserving full workflow ID, `input`, `output`, `state`, and signal types with zero runtime worker or database imports.
+- **Worker processes (`worker.ts`)** run `PipeServer` with your workflows and `defineContext()` services, and export `export type WorkerServer = typeof server`.
+- **API processes (`api.ts`)** run `PipeApi.open({ workflows, database, auth })`. Because heavy SDKs live in `ctx.ts`, API processes never load AI SDKs, browsers, or a worker loop.
+- **Remote callers (`client.ts`)** use `PipeClient.http<WorkerServer>()` with `import type`, loading zero worker or database imports.
 
-```ts
-// worker.ts — horizontally scaled worker pod
+```ts title="worker.ts"
 import { PipeServer } from "@we-are-singular/pipes"
 import { ctx } from "./ctx.ts"
 import { orderWorkflow } from "./workflows/order.ts"
@@ -55,98 +48,80 @@ const server = new PipeServer({
   handleSignals: true,
   worker: { concurrency: 8, shutdownMs: 20_000 },
 })
-
 export type WorkerServer = typeof server
 
 await server.start()
 ```
 
-```ts
-// api.ts — stateless HTTP pod (zero worker loop or ctx SDKs)
+```ts title="api.ts"
 import { PipeApi } from "@we-are-singular/pipes"
 import { orderWorkflow } from "./workflows/order.ts"
 
 const api = await PipeApi.open({
   workflows: [orderWorkflow],
-  database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 10 },
+  database: { postgresUrl: process.env.DATABASE_URL!, maxConnections: 5 },
   auth: { type: "bearer", token: process.env.PIPES_API_TOKEN! },
 })
 await api.listen({ host: "0.0.0.0", port: 8080 })
+
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.once(sig, () => {
+    void api.close().then(() => process.exit(0), () => process.exit(1))
+  })
+}
 ```
 
-```ts
-// client.ts — remote caller (type-only import, zero runtime worker/DB code)
-import { PipeClient } from "@we-are-singular/pipes"
-import type { WorkerServer } from "./worker.ts"
+## Scaling rules
 
-export const pipes = PipeClient.http<WorkerServer>({
-  baseUrl: process.env.PIPES_API_URL!,
-  token: process.env.PIPES_API_TOKEN!,
-})
-```
+- **Scale API replicas** on HTTP request rate and latency. For zero-downtime credential rotation across replicas, use `auth: { verify(request) { ... } }` to accept both the current and next bearer tokens during rollout.
+- **Scale worker replicas** on active run backlog and CPU/memory. Paused runs (`waiting` or `sleeping`) hold zero worker slots, so capacity scales with active steps rather than total open runs. Pipes ships no built-in `/metrics` endpoint; bridge `client.getWorkflowSummary(workflowId)` (or lifecycle hook counters) to Prometheus or custom metrics for Kubernetes HPA or KEDA.
+- **Budget PostgreSQL connections:**
+  - **Per `PipeServer` (up to 24 connections; 22 without schedules):** OpenWorkflow engine pool (`10`, default, not capped by `maxConnections`) + Pipes store pool (`database.maxConnections`, default `10`) + control bus (`1` `LISTEN` + `1` lazy `max: 1` `NOTIFY` pool when canceling) + schedule pool (`max: 2` only when workflows declare `schedule`).
+  - **Per `PipeApi.open()` (20–21 connections by default):** OpenWorkflow engine pool (`10`) + Pipes store pool (`database.maxConnections`, default `10`) + `0` `LISTEN` connections at boot (`1` lazy `max: 1` `NOTIFY` pool on first `cancel()`). Lower `maxConnections` to `3–5` on large API fleets while still budgeting OpenWorkflow's `10`. See [Database & migrations](/docs/deploying/database/).
 
-## Scaling API pods independently of workers
+## Serializing work per entity (`overlap: "queue"`)
 
-Keeping worker dependencies inside `defineContext()` (`ctx.ts`) separate from `defineWorkflow()` lets you scale HTTP ingress and background execution on separate metrics:
+Use `key` and `overlap` on `defineWorkflow()` to prevent concurrent runs from colliding on the same customer or resource:
 
-- **Scale API pods** on HTTP request rate and latency. API pods stay lightweight because they never bundle AI SDKs, browser drivers, or heavy step dependencies.
-- **Scale worker pods** on active run backlog from [`client.getWorkflowSummary(workflowId)`](/docs/reference/pipe-client/) and CPU/memory utilization. Parked runs (`waiting` or `sleeping`) occupy zero worker concurrency slots, so worker capacity scales with actively executing steps rather than total open runs.
-- **Budget PostgreSQL connections per replica:** On PostgreSQL, each `PipeServer` opens **up to 3 separate pools/connections** (the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) engine pool, the `pipes_*` store pool defaulting to `database.maxConnections: 10`, and 1 dedicated `LISTEN` connection when `listen: true`), plus a small `max: 2` schedule pool only when workflows declare `schedule`. Size `database.maxConnections` and PgBouncer limits for `(API pods + worker pods)`. See [Database & migrations](/docs/deploying/database/).
-
-## Entity keying & serialization (`key` + `overlap`)
-
-Declare `key` and `overlap` on [`defineWorkflow()`](/docs/reference/workflows/) when concurrent runs must not mutate the same customer, account, repository, or resource at the same time:
-
-```ts
-export const accountSync = defineWorkflow({
-  id: "account-sync",
-  state: SyncState,
-  key: ({ state }) => `account:${state.accountId}`,
-  overlap: "queue", // "reject" (default when key is set) | "queue" | "allow"
-  steps: [fetchStep, waitReviewStep, applyStep],
-})
-```
-
-- **Evaluated at trigger/retry:** `key({ input, state })` computes the canonical key from validated entry `input` and initial `state` at [`client.trigger()`](/docs/reference/pipe-client/) or `client.retry()`. Later state mutations do not change the key; returning `null` skips overlap enforcement for that run.
-- **`overlap: "reject"` (default when `key` is set):** Rejects overlapping active runs (`pending`, `running`, `waiting`, `sleeping`) atomically at the database level with `409 external_key_conflict`, while allowing a new run once prior runs reach a terminal status.
-- **`overlap: "queue"` (entity serialization):** Locks are shared namespace-wide across every workflow in the same `namespace`—always prefix keys by entity type (for example, `` `account:${state.accountId}` ``). When another run already holds the key, the contended run yields back to the queue immediately without holding a worker slot or consuming `maxAttempts`, `maxVisits`, or `maxTransitions`, and locks release immediately when a run enters `waitFor()`, a `delayMs` sleep on `next()`/`goto()`/`retry()`, infrastructure retry backoff, or a terminal status.
+- **`overlap: "reject"`** *(default when `key` is set)*: Rejects overlapping active runs atomically in the database with `409 external_key_conflict`.
+- **`overlap: "queue"`:** Acquires a namespace-wide entity lock while steps execute. Contended runs yield without holding a worker slot or spending loop limits, and locks release while paused in `waitFor()`, `delayMs` sleep, or retry backoff. Always prefix keys by entity type (for example `` `account:${id}` ``).
 
 ## Crash takeover (`leaseDurationMs`)
 
-If a worker pod is `SIGKILL`ed, OOM-killed, or partitioned from the network, another worker takes over cleanly once `worker.leaseDurationMs` (default `60_000ms`) expires:
+If a worker is killed or loses network access, another worker takes over once `worker.leaseDurationMs` (default `60_000ms`) expires:
 
-- Both the [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) run lease and the `pipes_entity_locks` row expire together after `leaseDurationMs`.
-- PostgreSQL evaluates lease expiry using server-side `clock_timestamp()`, so clock skew between worker hosts cannot steal active leases or stall takeover.
-- Takeover increments a monotonic fencing token on `pipes_entity_locks`. If the original worker is still alive after a GC pause or network blip, its lease renewal fails, Pipes aborts its `AbortSignal` (`code: "run_aborted"`), and any late writes are fenced and discarded.
+- PostgreSQL checks lease expiry with server-side `clock_timestamp()`, so host clock drift cannot break leases.
+- **Ordinary run fencing:** OpenWorkflow binds each claim to a `worker_id` lease, and Pipes gates every state write in `pipes_runs` on a monotonic `transition_seq`. If a paused worker wakes up late, its lease extension fails, Pipes fires its `AbortSignal` (`"lease_lost"`), and `transition_seq` fencing rejects any stale write.
+- **`overlap: "queue"` entity-lock fencing:** Queued workflows additionally hold a row in `pipes_entity_locks` with a monotonic `fencing_token` that increments on takeover, preventing two runs for the same entity key from overlapping.
 
 <Aside type="note" title="Tuning leaseDurationMs">
-  Lower `leaseDurationMs` (for example, `30_000ms`) for faster failover after hard crashes; keep it high enough that brief database blips or event-loop pauses do not cause false lease loss.
+  Lower `leaseDurationMs` (for example `30_000ms`) for faster failover; keep it high enough that short DB blips or GC pauses do not trigger false lease loss.
 </Aside>
 
 ## Cross-node cancellation
 
-[`client.cancel(runId)`](/docs/cancellation/) works reliably whether invoked on the executing worker or on a stateless `PipeApi` pod:
+When any API or worker node calls `client.cancel(runId)`:
 
-1. Pipes commits `status = "canceled"` durably in `pipes_runs` first (the source of truth).
-2. On PostgreSQL, the canceling node publishes a `NOTIFY` event on the control bus so remote workers listening via `LISTEN` abort the active step's `AbortSignal` within milliseconds.
-3. If `LISTEN`/`NOTIFY` is disconnected or disabled, every worker still polls `pipes_runs` for its active runs every `worker.cancelCheckMs` (default `15_000ms`) and aborts any canceled run.
+1. Pipes commits `status = "canceled"` in `pipes_runs` first.
+2. On PostgreSQL, Pipes broadcasts a `NOTIFY` event so the worker running that step aborts its `AbortSignal` within milliseconds.
+3. If `LISTEN`/`NOTIFY` is disabled or interrupted, workers still poll `pipes_runs` every `worker.cancelCheckMs` (default `15_000ms`), querying only the active run IDs currently executing on that node.
 
-Behind PgBouncer transaction pooling, `LISTEN` sessions cannot use the pooled port. Supply a direct session-mode `database.listenUrl` alongside your pooled `postgresUrl` for instant cross-node cancellation, or set `database.listen: false` to rely on `worker.cancelCheckMs`. See [Database & migrations](/docs/deploying/database/).
+Behind PgBouncer transaction pooling, pass a direct session-mode `database.listenUrl` for instant cancel delivery, or set `database.listen: false` to rely on `cancelCheckMs`.
 
 <CardGrid>
   <LinkCard
     title="Worker lifecycle & shutdown"
     href="/docs/deploying/worker-lifecycle/"
-    description="Atomic startup, health probes, Kubernetes grace periods, worker tuning, and safe rolling deploys."
+    description="Startup rollback, health probes, Kubernetes grace periods, and rolling deploys."
   />
   <LinkCard
     title="Database & migrations"
     href="/docs/deploying/database/"
-    description="Connection budgeting, PgBouncer listenUrl configuration, PostgreSQL privileges, and table retention."
+    description="Connection budgeting, PgBouncer setup, PostgreSQL roles, and retention."
   />
   <LinkCard
     title="Multi-node PostgreSQL cookbook"
     href="/docs/cookbook/multi-node-postgres/"
-    description="Complete runnable split api.ts + worker.ts service with entity locks and crash takeover."
+    description="Step-by-step split API and worker setup over PostgreSQL."
   />
 </CardGrid>

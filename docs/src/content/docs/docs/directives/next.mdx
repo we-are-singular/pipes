@@ -1,0 +1,85 @@
+---
+title: next()
+description: Parameter guide to the next() directive—advancing to the next step, committing state patches, adding durable delayMs sleeps, and completing on the last step.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Use **`next()`** from [`pipe()`](/docs/steps/pipe/) to commit an optional [state patch](/docs/state-and-patches/) and move forward to the next step in `steps[]`.
+
+If you omit `pipe()` on a step, Pipes runs `next()` automatically.
+
+## `next(patch?, options?)`
+
+When `pipe()` returns `next()`:
+
+1. Pipes applies and validates `patch` against `workflow.state`.
+2. If `delayMs > 0`, the run parks in `"sleeping"` at zero worker slots (and releases any `overlap: "queue"` lock) until the timer fires.
+3. Pipes moves to `steps[i + 1]`, passing the current step's validated `output` as `steps[i + 1].input`.
+4. On the **final** step of `steps[]`, `next()` completes the run (`status: "completed"`) and saves `output` as `run.output` (or `null` if the step omitted `run()` or returned `undefined`).
+
+### Parameters
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| **`patch`** | `StatePatch<TStepState>` | `undefined` | Optional partial object or synchronous Immer draft callback applied to `state`. |
+| **`options.delayMs`** | `number` | `0` | Finite non-negative delay in ms (negative, `NaN`, or `Infinity` throws `invalid_directive`). When `> 0`, parks in `"sleeping"` at 0 worker slots before running the next step (or completing on the last step). |
+| **`options.note`** | `string` | `undefined` | Human-readable note stored on the transition audit record. |
+
+<Aside type="note" title="First argument is a state patch, not step output">
+  Step and workflow output always come from `run()`'s return value. The first argument to `next()` updates `workflow.state`.
+</Aside>
+
+## Micro-examples
+
+### Advance with no state changes
+
+```ts
+pipe: ({ next }) => next()
+```
+
+### Patch top-level state fields
+
+```ts
+pipe: ({ output, next }) => next({ verified: true, score: output.score })
+```
+
+### Mutate nested state and sleep before the next step
+
+```ts
+pipe: ({ output, next }) =>
+  next(
+    s => {
+      s.auditLog.push(`Verified ${output.orderId}`)
+    },
+    { delayMs: 10_000, note: "Wait for downstream index sync" }
+  )
+```
+
+### Delay completion on the final step
+
+Unlike [`done()`](/docs/directives/done/), `next()` accepts `delayMs`. On the final step in `steps[]`, `next(patch, { delayMs })` commits `patch`, sleeps durably in `"sleeping"`, and emits the transition to `"completed"` once the timer elapses:
+
+```ts
+// Final step in `steps[]`: commit state now, finish the run 5 minutes later
+pipe: ({ next }) => next({ notifiedAt: new Date().toISOString() }, { delayMs: 5 * 60_000 })
+```
+
+## When to use `next()` vs. `done()` or `goto()`
+
+- Use **`next()`** for normal step-to-step progression, or on the final step when you want an optional `delayMs` before completion.
+- Use **[`done()`](/docs/directives/done/)** to finish early from a non-final step or make a terminal branch explicit so execution cannot fall through into later steps.
+- Use **[`goto()`](/docs/directives/goto/)** to jump past steps or loop backward to an earlier step by ID.
+
+<CardGrid>
+  <LinkCard
+    title="done()"
+    href="/docs/directives/done/"
+    description="Complete a run immediately from any step without falling through."
+  />
+  <LinkCard
+    title="State & patches"
+    href="/docs/state-and-patches/"
+    description="Learn partial patches, Immer draft callbacks, and JSON rules."
+  />
+</CardGrid>

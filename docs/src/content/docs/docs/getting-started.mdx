@@ -1,25 +1,25 @@
 ---
 title: Quick Start
-description: Author, execute, pause, signal, and inspect your first durable Pipes workflow on in-memory SQLite with zero external infrastructure.
+description: Create, run, pause, signal, and inspect your first durable Pipes workflow on in-memory SQLite with no external database or Docker setup.
 ---
 
 import { Aside, Card, CardGrid, Steps, TabItem, Tabs } from "@astrojs/starlight/components"
 
-Build a durable two-step `support-triage` workflow on SQLite `":memory:"` with no database server, Docker container, or LLM credentials. The same workflow runs unchanged on a WAL SQLite file or multi-node PostgreSQL workers.
+In this guide, you build a two-step `support-triage` workflow on in-memory SQLite. You need no database server, Docker container, or API keys. The same workflow code runs unchanged on a SQLite file or multi-node PostgreSQL in production.
 
 ## Prerequisites
 
-- **Node.js 26** (`>=26 <27`), with built-in `node:sqlite`
+- **Node.js 26** (`>=26 <27`), which includes built-in `node:sqlite`
 - **ESM project** (`"type": "module"` in `package.json`)
-- **TypeScript** and a [Standard Schema v1](https://standardschema.dev/) library (`zod`, `valibot`, or `arktype`; this guide uses `zod`)
+- **TypeScript** and a [Standard Schema v1](https://standardschema.dev/) library (`zod` v4, `valibot`, or `arktype`; this guide uses `zod`)
 
-<Aside type="caution" title="ESM-only package">
-  `@we-are-singular/pipes` ships ESM only (`"type": "module"`). CommonJS `require()` is not supported.
+<Aside type="caution" title="ESM only">
+  `@we-are-singular/pipes` ships as ESM only (`"type": "module"`). CommonJS `require()` is not supported.
 </Aside>
 
 ## 1. Set up a project
 
-Initialize a Node.js 26+ ESM project:
+Create a folder and install Pipes, Zod, and TypeScript:
 
 <Tabs>
   <TabItem label="npm">
@@ -29,7 +29,6 @@ mkdir pipes-quickstart
 cd pipes-quickstart
 npm init -y
 npm pkg set type=module
-# zod is used in this guide; valibot or arktype also work
 npm install @we-are-singular/pipes zod
 npm install --save-dev typescript @types/node
 ```
@@ -41,7 +40,6 @@ npm install --save-dev typescript @types/node
 mkdir pipes-quickstart
 cd pipes-quickstart
 pnpm init
-# zod is used in this guide; valibot or arktype also work
 pnpm add @we-are-singular/pipes zod
 pnpm add --save-dev typescript @types/node
 ```
@@ -51,9 +49,7 @@ Add `"type": "module"` to `package.json`.
   </TabItem>
 </Tabs>
 
-Node.js 26 runs strip-only TypeScript directly (`node src/run.ts`). Install `vite-node` only if you need JSX or custom `tsconfig` path transforms.
-
-Create `tsconfig.json`:
+Node.js 26 runs `.ts` files directly (`node src/run.ts`). Create `tsconfig.json` so TypeScript checks `.ts` relative imports cleanly:
 
 ```json title="tsconfig.json"
 {
@@ -72,11 +68,13 @@ Create `tsconfig.json`:
 }
 ```
 
-Using `.ts` relative specifiers with `allowImportingTsExtensions` and `rewriteRelativeImportExtensions` lets `node src/run.ts` execute directly on Node.js 26 and still compile cleanly to `.js` imports when you remove `noEmit` for `tsc` builds. `ESNext.Disposable` and `@types/node` provide types for `[Symbol.asyncDispose]()` and Node globals.
+## 2. Define your context and workflow
 
-## 2. Author the context and workflow
+A Pipes workflow has three pieces:
 
-Define your dependencies once with [`defineContext`](/docs/reference/context/) and register the inferred type on [`PipeRegister`](/docs/reference/context/) so [`defineStep`](/docs/reference/steps/), [`defineWorkflow`](/docs/reference/workflows/), and [`PipeServer`](/docs/reference/pipe-server/) infer `ctx` project-wide without repeating type parameters.
+1. **Context (`defineContext`)**: Services your steps call (mailers, HTTP clients, AI SDKs). Register its type once via TypeScript module augmentation (`PipeRegister`) so every step gets typed `ctx` automatically—if you omit `PipeRegister`, `ctx` falls back to an empty object.
+2. **State (`state`)**: One JSON object shared across all steps and validated after every update. `state` is read-only inside `run()` and `pipe()`; updates happen via a `patch` returned from `pipe()` (either a partial object or an [Immer](https://immerjs.github.io/immer/) draft callback).
+3. **Steps (`run` and `pipe`)**: `run()` does the work and returns `output`. Optional `pipe()` patches `state` and returns a directive (`next`, `done`, `goto`, `retry`, `waitFor`, or `fail`). Separating them lets paused runs wake directly into `pipe()` without repeating `run()`.
 
 Create `src/triage.ts`:
 
@@ -84,12 +82,13 @@ Create `src/triage.ts`:
 import { type InferContext, defineContext, defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 
-export const ctx = defineContext(() => ({
-  review: async (draft: string) => ({
-    ok: draft.length >= 40,
-    reason: "Draft must include full troubleshooting steps",
-  }),
-}))
+// 1. Register shared services so every step can call `ctx.review(...)`
+export const ctx = defineContext({
+  review: async (draft: string) =>
+    draft.length >= 40
+      ? { ok: true, reason: "" }
+      : { ok: false, reason: "Draft must include full troubleshooting steps" },
+})
 
 declare module "@we-are-singular/pipes" {
   interface PipeRegister {
@@ -97,6 +96,7 @@ declare module "@we-are-singular/pipes" {
   }
 }
 
+// 2. Define schemas for the entry input and shared run state
 const TicketInput = z.object({
   id: z.string().min(1),
   subject: z.string().min(1),
@@ -107,25 +107,22 @@ const TicketState = z.object({
   approved: z.boolean().default(false),
 })
 
+// 3. Connect two steps: `draft` -> `review` (looping back with `goto` if too short)
 export const supportTriage = defineWorkflow({
   id: "support-triage",
   state: TicketState,
-  maxTransitions: 20,
   steps: ({ step }) => [
     step("draft", {
       input: TicketInput,
       output: z.object({ draft: z.string() }),
-      maxVisits: 3,
-      run: ({ input, state, recordMetrics }) => {
-        const text =
+      maxVisits: 3, // Cap revisits to `draft` (default: 5); exceeding fails with `cycle_limit_exceeded`
+      run: ({ input, state }) => ({
+        draft:
           state.notes.length > 0
             ? `Revised article for ${input.id} (${input.subject}): ${state.notes.join("; ")}`
-            : `Draft for ${input.id}: ${input.subject}`
-
-        recordMetrics({ counters: { draftsGenerated: 1 } })
-        return { draft: text }
-      },
-      // Omitting `pipe` defaults to `next()`, forwarding `output` to `review.input`.
+            : `Draft for ${input.id}: ${input.subject}`,
+      }),
+      // Omitting `pipe` calls `next()` automatically and passes `output` to `review.input`.
     }),
     step("review", {
       input: z.object({ draft: z.string() }),
@@ -133,14 +130,17 @@ export const supportTriage = defineWorkflow({
       run: ({ input, ctx }) => ctx.review(input.draft),
       pipe: ({ output, next, goto }) => {
         if (!output.ok) {
-          // Bare `goto("draft")` replays `draft`'s last recorded input automatically.
+          // `goto("draft")` replays `draft`'s original input.
+          // Inside `patch`, `s` is a mutable Immer draft so `s.notes.push(...)` works safely.
           return goto("draft", {
             note: output.reason,
-            patch: state => {
-              state.notes.push(output.reason)
+            patch: s => {
+              s.notes.push(output.reason)
             },
           })
         }
+        // `next(patch)` takes a state patch as its first argument.
+        // On the final step, it completes the run and saves `run()`'s output as `run.output`.
         return next({ approved: true })
       },
     }),
@@ -148,15 +148,17 @@ export const supportTriage = defineWorkflow({
 })
 ```
 
-Key mechanics:
+Notice what TypeScript verifies for you at compile time:
 
-- **`run` does the work; `pipe` mutates state and routes:** `run` receives validated `input`, frozen read-only `state`, `ctx`, and `history`, and returns validated `output`. It never receives directives. Optional `pipe` (defaulting to `next()`) receives `output` plus the six [directives](/docs/reference/directives/) (`next`, `goto`, `retry`, `waitFor`, `done`, `fail`).
-- **Typed step handoffs & `goto()` checks:** `defineWorkflow` verifies at compile time that `draft.output` matches `review.input` and that every `goto()` target matches a step ID in the workflow. Cross-step loops are bounded by `maxVisits` (default `5`, set to `3` above) and `maxTransitions`; same-step [`retry()`](/docs/reference/directives/) loops are bounded by `maxAttempts` (default `3`).
-- **Terminal completion:** [`next(patch)`](/docs/reference/directives/) advances to the next step and completes the run on the final step (`review`), persisting `review`'s `output` onto `run.output`. [`done(patch)`](/docs/reference/directives/) completes immediately from any step—always return `done()` explicitly on non-final terminal branch steps in `steps[]` so implicit `next()` does not fall through into later steps. [`fail(message, { code?, patch?, note? })`](/docs/reference/directives/) fails terminally with an atomic state patch.
+- `draft.output` (`{ draft: string }`) matches `review.input` (`{ draft: string }`).
+- `goto("draft")` points to a real step ID in this workflow.
+- `s.notes` inside `patch` matches `TicketState`.
 
-## 3. Run the workflow and inspect its audit trail
+For every property available inside step handlers, see [The `run()` handler](/docs/steps/run/) and [The `pipe()` handler](/docs/steps/pipe/).
 
-Create `src/run.ts` using [`PipeServer`](/docs/reference/pipe-server/) and [`server.client`](/docs/reference/pipe-client/):
+## 3. Run the workflow and inspect its history
+
+Create `src/run.ts` to start a [`PipeServer`](/docs/reference/pipe-server/), trigger a run, wait for it to finish, and print its audit trail:
 
 ```ts title="src/run.ts"
 import { PipeServer } from "@we-are-singular/pipes"
@@ -165,37 +167,33 @@ import { ctx, supportTriage } from "./triage.ts"
 const server = new PipeServer({
   workflows: [supportTriage],
   database: { sqlite: ":memory:" },
-  // Per-step factory from defineContext(); disposed via [Symbol.asyncDispose] if present.
   ctx,
 })
 
 await server.start()
 
 try {
+  // Start a run. TypeScript checks the workflow ID and `TicketInput` shape.
   const { run } = await server.client.trigger("support-triage", {
-    // Domain lookup key for listRuns({ externalKey }) (overlap defaults to "allow" when workflow.key is omitted;
-    // set `key` + `overlap` on defineWorkflow to reject or queue overlapping runs).
-    // Use idempotencyKey instead to deduplicate retried trigger() calls.
-    externalKey: "ticket-42",
+    externalKey: "ticket-42", // Optional business ID for filtering runs later
     input: { id: "t-42", subject: "Resetting MFA" },
   })
 
-  // waitForRun() resolves for all terminal statuses ("completed", "failed", "canceled");
-  // it only throws on wait timeout or invalid API calls.
+  // waitForRun() resolves once the run reaches any terminal status
+  // ("completed", "stopped", "failed", or "canceled").
   const finished = await server.client.waitForRun(run.id)
   if (finished.status !== "completed") {
     console.error("Run did not complete:", finished.status, finished.error)
   } else {
-    console.log("Run input:", finished.input)
-    console.log("Run output:", finished.output)
+    console.log("Output:", finished.output)
     console.log("Final state:", finished.state)
-    console.log("Metrics:", finished.metrics)
   }
 
+  // Every step attempt and state transition is saved in the database.
   const steps = await server.client.listSteps(run.id)
   const history = await server.client.listHistory(run.id)
   console.log(
-    "Steps executed:",
+    "Steps:",
     steps.data.map(s => `${s.stepId}#v${s.visit} (${s.directive})`)
   )
   console.log(
@@ -207,66 +205,74 @@ try {
 }
 ```
 
-Run it:
+Run it with Node.js 26:
 
 ```sh title="Terminal"
 node src/run.ts
 ```
 
-Execution trace:
+Expected output:
 
 ```text
-trigger({ input: { id: "t-42", subject: "Resetting MFA" } })
-  -> draft (visit 1): { draft: "Draft for t-42: Resetting MFA" } -> implicit next()
-  -> review (visit 1): too short -> goto("draft", patch: notes.push(...))
-  -> draft (visit 2): replays TicketInput -> { draft: "Revised article for t-42 ..." } -> implicit next()
-  -> review (visit 2): approved -> next({ approved: true }) -> completed (run.output = { ok: true, ... })
+Output: { ok: true, reason: '' }
+Final state: {
+  notes: [ 'Draft must include full troubleshooting steps' ],
+  approved: true
+}
+Steps: [ 'draft#v1 (next)', 'review#v1 (goto)', 'draft#v2 (next)', 'review#v2 (next)' ]
+Transitions: [
+  '0: start -> draft [created]',
+  '1: draft -> review [next]',
+  '2: review -> draft [goto]',
+  '3: draft -> review [next]',
+  '4: review -> end [next]'
+]
 ```
 
 <Steps>
 
-1. `server.start()` opens SQLite, runs schema migrations, and starts the worker loop.
-2. `server.client.trigger()` infers allowed workflow IDs, step 0's `input` type (`TicketInput`), and optional `state` (omitted here because every `TicketState` field has a default). Invalid payloads fail eagerly with HTTP `400` ([`step_input_invalid`](/docs/reference/errors/) or `state_validation_failed`).
-3. Every [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) from `listSteps()` stores clean user `input` and `output` alongside metrics and status, ready for backoffice and admin UIs.
-4. `listHistory()` returns the append-only [`TransitionRecord`](/docs/reference/runs/#transitionrecord) ledger with RFC-6902 JSON patches for every state change.
+1. `server.start()` opens SQLite, runs Pipes schema migrations, and starts polling for work.
+2. `trigger()` validates `input` and initial `state` immediately. Invalid payloads throw a [`PipeError`](/docs/reference/errors/) (`code: "step_input_invalid"` or `"state_validation_failed"`, carrying `status: 400` so in-process and HTTP clients share the exact same error model).
+3. If `ctx.review()` throws an error, Pipes does **not** auto-retry by default (`retryPolicy.maximumAttempts` defaults to `1` so paid APIs are never double-charged) and marks the run `"failed"`.
+4. If `draft` exceeds `maxVisits: 3` (or the run exceeds `maxTransitions`, default `25`), Pipes fails the run with `code: "cycle_limit_exceeded"`.
 
 </Steps>
 
-## 4. Pause for human input with `waitFor` and `signal`
+## 4. Pause for human input with `waitFor()`
 
-Steps can park durably for hours or days at zero worker slots. Steps with no side effects can define `pipe` alone, and steps with both `run` and `pipe` never re-run `run()` when a signal arrives—Pipes preserves `input` and `output` and re-enters `pipe()` directly. Create `src/wait-example.ts`:
+Workflows can pause for minutes, hours, or days without holding a worker slot. When an external event (**signal**) arrives later, Pipes wakes the run directly into `pipe()` and never re-runs `run()`.
+
+Steps that only wait for a signal can omit `run()` completely. Create `src/wait-example.ts`:
 
 ```ts title="src/wait-example.ts"
 import { PipeServer, defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 import { ctx } from "./triage.ts"
 
-const State = z.object({
-  ticketId: z.string(),
-  resolution: z.string().optional(),
-})
-
 const SpecialistHelpSchema = z.object({ advice: z.string().min(1) })
 
 const approvalFlow = defineWorkflow({
   id: "manual-approval",
-  state: State,
+  state: z.object({
+    ticketId: z.string(),
+    resolution: z.string().optional(),
+  }),
+  // Declare signal schemas once so `signalData` is typed and validated on resume
   signals: {
     specialist_help: SpecialistHelpSchema,
   },
   steps: ({ step }) => [
     step("await_approval", {
-      // Pure wait step: `run` is omitted and `pipe` owns parking and resuming.
       pipe: ({ signalName, signalData, waitFor, done }) => {
-        // Check signalName (not !signalData) so null/empty payloads never re-park in a loop.
+        // Check `signalName` (not `if (!signalData)`), because a signal can legitimately
+        // carry no payload (`null`) or a falsy value like `false` or `0`.
         if (signalName !== "specialist_help") {
           return waitFor("specialist_help", {
             meta: { prompt: "Provide a resolution note" },
-            // Defaults to onTimeout: "fail" if no signal arrives within 60s.
-            timeoutMs: 60_000,
+            timeoutMs: 60_000, // Fails with `wait_timeout` after 60s (default: 14 days)
           })
         }
-        // `signalData` narrows automatically to `{ advice: string }` from `signals.specialist_help`.
+        // `signalData` is narrowed automatically to `{ advice: string }`
         return done({ resolution: signalData.advice })
       },
     }),
@@ -276,6 +282,7 @@ const approvalFlow = defineWorkflow({
 const server = new PipeServer({
   workflows: [approvalFlow],
   database: { sqlite: ":memory:" },
+  // Required by TypeScript because `src/triage.ts` augmented `PipeRegister` globally
   ctx,
 })
 
@@ -285,46 +292,57 @@ try {
     state: { ticketId: "t-99" },
   })
 
-  // Signals are durably buffered so calling signal() before the worker parks is race-free.
+  // Wait until the worker parks on `specialist_help` (early signals sent before parking
+  // also work because Pipes buffers them in the database).
+  const parked = await server.client.waitForRun(run.id, { until: r => r.status === "waiting" })
+  console.log("Paused on:", parked.waiting?.signal, parked.waiting?.meta)
+
   await server.client.signal(run.id, "specialist_help", {
     advice: "Reset the OAuth token and retry",
   })
 
   const finished = await server.client.waitForRun(run.id)
   console.log(finished.status, finished.state)
+  // completed { ticketId: 't-99', resolution: 'Reset the OAuth token and retry' }
 } finally {
   await server.stop()
 }
 ```
 
-When `specialist_help` arrives, Pipes validates the payload against `SpecialistHelpSchema` before resuming and enters `await_approval`'s `pipe()` directly with `signalName` and narrowed `signalData` set on [`StepPipeContext`](/docs/reference/steps/).
+If no signal arrives before `timeoutMs`, the run fails with `code: "wait_timeout"` (customize this with [`onTimeout`](/docs/directives/wait-for/#timeout-policies-ontimeout): `"retry"` or `{ goto: "escalate" }`). If a signal carries an invalid payload, the worker fails the run with `signal_validation_failed`. Validate user forms in your HTTP route before calling `client.signal()`.
 
-## 5. Expose the HTTP control plane
+## 5. Expose the built-in HTTP API
 
-Add an `http` block to [`PipeServer`](/docs/reference/pipe-server/) or call `server.api(...)` on a running server. [`PipeApi`](/docs/reference/pipe-api/) is fail-closed: configure `auth` (or pass `allowUnauthenticated: true` for local development). Export `type WorkerServer = typeof server` so remote callers get full workflow, input, output, and signal type inference via `import type` with zero runtime worker imports.
+Add an `http` block to `PipeServer` to serve `/v1` routes alongside your worker. Pipes requires authentication by default (`http.auth`) and throws `invalid_config` on startup if omitted, unless you explicitly pass `http: { allowUnauthenticated: true }` for local development.
+
+Export `type WorkerServer = typeof server` so other backend services can import it with `import type` (erased at compile time, bundling zero worker code) and call [`PipeClient.http<WorkerServer>()`](/docs/remote-client/). The example below switches to a file-backed SQLite database (`./pipes.db`, written in your current directory) and tests the remote client against the local server:
 
 ```ts title="src/serve.ts"
 import { PipeClient, PipeServer } from "@we-are-singular/pipes"
 import { ctx, supportTriage } from "./triage.ts"
 
+const token = process.env.PIPES_TOKEN ?? "dev-secret"
+
 const server = new PipeServer({
   workflows: [supportTriage],
-  database: { sqlite: "./pipes.db" },
+  database: { sqlite: "./pipes.db" }, // Persists runs to disk across restarts
   ctx,
   http: {
     host: "127.0.0.1",
     port: 3000,
-    auth: { type: "bearer", token: process.env.PIPES_TOKEN ?? "dev-secret" },
+    auth: { type: "bearer", token },
   },
 })
 export type WorkerServer = typeof server
 
-await server.start()
+await server.start() // `server.address` is populated once `start()` resolves
 
 try {
+  // In a real app, another service imports `type { WorkerServer }` and connects over HTTPS.
+  // Wrong or missing tokens fail with HTTP 401 (`unauthorized`).
   const remote = PipeClient.http<WorkerServer>({
     baseUrl: server.address!.url, // http://127.0.0.1:3000/v1
-    token: process.env.PIPES_TOKEN ?? "dev-secret",
+    token,
   })
 
   const { run } = await remote.trigger("support-triage", {
@@ -337,25 +355,23 @@ try {
 }
 ```
 
-[`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp) implements the exact [`PipeClient`](/docs/reference/pipe-client/) interface over HTTP.
-
-<Aside type="tip" title="Testing with zero boilerplate">
-  Import [`createTestServer`](/docs/reference/testing/) from `@we-are-singular/pipes/testing` for an in-memory server with silent logging and `waitFor`, `waitForEnd`, `waitForHook`, and `hooksOf` helpers. See [Testing workflows](/docs/testing/).
+<Aside type="tip" title="Testing workflows in Vitest">
+  Import [`createTestServer`](/docs/reference/testing/) from `@we-are-singular/pipes/testing` for an in-memory server with silent logging and wait helpers. See [Testing workflows](/docs/testing/).
 </Aside>
 
 ## Where to go next
 
 <CardGrid>
+  <Card title="Understand run() and pipe()" icon="pencil">
+    Explore every property in [The `run()` handler](/docs/steps/run/) and [The `pipe()` handler](/docs/steps/pipe/).
+  </Card>
+  <Card title="Learn the architecture" icon="random">
+    See how workers, clients, crash replay, and run statuses work in [Core concepts](/docs/concepts/).
+  </Card>
   <Card title="Structure your codebase" icon="open-book">
-    Register ambient context, split multi-file steps, and connect remote clients in [Recommended project layout](/docs/project-layout/).
+    Organize context, multi-file steps, and remote callers in [Recommended project layout](/docs/project-layout/).
   </Card>
-  <Card title="Understand the architecture" icon="random">
-    See how workflow definitions, context lifecycles, durable execution, and the HTTP plane fit together in [Core concepts](/docs/concepts/).
-  </Card>
-  <Card title="Master signals & pauses" icon="email">
-    Use declarative schemas, race-free buffering, and `onTimeout` policies in [Signals & human-in-the-loop](/docs/signals/).
-  </Card>
-  <Card title="Copy a complete recipe" icon="puzzle">
-    Explore runnable examples with AI SDKs, agent runtimes, webhooks, Fastify, and PostgreSQL in the [Cookbook](/docs/cookbook/).
+  <Card title="Copy a recipe" icon="puzzle">
+    Follow annotated examples for webhooks, AI SDKs, Fastify, and PostgreSQL in the [Cookbook](/docs/cookbook/).
   </Card>
 </CardGrid>

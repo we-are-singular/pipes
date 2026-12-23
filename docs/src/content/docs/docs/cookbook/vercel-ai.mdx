@@ -5,17 +5,15 @@ sidebar:
   label: Vercel AI SDK
 ---
 
-import { Aside, Badge, Steps } from "@astrojs/starlight/components"
+import { Aside, Badge } from "@astrojs/starlight/components"
 
 <div class="cookbook-intro">
-  <p>Call LLM providers through the <a href="https://ai-sdk.dev/docs/introduction">Vercel AI SDK</a> (<code>ai</code>) inside durable Pipes steps while keeping retry backoff, permanent error classification, cancellation, and token rollups under Pipes' control.</p>
+  <p>Call LLMs through the <a href="https://ai-sdk.dev/docs/introduction">Vercel AI SDK</a> (<code>ai</code>) inside durable Pipes steps. Keep retries, error classification, cancellation, and token rollups under Pipes' control.</p>
   <div class="cookbook-intro__badges">
     <Badge text="Vercel AI SDK" variant="note" />
     <Badge text="SQLite" variant="note" />
   </div>
 </div>
-
-The [Vercel AI SDK](https://ai-sdk.dev/docs/introduction) (`ai`) is a unified TypeScript toolkit for calling LLM providers (OpenAI, Anthropic, Google, and more) with structured outputs and streaming. Injecting it behind Pipes' [`defineContext()`](/docs/reference/context/) boundary keeps workflow definitions decoupled and testable while giving every model call durable retries and per-step usage telemetry.
 
 ```text
   triage (generateText) ──▶ draftReply (generateText) ──▶ done
@@ -23,25 +21,21 @@ The [Vercel AI SDK](https://ai-sdk.dev/docs/introduction) (`ai`) is a unified Ty
     └─ needsFollowUp === false: done
 ```
 
-Adapted standalone recipe distilled from [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps). The snippets below focus solely on the Vercel AI SDK; in the runnable example package, both the Vercel AI SDK and the [OpenCode SDK](/docs/cookbook/opencode/) are combined across `examples/ai-steps/src/adapters/sdks.ts`, `examples/ai-steps/src/workflows/inbox.ts`, and `examples/ai-steps/src/server.ts`.
+Use this pattern when your workflow calls OpenAI, Anthropic, Google, or other providers through the [Vercel AI SDK](https://ai-sdk.dev/docs/introduction) (`ai`). Putting `generateText()` behind [`defineContext()`](/docs/context/) keeps `ai` imports out of your workflow files and lets you test offline with `MockLanguageModelV4`.
 
-## Goal
-
-- Keep `ai` out of `src/workflows/` by hiding `generateText()` behind a narrow `ModelContext` registered with [`defineContext()`](/docs/reference/context/) and `PipeRegister`.
-- Disable SDK retries (`maxRetries: 0`) so Pipes' [`retryPolicy`](/docs/reference/steps/) owns backoff for transient `429`/`5xx` errors and records every attempt on [`client.listSteps()`](/docs/reference/pipe-client/).
-- Re-wrap `400`/`401`/`403` provider errors and `NoObjectGeneratedError` in [`NonRetriableError`](/docs/reference/errors/) so permanent failures stop immediately.
-- Forward `AbortSignal` into `generateText({ abortSignal })` and record token counts in [`recordMetrics()`](/docs/reference/steps/).
+This recipe is distilled from [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps), which combines the Vercel AI SDK with the [OpenCode SDK](/docs/cookbook/opencode/).
 
 ## Prerequisites
 
-- Node.js 26+ (`"type": "module"`), `@we-are-singular/pipes`, `ai` (`^7.1.0`), and `zod` (`^4.0.0`).
-- Any AI SDK provider package (for example `@ai-sdk/openai` or `@ai-sdk/anthropic`) for live runs, or `MockLanguageModelV4` from `ai/test` for offline tests.
+- Node.js 26+ with `"type": "module"` in `package.json`.
+- `@we-are-singular/pipes`, `ai` (`^7.1.0`), and `zod` (`^4.0.0`).
+- A provider package (such as `@ai-sdk/openai` or `@ai-sdk/anthropic`) for live runs, or `MockLanguageModelV4` from `ai/test` for offline tests.
 
-## Standalone recipe
+## 1. Classify permanent vs. transient AI errors
 
-### 1. Vercel AI SDK adapter & context (`src/adapters/vercel-ai.ts`)
+Re-wrap permanent failures (`NoObjectGeneratedError` and non-retryable `4xx` responses excluding `408` and `429`) in [`NonRetriableError`](/docs/reference/errors/) so Pipes stops immediately instead of wasting retries. Let `408` timeouts, `429` rate limits, `5xx` outages, and errors marked `APICallError.isRetryable` propagate so Pipes' `retryPolicy` backs off and retries them.
 
-```ts title="src/adapters/vercel-ai.ts"
+```ts title="src/adapters/vercel-ai.ts (1/2: error classifier)"
 import { APICallError, generateText, NoObjectGeneratedError, Output, type LanguageModel } from "ai"
 import { defineContext, NonRetriableError, type InferContext, type StepMetrics } from "@we-are-singular/pipes"
 import type { z } from "zod"
@@ -54,7 +48,6 @@ export interface ModelContext {
   ): Promise<{ readonly answer: A; readonly telemetry: StepMetrics }>
 }
 
-/** Re-wrap permanent model/auth failures as NonRetriableError; let transient 429/5xx errors retry via Pipes. */
 function classifyAiError(error: unknown): never {
   if (NoObjectGeneratedError.isInstance(error)) {
     throw new NonRetriableError("Model output did not match the expected schema.", {
@@ -64,8 +57,10 @@ function classifyAiError(error: unknown): never {
   }
   if (
     APICallError.isInstance(error) &&
+    !error.isRetryable &&
     error.statusCode !== undefined &&
     error.statusCode < 500 &&
+    error.statusCode !== 408 &&
     error.statusCode !== 429
   ) {
     throw new NonRetriableError(`Provider rejected request with HTTP ${error.statusCode}.`, {
@@ -75,13 +70,19 @@ function classifyAiError(error: unknown): never {
   }
   throw error
 }
+```
 
+## 2. Build the context adapter with `maxRetries: 0`
+
+Set `maxRetries: 0` on `generateText()` so the Vercel AI SDK does not retry behind Pipes' back. Forward `abortSignal: signal` so [`client.cancel(runId)`](/docs/reference/pipe-client/) and step timeouts abort in-flight HTTP calls, and return token counts in [`StepMetrics`](/docs/reference/steps/#recording-metrics).
+
+```ts title="src/adapters/vercel-ai.ts (2/2: client and context)"
 export function createModelClient(model: LanguageModel): ModelContext {
   return {
     async ask(schema, instruction, signal) {
       const startedAt = performance.now()
       try {
-        // Turn off SDK retries so Pipes owns backoff and records every attempt on `client.listSteps()`.
+        // Disable SDK retries so Pipes owns backoff and records every attempt on `client.listSteps()`.
         const { output, usage } = await generateText({
           model,
           prompt: instruction,
@@ -97,7 +98,8 @@ export function createModelClient(model: LanguageModel): ModelContext {
           },
           spans: [{ name: "ai.generateText", durationMs: Math.round(performance.now() - startedAt) }],
         }
-        return { answer: schema.parse(output), telemetry }
+        // Output.object({ schema }) already validates `output` and throws NoObjectGeneratedError on mismatch.
+        return { answer: output, telemetry }
       } catch (error) {
         classifyAiError(error)
       }
@@ -106,7 +108,7 @@ export function createModelClient(model: LanguageModel): ModelContext {
 }
 
 export function createModelContext(model: LanguageModel) {
-  // Static context object shared across step attempts (each step forwards its own `AbortSignal`).
+  // Static context shared across step attempts; each step passes its own `AbortSignal`.
   return defineContext(createModelClient(model))
 }
 
@@ -117,13 +119,14 @@ declare module "@we-are-singular/pipes" {
 }
 ```
 
-### 2. Workflow & steps with `retryPolicy` and `recordMetrics()` (`src/workflows/support-inbox.ts`)
+## 3. Define schemas and workflow steps
 
-```ts title="src/workflows/support-inbox.ts"
+Separate the immutable entry input (`ReportInput`), linear step outputs (`TriageResult`, `Reply`), and mutable `Report` state.
+
+```ts title="src/workflows/support-inbox.ts (1/2: schemas)"
 import { defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 
-/** Immutable primer `input` submitted for a new report (`triage.input`). */
 export const ReportInput = z.object({
   id: z.string(),
   text: z.string().min(1, "The report is empty."),
@@ -135,16 +138,8 @@ export const Triage = z.object({
   needsFollowUp: z.boolean(),
 })
 
-/** Output of `triage` handed linearly into `draftReply.input`. */
-export const TriageResult = Triage.extend({
-  id: z.string(),
-  text: z.string(),
-})
-
-/** Final workflow output produced by `draftReply` and persisted on `PipeRun.output`. */
-export const Reply = z.object({
-  body: z.string(),
-})
+export const TriageResult = Triage.extend({ id: z.string(), text: z.string() })
+export const Reply = z.object({ body: z.string() })
 
 export const Report = z.object({
   id: z.string().default(""),
@@ -154,16 +149,18 @@ export const Report = z.object({
   reply: z.string().optional(),
   status: z.enum(["received", "triaged", "answered", "closed"]).default("received"),
 })
+```
 
-export type Report = z.infer<typeof Report>
+Attach `retryPolicy` to each LLM step and pass the returned `telemetry` into `recordMetrics()`. Pipes sums `calls`, `inputTokens`, and `outputTokens` across both steps onto `run.metrics.counters`. If `triage` decides no follow-up is needed, [`done()`](/docs/directives/done/) ends the run early and stores `TriageResult` on `run.output`.
 
+```ts title="src/workflows/support-inbox.ts (2/2: workflow)"
 export const supportInboxWorkflow = defineWorkflow({
   id: "support-inbox",
   state: Report,
   maxTransitions: 10,
   steps: ({ step }) => [
     step("triage", {
-      // Transient 429/5xx errors retry on this schedule; 400/401/schema NonRetriableErrors fail immediately.
+      // Transient 429/5xx errors retry here; NonRetriableError fails immediately.
       retryPolicy: { maximumAttempts: 3, initialIntervalMs: 200 },
       input: ReportInput,
       output: TriageResult,
@@ -172,23 +169,12 @@ export const supportInboxWorkflow = defineWorkflow({
         recordMetrics(telemetry)
         return { id: input.id, text: input.text, ...answer }
       },
-      pipe: ({ input, output, next, done }) =>
-        output.needsFollowUp
-          ? next({
-              id: input.id,
-              text: input.text,
-              severity: output.severity,
-              area: output.area,
-              status: "triaged",
-            })
-          : // No follow-up needed: complete immediately and persist `TriageResult` as `run.output`.
-            done({
-              id: input.id,
-              text: input.text,
-              severity: output.severity,
-              area: output.area,
-              status: "closed",
-            }),
+      pipe: ({ input, output, next, done }) => {
+        const base = { id: input.id, text: input.text, severity: output.severity, area: output.area }
+        return output.needsFollowUp
+          ? next({ ...base, status: "triaged" })
+          : done({ ...base, status: "closed" })
+      },
     }),
     step("draftReply", {
       retryPolicy: { maximumAttempts: 3, initialIntervalMs: 200 },
@@ -209,7 +195,9 @@ export const supportInboxWorkflow = defineWorkflow({
 })
 ```
 
-### 3. `PipeServer` wiring over SQLite (`src/server.ts`)
+## 4. Wire `PipeServer`
+
+Inject any AI SDK model (such as `openai("gpt-4.1-mini")` or `anthropic("claude-sonnet-4-5")`) into `createModelContext()` when starting [`PipeServer`](/docs/reference/pipe-server/).
 
 ```ts title="src/server.ts"
 import type { LanguageModel } from "ai"
@@ -233,7 +221,9 @@ export async function startSupportInbox(options: {
 }
 ```
 
-Pass any AI SDK model (for example `openai("gpt-4.1-mini")` or `anthropic("claude-sonnet-4-5")`) with `database: { sqlite: ".pipes/inbox.db" }`. For an offline smoke test using `MockLanguageModelV4`, run [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps):
+## Run the offline smoke test
+
+Run the full [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps) package against `MockLanguageModelV4`:
 
 ```sh
 npm install && npm run build
@@ -241,27 +231,24 @@ cd examples/ai-steps
 npm install && npm run smoke
 ```
 
-## Key takeaways
-
-<Steps>
-1. **Single retry owner (`maxRetries: 0`).** The Vercel AI SDK retries transient HTTP errors internally by default. Passing `maxRetries: 0` hands retry scheduling to Pipes' `retryPolicy` so [`client.listSteps(run.id)`](/docs/reference/pipe-client/) captures every [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) (`infraAttempt: 1` failed, `infraAttempt: 2` succeeded) alongside clean user `input` and `output` payloads.
-2. **Clear permanent vs. transient error boundaries.** Wrapping `400`/`401`/`403` `APICallError`s and `NoObjectGeneratedError` in [`NonRetriableError`](/docs/reference/errors/) fails immediately without burning retry budget, while `429` rate limits and `5xx` outages back off automatically.
-3. **Cancel propagation.** Forwarding the step's `signal` to `generateText({ abortSignal: signal })` aborts in-flight HTTP requests immediately on [`client.cancel(runId)`](/docs/reference/pipe-client/) or step timeout.
-4. **Automatic token rollups and clean `PipeRun.output`.** Calling [`recordMetrics(telemetry)`](/docs/reference/steps/#recording-metrics) sums `calls`, `inputTokens`, and `outputTokens` across `triage` and `draftReply` onto [`run.metrics.counters`](/docs/reference/steps/#recording-metrics), while `draftReply` (or early `done()` on `triage`) persists its validated `output` on `run.output`.
-</Steps>
-
-## Failure and security notes
-
-- **Infrastructure retries vs. semantic retries.** Thrown `429`/`5xx` errors increment `infraAttempt` under `step.retryPolicy`. If a valid structured response still fails a business rule, return [`retry()`](/docs/reference/directives/) from `pipe` to increment `attempt` under `maxAttempts` with a note fed back into the next prompt.
-- **Metrics on failed attempts.** Calling `recordMetrics()` after `ctx.ask()` resolves means failed `503` attempts record `0` tokens. Record partial usage before rethrowing if your provider bills failed completions.
-- **Keep prompt inputs separate from state updates.** Validate every structured output with Zod (`schema.parse(output)` and `step.output`), and apply state mutations strictly inside `pipe` via directive patches.
-
-<Aside type="tip" title="Tracking dollar cost alongside tokens">
-  `generateText()` reports token counts rather than USD cost. To include spend in `run.metrics.counters.costUsd`, multiply `usage.inputTokens` and `usage.outputTokens` by your model's per-token rate inside `createModelClient()` and add `costUsd` to `counters`.
+<Aside type="tip" title="Production guardrails: cost, timeouts, and PII">
+  - **USD cost & token budgets:** Multiply `usage.inputTokens` and `usage.outputTokens` by your model's per-token rate inside `createModelClient()` to roll `costUsd` into `run.metrics.counters`. Pass `maxOutputTokens` to `generateText()` and keep `maxTransitions` and `maxAttempts` bounded.
+  - **Timeouts:** Set per-step `timeoutMs` (or tune `worker.stepTimeoutMs`, default `300_000ms`) so hung provider requests abort cleanly via `abortSignal`.
+  - **PII in durable storage:** Pipes persists `input`, `output`, and `state` in `pipes_runs`, `pipes_step_attempts`, and `pipes_transitions`. Store ticket IDs or redacted text rather than raw customer PII when compliance requires tight retention.
 </Aside>
+
+## What happens when things go wrong
+
+| Failure case | What Pipes does | How to handle it |
+| --- | --- | --- |
+| SDK retries left on (default) | The AI SDK retries silently inside one attempt, hiding failures from `client.listSteps()`. | Always pass `maxRetries: 0` so Pipes owns backoff and records every `infraAttempt`. |
+| Provider returns `408`, `429`, or `5xx` | Pipes retries on `step.retryPolicy` and records each attempt on `client.listSteps(run.id)`. | Tune `maximumAttempts` and `initialIntervalMs` per step. |
+| Provider returns `400`, `401`, `403`, or bad schema | `classifyAiError()` throws `NonRetriableError` and fails the run immediately with zero retries. | Inspect `run.error.code` (`provider_auth_failed`, `provider_bad_request`, or `invalid_model_output`). |
+| Valid structured output fails a business rule | Throwing would trigger an infra retry with the same prompt. | Return [`retry()`](/docs/directives/retry/) from `pipe` to increment `attempt` under `maxAttempts` and pass a note to the next prompt. |
+| Failed attempt still bills tokens | `ctx.ask()` returns `telemetry` only on success, so calling `recordMetrics()` after `await ctx.ask()` misses usage on thrown errors. | Pass `recordMetrics` into `ctx.ask()` (or inspect `NoObjectGeneratedError.isInstance(error) && error.usage` in `catch`) and call `recordMetrics(...)` before rethrowing; Pipes still persists metrics recorded before a throw onto `StepAttemptRecord` and `run.metrics`. |
 
 ## Related docs
 
-- [OpenCode SDK](/docs/cookbook/opencode/) · [Recipe index](/docs/cookbook/) · [Errors & retries](/docs/errors-and-retries/) · [Telemetry & metrics](/docs/deploying/telemetry/)
-- Reference: [Context](/docs/reference/context/) · [Workflows](/docs/reference/workflows/) · [Steps](/docs/reference/steps/) · [Steps — Recording metrics](/docs/reference/steps/#recording-metrics) · [Errors](/docs/reference/errors/) · [PipeServer](/docs/reference/pipe-server/)
+- [OpenCode SDK](/docs/cookbook/opencode/) · [Context and dependencies](/docs/context/) · [Executing work in `run`](/docs/steps/run/) · [Semantic retries (`retry`)](/docs/directives/retry/) · [Errors and retries](/docs/errors-and-retries/) · [Telemetry and metrics](/docs/deploying/telemetry/)
+- Reference: [Context](/docs/reference/context/) · [Steps](/docs/reference/steps/) · [Errors](/docs/reference/errors/) · [PipeServer](/docs/reference/pipe-server/)
 - Example source: [`examples/ai-steps`](https://github.com/we-are-singular/pipes/tree/main/examples/ai-steps)

@@ -5,11 +5,15 @@ description: Reference for PipeApi, PipeApi.open, fail-closed PipeAuth, request 
 
 import RequestGuardFlow from "../../../../components/docs/RequestGuardFlow.astro"
 
-`PipeApi<TWorkflows>` is a stateless Web Standard HTTP handler over a [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/). It runs without a worker loop, making it safe to deploy inside web servers, serverless runtimes, or standalone API pods. For all 12 route definitions and JSON payloads, see [HTTP `/v1` endpoints](/docs/reference/http-endpoints/).
+`PipeApi<TWorkflows>` is a stateless Web Standard HTTP handler built over a [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/). It runs without a worker loop, so you can deploy it in web servers, serverless runtimes, or standalone API pods. For all 12 routes and JSON payloads, see [HTTP `/v1` endpoints](/docs/reference/http-endpoints/).
 
 ## `PipeApi`
 
-Exported from `@we-are-singular/pipes`. Create a `PipeApi` in one of three ways depending on whether you are running a standalone API pod, wrapping an existing client, or attaching HTTP routes to an active `PipeServer`:
+Import `PipeApi` from `@we-are-singular/pipes`. Pick one of three constructors based on your deployment topology:
+
+- Call `PipeApi.open()` for a standalone API pod that opens its own database connection.
+- Call `new PipeApi()` to wrap an existing `PipeClient` for custom wiring or tests.
+- Call `server.api()` to attach HTTP routes to a running `PipeServer` and share its pool and worker readiness.
 
 ```ts
 import { PipeApi } from "@we-are-singular/pipes"
@@ -20,11 +24,11 @@ const api = await PipeApi.open({
   workflows: [orderWorkflow],
   database: process.env.DATABASE_URL!,
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
-  basePath: "/v1",             // default: "/v1"
-  maxBodyBytes: 1_048_576,     // default: 1 MiB
+  basePath: "/v1", // default: "/v1"
+  maxBodyBytes: 1_048_576, // default: 1 MiB
 })
 
-// 2. Wrap an existing PipeClient (for custom wiring or testing)
+// 2. Wrap an existing PipeClient (custom wiring or testing)
 const wrapped = new PipeApi({
   client,
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
@@ -36,7 +40,7 @@ const attached = server.api({
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
 })
 
-// Serve directly over node:http, or call fetch()/request() in-process:
+// Serve directly over node:http, or invoke in-process via request()
 await api.listen({ host: "127.0.0.1", port: 3000 }) // defaults: 127.0.0.1:3000 (port 0 = ephemeral)
 api.address // { host: "127.0.0.1", port: 3000, url: "http://127.0.0.1:3000/v1" }
 
@@ -48,44 +52,44 @@ await api.close()
 
 | Member | Description |
 | --- | --- |
-| `new PipeApi(deps)` | Wraps an existing [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) (does not close it on `api.close()`). Fail-closed: throws [`PipeError`](/docs/reference/errors/#pipeerror) (`invalid_config`) if neither `auth` nor `allowUnauthenticated: true` is set, if both are set, or if `maxBodyBytes` is not a positive integer. |
-| `PipeApi.open(options)` | Validates `auth` and `maxBodyBytes`, opens an owned `PipeClient<TWorkflows>` over [`options.database`](/docs/reference/pipe-server/#databaseconfig) (no worker started), and configures `GET /ready` to ping the database (`{ worker: null }`). Call `api.close()` on shutdown. |
-| `client` | Read-only typed [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) delegated to by all `/v1` routes. |
-| `fetch(request)` | Handles a Web Standard `Request` and returns a `Response`. Catches all thrown errors and formats them into `{ error: { code, message, details? } }`. |
-| `request(input, init?)` | In-process request helper resolving relative paths against `http://pipes.local` through the full middleware and auth pipeline. |
-| `listen(options?)` | Binds a `node:http` server using [`toNodeHandler(this)`](#we-are-singularpipeshttpnode). Defaults to `127.0.0.1:3000`. Throws `invalid_config` if already listening, or `http_listen_failed` if binding fails. |
-| `close()` | Idempotent shutdown: stops accepting connections, closes idle keep-alive sockets, drains in-flight requests, and closes any database connection opened by `PipeApi.open()`. |
-| `address` | `{ host, port, url }` while listening (`http://<host>:<port><basePath>`, IPv6 bracketed automatically), or `null` before `listen()` and after `close()`. |
+| `new PipeApi(deps)` | Wraps an existing [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/). `api.close()` does not close that client. Throws [`PipeError`](/docs/reference/errors/#pipeerror) (`invalid_config`) if auth config is missing or conflicting, or if `maxBodyBytes` is not a positive integer. |
+| `PipeApi.open(options)` | Validates `auth` and `maxBodyBytes`, then opens an owned `PipeClient<TWorkflows>` over [`options.database`](/docs/reference/pipe-server/#databaseconfig) without starting a worker. Configures `GET /ready` to ping the database and return `{ worker: null }`. Call `api.close()` on shutdown. |
+| `client` | Read-only typed [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) backing all `/v1` routes. |
+| `fetch(request)` | Handles a Web Standard `Request` and returns a `Response`. Catches thrown errors and returns `{ error: { code, message, details? } }`. |
+| `request(input, init?)` | Runs an in-process request through the full middleware and auth pipeline. Resolves relative paths against `http://pipes.local`. |
+| `listen(options?)` | Binds a `node:http` server with [`toNodeHandler(this)`](#we-are-singularpipeshttpnode) and returns `Promise<this>`. Defaults to `127.0.0.1:3000`. Throws `invalid_config` if already listening, or `http_listen_failed` if binding fails. |
+| `close()` | Idempotent shutdown. Stops accepting connections, closes idle keep-alive sockets, drains in-flight requests, and closes any database connection opened by `PipeApi.open()`. |
+| `address` | Returns `{ host, port, url }` while listening (`http://<host>:<port><basePath>`, with IPv6 addresses bracketed). Returns `null` before `listen()` and after `close()`. |
 
 ### Option interfaces
 
 | Option | Used by | Default | Description |
 | --- | --- | --- | --- |
-| `auth` | All | — | [`BearerAuth` or `VerifyAuth`](#authentication-pipeauth). Required unless `allowUnauthenticated: true`. |
-| `allowUnauthenticated` | All | `false` | Explicitly opt out of auth (for local dev or tests). Cannot be combined with `auth`. |
-| `basePath` | All | `"/v1"` | Path prefix mounted in front of every route. |
-| `maxBodyBytes` | All | `1_048_576` | Largest request body accepted in bytes (1 MiB). |
-| `logger` | All | Pipes default | [`PipeLogger`](/docs/reference/pipe-server/#pipelogger) instance or options. |
-| `client` | `new PipeApi()` | *(required)* | Existing [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) instance. |
-| `ready` | `new PipeApi()` | `() => ({ worker: null })` | Async readiness check returning `{ worker: { running, activeRuns } \| null }`. |
-| `workflows`, `database`, `hooks` | `PipeApi.open()` | Same as [`PipeClient.open`](/docs/reference/pipe-client/#pipeclientopen) | Workflow definitions, database settings, and optional `"workflow:cancel"` hook for standalone API pods. |
-| `host`, `port` | `api.listen()`, `PipeServerOptions.http` | `"127.0.0.1"`, `3000` | Interface and port to bind (`port: 0` picks an ephemeral port). |
+| `auth` | All | None | [`BearerAuth` or `VerifyAuth`](#authentication-pipeauth). Required unless `allowUnauthenticated: true`. |
+| `allowUnauthenticated` | All | `false` | Opts out of authentication for local development or tests. Cannot be combined with `auth`. |
+| `basePath` | All | `"/v1"` | URL prefix mounted in front of every route. |
+| `maxBodyBytes` | All | `1_048_576` | Maximum request body size in bytes (1 MiB). |
+| `logger` | All | Pipes default | [`PipeLogger`](/docs/reference/pipe-server/#pipelogger) instance or logger options. |
+| `client` | `new PipeApi()` | Required | Existing [`PipeClient<TWorkflows>`](/docs/reference/pipe-client/) instance. |
+| `ready` | `new PipeApi()` | `() => ({ worker: null })` | Async readiness check returning `Readiness`: `{ readonly worker: { readonly running: boolean; readonly activeRuns: number } \| null }`. |
+| `workflows`, `database`, `hooks` | `PipeApi.open()` | Same as [`PipeClient.open`](/docs/reference/pipe-client/#pipeclientopen) | Workflow definitions, database config, and optional `"workflow:cancel"` hook for standalone API pods. |
+| `host`, `port` | `api.listen()`, `PipeServerOptions.http` | `"127.0.0.1"`, `3000` | Network interface and port to bind. Pass `port: 0` for an OS-assigned ephemeral port. |
 
 ## Authentication (`PipeAuth`)
 
-Construction is **fail-closed** so an API pod never boots publicly by accident. Supply either `auth` or `allowUnauthenticated: true` — never both.
+`PipeApi` is **fail-closed**. Construction throws `PipeError` (`invalid_config`) unless you pass either `auth` or `allowUnauthenticated: true`. Passing both also throws `invalid_config`.
 
 ```ts
-// 1. Static bearer token (compared via SHA-256 + timingSafeEqual)
+// 1. Static bearer token (SHA-256 + timingSafeEqual)
 auth: {
   type: "bearer",
   token: process.env.PIPES_TOKEN!,
 }
 
-// 2. Custom request verifier (JWT, HMAC, API keys, mTLS, etc.)
+// 2. Custom request verifier (JWT, HMAC, API keys, mTLS)
 auth: {
   async verify(request) {
-    // Always clone before reading the body so route handlers can still read it
+    // Clone before reading the body so route handlers can read it later
     const rawBody = await request.clone().text()
     return verifyHmacSignature(request.headers.get("x-signature"), rawBody)
   },
@@ -95,11 +99,17 @@ auth: {
 allowUnauthenticated: true
 ```
 
-- **`BearerAuth`:** Requires `Authorization: Bearer <token>` (case-insensitive scheme, single token segment). Pipes hashes both values with SHA-256 and compares fixed-length digests via `node:crypto` `timingSafeEqual` so neither token bytes nor length leak through timing. Empty tokens throw `invalid_config`.
-- **`VerifyAuth`:** Calls `await verify(request)` on every protected request. Returning `false` or throwing responds with `401 unauthorized`.
-- **Body-stream caveat (`VerifyAuth`):** Never consume `request.text()` or `request.json()` directly inside `verify(request)`, because route handlers read the stream afterward. Call `await request.clone().text()` when verifying request signatures (for example, HMAC).
+| Auth mode | Behavior | Failure handling |
+| --- | --- | --- |
+| `BearerAuth` | Requires `Authorization: Bearer <token>` (case-insensitive scheme, single token segment). Hashes both values with SHA-256 and compares digests using `node:crypto` `timingSafeEqual` to prevent timing leaks. | Empty `token` throws `invalid_config` at startup. Missing or wrong token returns `401 unauthorized`. |
+| `VerifyAuth` | Calls `await verify(request)` on every protected request. | Returning `false` or throwing returns `401 unauthorized`. |
+| `allowUnauthenticated: true` | Disables auth checks on all routes. | Throws `invalid_config` if combined with `auth`. |
+
+Keep these rules in mind when configuring authentication:
+
+- **Clone the request body in `VerifyAuth`:** Do not call `request.text()` or `request.json()` directly inside `verify(request)`. Route handlers read the body stream afterward, so call `await request.clone().text()` when checking signatures such as HMAC.
 - **`401` header:** Every `401 unauthorized` response includes `WWW-Authenticate: Bearer realm="pipes"`.
-- **Health and readiness exemptions:** Auth runs before route matching and `404` handling. Only exact `GET` and `HEAD` requests to `<basePath>/health` and `<basePath>/ready` (checked against both raw URL pathname and normalized route path) bypass auth.
+- **Probe exemptions:** Auth runs before route matching and `404` handling. Only exact `GET` and `HEAD` requests to `<basePath>/health` and `<basePath>/ready` bypass auth, verified against both the raw URL pathname and the normalized route path.
 
 ## Request guards and envelopes
 
@@ -109,19 +119,21 @@ allowUnauthenticated: true
 
 | Guard / Header | Rule | Error on violation |
 | --- | --- | --- |
-| `Authorization` | Required when `BearerAuth` is configured (except `GET`/`HEAD` `/health` and `/ready`). | [`401 unauthorized`](/docs/reference/errors/#http-and-request-guard-errors) (`WWW-Authenticate: Bearer realm="pipes"`) |
-| `Content-Type` | Non-empty request bodies (stream present and `Content-Length !== "0"` or `Transfer-Encoding` set) must declare media type `application/json` (`; charset=utf-8` allowed). Checked **before** buffering. | [`415 unsupported_media_type`](/docs/reference/errors/#http-and-request-guard-errors) |
-| Body size (`maxBodyBytes`) | Request body cannot exceed `maxBodyBytes` (default `1_048_576` bytes / 1 MiB). | [`413 payload_too_large`](/docs/reference/errors/#http-and-request-guard-errors) |
-| `Idempotency-Key` | Optional header on [`POST /workflows/:workflowId/runs`](/docs/reference/http-endpoints/#5-post-workflowsworkflowidruns) and [`POST /runs/:runId/signal`](/docs/reference/http-endpoints/#10-post-runsrunidsignal). When both header and `body.idempotencyKey` are set, **the header overrides the body**. Empty `""` is ignored as `null`. | [`409 idempotency_conflict`](/docs/reference/errors/#client-and-control-plane-errors) on payload mismatch |
+| `Authorization` | Required when `BearerAuth` is set, except on `GET` and `HEAD` requests to `/health` and `/ready`. | [`401 unauthorized`](/docs/reference/errors/#http-and-request-guard-errors) (`WWW-Authenticate: Bearer realm="pipes"`) |
+| `Content-Type` | Non-empty bodies must declare `application/json` (`; charset=utf-8` allowed). A body is non-empty when a stream is present and `Content-Length !== "0"` or `Transfer-Encoding` is set. Checked **before** buffering. | [`415 unsupported_media_type`](/docs/reference/errors/#http-and-request-guard-errors) |
+| Body size (`maxBodyBytes`) | Request body cannot exceed `maxBodyBytes` (default `1_048_576` bytes, 1 MiB). | [`413 payload_too_large`](/docs/reference/errors/#http-and-request-guard-errors) |
+| `Idempotency-Key` | Optional header on [`POST /workflows/:workflowId/runs`](/docs/reference/http-endpoints/#5-post-workflowsworkflowidruns) and [`POST /runs/:runId/signal`](/docs/reference/http-endpoints/#10-post-runsrunidsignal). When both header and `body.idempotencyKey` are set, **the header wins**. Empty `""` in either the header or `body.idempotencyKey` fails with `400 invalid_request` (omit the header or pass `null` in the body instead). | [`400 invalid_request`](/docs/reference/errors/#http-and-request-guard-errors) on `""`; [`409 idempotency_conflict`](/docs/reference/errors/#client-and-control-plane-errors) on payload mismatch |
 
 ### Response envelopes
 
-Every HTTP `/v1` route returns one of four consistent JSON envelopes. [`PipeClient.http()`](/docs/reference/pipe-client/#pipeclienthttp) unwraps these envelopes automatically; direct HTTP callers inspect `res.ok` and read the matching wrapper:
+Every HTTP `/v1` route returns one of four JSON envelopes. [`PipeClient.http()`](/docs/reference/pipe-client/#pipeclienthttp) unwraps them automatically. Direct HTTP callers check `res.ok` and read the matching shape:
 
-- **Single resource (`200` / `201`):** `{ "data": <resource> }` for workflows, runs, and signal receipts.
-- **Paginated collection (`200`):** `{ "data": [<items>], "pagination": { "next": "<cursor>" | null } }` for runs, step attempts, and transition history.
-- **Probes (`200` / `503`):** `{ "status": "ok" }` on `/health`, `{ "status": "ready", "worker": { "running": true, "activeRuns": 2 } | null }` on healthy `/ready`, or `{ "status": "unavailable" }` on `503`.
-- **Errors (`4xx` / `5xx`):** `{ "error": { "code": "<PipeError.code>", "message": "...", "details": { ... } } }` (`details` omitted when absent).
+| Envelope | Status codes | JSON shape |
+| --- | --- | --- |
+| Single resource | `200`, `201` | `{ "data": <resource> }` (workflows, runs, signal receipts) |
+| Paginated collection | `200` | `{ "data": [<items>], "pagination": { "next": "<cursor>" \| null } }` (runs, step attempts, history) |
+| Probes | `200`, `503` | `{ "status": "ok" }` on `/health`; `{ "status": "ready", "worker": { "running": true, "activeRuns": 2 } \| null }` on healthy `/ready`; `{ "status": "unavailable" }` on `503` |
+| Errors | `4xx`, `5xx` | `{ "error": { "code": "<PipeError.code>", "message": "...", "details": { ... } } }` (`details` omitted when absent) |
 
 ```ts
 const res = await fetch("https://pipes.internal/v1/runs/run_01JXYZ", {
@@ -130,7 +142,7 @@ const res = await fetch("https://pipes.internal/v1/runs/run_01JXYZ", {
 const body = await res.json()
 
 if (!res.ok) {
-  // Uniform error envelope across auth, guard, validation, and runtime failures
+  // Auth, request guard, validation, and runtime failures all share this envelope
   throw new Error(`${body.error.code}: ${body.error.message}`)
 }
 
@@ -139,11 +151,11 @@ const run = body.data // unwrapped PipeRun (includes input, output, state, metri
 
 ## HTTP adapter exports
 
-All four framework adapters forward requests into `PipeApi.fetch()` while preserving authentication, `415`/`413`/`400` request guards, and `{ error }` JSON envelopes. See the [Adapters overview](/docs/adapters/) for complete mounting guides.
+All four adapters forward requests into `PipeApi.fetch()`. They preserve authentication, `415`/`413`/`400` request guards, and `{ error }` JSON envelopes. For mounting walkthroughs, see the [Adapters overview](/docs/adapters/).
 
 ### `@we-are-singular/pipes/http/node`
 
-Mount `PipeApi` on Node's built-in `node:http` or `node:https` server with streaming request and response bodies:
+Mount `PipeApi` on Node's built-in `node:http` or `node:https` server with streaming request and response bodies.
 
 ```ts
 import { createServer } from "node:http"
@@ -153,19 +165,24 @@ const httpServer = createServer(toNodeHandler(api))
 httpServer.listen(3000, "127.0.0.1")
 ```
 
-| Export | Usage / Role |
+| Export | Description |
 | --- | --- |
-| `toNodeHandler(api)` | Returns a `node:http` / `node:https` `RequestListener` backed by `api.fetch()`. |
-| `toWebRequest(req)` | Converts a Node `IncomingMessage` to a streaming Web `Request` (`duplex: "half"`). |
-| `answerWith(res, respond)` | Streams a Web `Response` (including `Set-Cookie` headers) to a Node `ServerResponse`. |
+| `toNodeHandler(api)` | Returns a `node:http` or `node:https` `RequestListener` backed by `api.fetch()`. |
+| `toWebRequest(req)` | Converts a Node `IncomingMessage` to a streaming Web `Request` with `duplex: "half"`. |
+| `answerWith(res, respond)` | Streams a Web `Response` (including multi-value `Set-Cookie` headers) to a Node `ServerResponse`. |
 | `requestHead(req)` | Extracts normalized `{ headers, url }` from a Node `IncomingMessage`. |
 | `hasWireBody(req)` | Detects RFC 9112 message body presence on a Node `IncomingMessage`. |
+| `FetchHandler`, `StreamingRequestInit` *(types)* | Minimal `{ fetch(request: Request): Response \| Promise<Response> }` interface and `RequestInit & { readonly duplex: "half" }` helper type. |
 
 Guide: [Node.js HTTP adapter](/docs/adapters/node/).
 
 ### `@we-are-singular/pipes/http/fastify`
 
-Register `PipeApi` as an encapsulated Fastify v5 plugin so Fastify's content-type parser errors (`FST_ERR_CTP_*`) are translated into Pipes JSON error envelopes:
+Register `PipeApi` as an encapsulated Fastify v5 plugin. The plugin translates Fastify content-type parser errors into Pipes JSON error envelopes:
+
+- `FST_ERR_CTP_BODY_TOO_LARGE` → `413 payload_too_large`
+- `FST_ERR_CTP_INVALID_MEDIA_TYPE` → `415 unsupported_media_type`
+- `FST_ERR_CTP_INVALID_CONTENT_LENGTH`, `FST_ERR_CTP_EMPTY_JSON_BODY`, `FST_ERR_CTP_INVALID_JSON_BODY` → `400 invalid_request`
 
 ```ts
 import Fastify from "fastify"
@@ -175,15 +192,16 @@ const app = Fastify()
 await app.register(pipesFastifyPlugin(api, { prefix: "/pipes" }))
 ```
 
-| Export | Usage / Role |
+| Export | Description |
 | --- | --- |
-| `pipesFastifyPlugin(api, options?)` | Encapsulated Fastify v5 plugin using buffer parsing so `PipeApi` enforces JSON guards and maps Fastify parser errors (`FST_ERR_CTP_*`) into Pipes error envelopes. Options: `{ prefix?, bodyLimit? }` (`bodyLimit` defaults to `1_048_576`). |
+| `pipesFastifyPlugin(api, options?)` | Encapsulated Fastify v5 plugin that parses bodies as raw buffers so `PipeApi` enforces JSON guards and maps `FST_ERR_CTP_*` parser errors into Pipes error envelopes. Options: `{ prefix?, bodyLimit? }` (`bodyLimit` defaults to `1_048_576`). |
+| `PipesFastifyPluginOptions` *(type)* | `{ readonly prefix?: string; readonly bodyLimit?: number }`. |
 
 Guide: [Fastify v5 adapter](/docs/adapters/fastify/).
 
 ### `@we-are-singular/pipes/http/express`
 
-Mount `PipeApi` in an Express app and attach `pipesExpressErrorHandler` so upstream `body-parser` errors return Pipes JSON envelopes:
+Mount `PipeApi` in Express and register `pipesExpressErrorHandler` on the same mount prefix so upstream `body-parser` errors return Pipes JSON envelopes without affecting unrelated routes.
 
 ```ts
 import express from "express"
@@ -191,19 +209,20 @@ import { pipesExpressErrorHandler, pipesExpressMiddleware } from "@we-are-singul
 
 const app = express()
 app.use("/pipes", pipesExpressMiddleware(api))
-app.use(pipesExpressErrorHandler)
+app.use("/pipes", pipesExpressErrorHandler)
 ```
 
-| Export | Usage / Role |
+| Export | Description |
 | --- | --- |
-| `pipesExpressMiddleware(api, options?)` | Express middleware that streams unparsed bodies or re-serializes bodies already parsed by `express.json()`, `express.text()`, or `express.raw()`. Options: `{ prefix? }` — set when mounted at root (`app.use(...)`), omit when mounted on a path (`app.use("/pipes", ...)`). |
-| `pipesExpressErrorHandler` | Express error middleware mapping upstream `body-parser` errors (`entity.parse.failed` → `400 invalid_request`, `entity.too.large` → `413 payload_too_large`) into the Pipes JSON error envelope. |
+| `pipesExpressMiddleware(api, options?)` | Streams unparsed bodies or re-serializes bodies already parsed by `express.json()`, `express.text()`, or `express.raw()`. Options: `{ prefix? }`. Set `prefix` when mounted at root (`app.use(...)`); omit it when mounted on a path (`app.use("/pipes", ...)`). |
+| `pipesExpressErrorHandler` | Express error middleware that maps upstream `body-parser` errors (`entity.parse.failed` to `400 invalid_request`, `entity.too.large` to `413 payload_too_large`) into the Pipes JSON error envelope. |
+| `PipesExpressMiddlewareOptions` *(type)* | `{ readonly prefix?: string }`. |
 
 Guide: [Express adapter](/docs/adapters/express/).
 
 ### `@we-are-singular/pipes/http/hono`
 
-Mount `PipeApi` on an existing Hono application without buffering request bodies:
+Mount `PipeApi` on an existing Hono app without buffering request bodies.
 
 ```ts
 import { Hono } from "hono"
@@ -213,9 +232,10 @@ const app = new Hono()
 mountPipeApi(app, api, { prefix: "/pipes" })
 ```
 
-| Export | Usage / Role |
+| Export | Description |
 | --- | --- |
-| `pipesHonoApp(api)` | Wraps `PipeApi` as a Hono sub-app for `app.route("/pipes", pipesHonoApp(api))`, stripping static or parameterized mount prefixes without buffering bodies. |
+| `pipesHonoApp(api)` | Wraps `PipeApi` as a Hono sub-app for `app.route("/pipes", pipesHonoApp(api))`. Strips static or parameterized mount prefixes without buffering bodies. |
 | `mountPipeApi(app, api, options?)` | Mounts `pipesHonoApp(api)` onto `app` at `options.prefix` (default `"/"`) and returns `app`. |
+| `MountPipeApiOptions` *(type)* | `{ readonly prefix?: string }`. |
 
 Guide: [Hono adapter](/docs/adapters/hono/).

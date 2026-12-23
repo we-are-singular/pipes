@@ -1,0 +1,96 @@
+---
+title: goto()
+description: Parameter guide to the goto() directive—jumping forward or backward to named steps, replaying or overriding inputs, and bounding visits with maxVisits.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Use **`goto()`** from [`pipe()`](/docs/steps/pipe/) to jump forward or backward to any named step in the same workflow.
+
+TypeScript verifies literal target step IDs and `{ input }` payloads against the target step's `input` schema at compile time. Dynamic unknown target IDs fail at runtime with `invalid_directive`.
+
+## `goto(stepId, options?)`
+
+### Parameters
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| **`stepId`** | Literal step ID | Required | Target step ID in this workflow. |
+| **`options.input`** | Target step's raw input type | Replays target's last saved input | Explicit input for `stepId`. Omit the `input` property to replay `stepId`'s last recorded input (skips re-validation; fails with `step_input_missing` if the target requires input and has never run). |
+| **`options.patch`** | `StatePatch<TStepState>` | `undefined` | Optional state patch committed before jumping. |
+| **`options.delayMs`** | `number` | `0` | Optional durable sleep in ms (`status = "sleeping"`, 0 worker slots, releases `overlap: "queue"` lock) before executing `stepId`. |
+| **`options.note`** | `string` | `undefined` | Audit note stored on the transition record. |
+
+<Aside type="caution" title="Do not pass { input: undefined } when you want replay">
+  Pipes checks `Object.hasOwn(options, "input")`. Passing `{ input: maybeInput }` where `maybeInput` is `undefined` suppresses replay, sets input to `undefined`, and fails with `step_input_missing` if the target step requires input. Omit the `input` key unless you are supplying a value.
+</Aside>
+
+## Counter and loop-limit behavior
+
+Jumping with `goto("target")`:
+
+- Increments `visit` on `target` and checks it against `target.maxVisits` (default `5`).
+- Resets `attempt = 1` and `infraAttempt = 1`.
+- Counts `1` transition against `workflow.maxTransitions` (default `25`, max `300`).
+
+When `target.maxVisits` is exceeded, Pipes runs **`target`'s** `onExhausted` policy (`"fail"`, `{ waitFor }`, or `{ goto }`). In a backward loop (`build -> canary -> goto("build")`), put `maxVisits` and `onExhausted` on `build` (the loop entry target) so the cap triggers as soon as `canary` jumps back.
+
+Self-jumping with `goto("currentStep")` starts a **new visit** (`visit + 1`, `attempt = 1`). To stay in the same visit and increment `attempt` under `maxAttempts`, use [`retry()`](/docs/directives/retry/) instead.
+
+## Micro-examples
+
+### Backward revision loop (automatic input replay)
+
+Omit `input` to replay `draft`'s original input while appending reviewer feedback to `state`:
+
+```ts
+pipe: ({ output, next, goto }) => {
+  if (!output.ok) {
+    return goto("draft", {
+      note: output.reason,
+      patch: s => {
+        s.notes.push(output.reason)
+      },
+    })
+  }
+  return next({ approved: true })
+}
+```
+
+### Forward branch jump with explicit input
+
+When jumping forward to a step that has never run and declares an `input` schema, pass `{ input }`. TypeScript checks the payload against `manual_review.input`:
+
+```ts
+pipe: ({ output, next, goto }) =>
+  output.riskScore > 80
+    ? goto("manual_review", {
+        input: { orderId: output.orderId, score: output.riskScore },
+        note: "High risk score requires manual review",
+      })
+    : next({ autoApproved: true })
+```
+
+### Delayed jump to a polling step
+
+Use `delayMs` to park cleanly in `"sleeping"` without holding a worker slot before re-entering the target step:
+
+```ts
+pipe: ({ output, next, goto }) =>
+  output.ready
+    ? next({ artifactUrl: output.url })
+    : goto("poll_build", { delayMs: 15_000, note: "Build still running" })
+```
+
+<CardGrid>
+  <LinkCard
+    title="retry()"
+    href="/docs/directives/retry/"
+    description="Re-run the current step within the same visit under maxAttempts."
+  />
+  <LinkCard
+    title="Directives & loops"
+    href="/docs/directives/"
+    description="Configure maxAttempts, maxVisits, maxTransitions, and onExhausted."
+  />
+</CardGrid>

@@ -5,18 +5,20 @@ description: Reference for defineContext, the three context lifecycles, PipeRegi
 
 import { Aside } from "@astrojs/starlight/components"
 
-Application context injects external dependencies — database pools, HTTP clients, SDKs, mailers, or AI providers — into workflow steps without putting non-serializable objects into durable workflow state. All public APIs and types on this page are exported from `@we-are-singular/pipes`.
+Application context injects non-serializable dependencies (database pools, HTTP clients, SDKs, mailers, AI clients) into workflow steps. Keeping those handles out of workflow state preserves JSON replay.
+
+All symbols on this page are exported from `@we-are-singular/pipes`. For a walkthrough, see [Application context](/docs/context/).
 
 ## `defineContext`
 
-Workflow state, inputs, and outputs must survive lossless JSON serialization across durable replays and restarts (see [JSON state rules](/docs/reference/workflows/#json-state-rules)). Keeping clients, sockets, and credentials out of state and injecting them through `defineContext()` preserves deterministic replay while giving every [`defineStep()`](/docs/reference/steps/#definestep) and inline workflow step full TypeScript autocomplete on `ctx`.
+`defineContext(input)` wraps a static object, a per-step factory, or a two-tier memoized closure into a branded `PipeContextDefinition<TAppCtx>`. Pass the definition to [`new PipeServer({ ctx, ... })`](/docs/reference/pipe-server/#pipeserveroptions). Extract its resolved step type with `InferContext<typeof ctx>`.
 
-`defineContext(input)` wraps a static object, a per-step factory, or a two-tier memoized closure into a branded `PipeContextDefinition<TAppCtx>`. Pass it to [`new PipeServer({ ctx, ... })`](/docs/reference/pipe-server/#pipeserveroptions) and extract its inferred type with `InferContext<typeof ctx>`. Calling `defineContext()` with a primitive or `null` throws [`PipeError`](/docs/reference/errors/#pipeerror) (`code: "definition_error"`).
+Calling `defineContext()` with a primitive or `null` throws [`PipeError`](/docs/reference/errors/#pipeerror) with `code: "definition_error"`.
 
 ```ts
 import { type InferContext, defineContext } from "@we-are-singular/pipes"
-import { createMailer } from "./mailer.ts"
 import { openDbPool } from "./db.ts"
+import { createMailer } from "./mailer.ts"
 
 export const ctx = defineContext(async ({ logger }) => {
   const pool = await openDbPool({ logger })
@@ -38,23 +40,25 @@ export const ctx = defineContext(async ({ logger }) => {
 export type AppCtx = InferContext<typeof ctx>
 ```
 
-`defineContext` declares overloads for two-tier closures, async factories, sync factories, and static objects so TypeScript infers `TAppCtx` without widening while rejecting callables, class constructors, and raw promises as static objects. `InferContext<T>` extracts the resolved step context type from a `PipeContextDefinition`, a raw factory/two-tier function, or a static context object.
+`defineContext` provides TypeScript overloads for two-tier closures, async factories, sync factories, and static objects. These overloads infer `TAppCtx` without widening and reject callables, class constructors, and raw promises as static objects.
 
-`PipeServerOptions.ctx` (`PipeServerCtxValue<TAppCtx>`) accepts either a `PipeContextDefinition<TAppCtx>` from `defineContext()` or a raw `PipeContextInput<TAppCtx>`. Wrapping with `defineContext()` keeps one canonical definition shared between `PipeServer`, `createTestServer()`, and [`PipeRegister`](#ambient-typing-with-piperegister).
+- **`InferContext<T>`** extracts the step context type from a `PipeContextDefinition`, a raw factory or two-tier function, or a static object.
+- **`PipeServerOptions.ctx` (`PipeServerCtxValue<TAppCtx>`)** accepts either a `PipeContextDefinition<TAppCtx>` or a raw `PipeContextInput<TAppCtx>`.
+- Wrapping with `defineContext()` gives you one definition to share across `PipeServer`, `createTestServer()`, and [`PipeRegister`](#ambient-typing-with-piperegister).
 
 ## The three context lifecycles
 
-Choose the lifecycle shape that matches how your dependencies initialize and clean up:
+Pick the lifecycle that matches how your dependencies start and shut down:
 
-| Lifecycle shape | Initialization cadence | Access to per-step `PipeCtxInfo` | `[Symbol.asyncDispose]()` timing | Best for |
+| Lifecycle shape | Initialization timing | `PipeCtxInfo` access | `[Symbol.asyncDispose]()` timing | Best for |
 | --- | --- | --- | --- | --- |
-| Static object | Before `PipeServer` starts (caller-constructed) | No | Once on `server.stop()` | Pre-initialized stateless SDKs, config, shared pools managed externally |
-| Per-step factory | Once per step attempt | Yes (`runId`, `stepId`, `signal`, `logger`, etc.) | After every step attempt (`finally`) | Abort-aware sessions, trace-bound clients, per-attempt transactions |
-| Two-tier memoized closure | Outer once per `start()`/`stop()` cycle; inner once per step attempt | Outer: `server.logger` only; inner: full `PipeCtxInfo` | Inner result: per-step `finally`; inner function itself: `server.stop()` | Async pool/client boot + per-step scoped handles |
+| Static object | Before `PipeServer` starts | None | Once on `server.stop()` | Stateless SDKs, config, externally managed pools |
+| Per-step factory | Once per step attempt | Full `PipeCtxInfo` | After every step attempt (`finally`) | Abort-aware sessions, trace-bound clients, per-step transactions |
+| Two-tier memoized closure | Outer once per `start()`/`stop()` cycle; inner once per step attempt | Outer: `server.logger` only; inner: full `PipeCtxInfo` | Inner result: per-step `finally`; inner function: `server.stop()` | Async pool boot plus per-step scoped handles |
 
 ### 1. Static object
 
-Pass a plain object when every dependency is already constructed and safe to share across concurrent runs. Pipes passes the same object reference to every step attempt and never disposes it between steps.
+Pass a plain object when every dependency is ready and safe to share across concurrent runs. Pipes passes the same object reference to every step attempt and does not dispose it between steps.
 
 ```ts
 import { defineContext } from "@we-are-singular/pipes"
@@ -70,7 +74,9 @@ export const ctx = defineContext({
 
 ### 2. Per-step factory
 
-Pass a function `(info: PipeCtxInfo) => TAppCtx | Promise<TAppCtx>` (`PipeCtxFactory<TAppCtx>`) when dependencies need the active step's `AbortSignal`, `runId`, `stepId`, or child `logger`. Pipes invokes the factory before every step attempt (including retries and `waitFor()` wakeups into `pipe()`) and awaits top-level `[Symbol.asyncDispose]()` on the returned object in `finally`.
+Pass a function `(info: PipeCtxInfo) => TAppCtx | Promise<TAppCtx>` (`PipeCtxFactory<TAppCtx>`) when dependencies need the active step's `AbortSignal`, `runId`, `stepId`, or child `logger`.
+
+Pipes calls the factory before every step attempt, including retries and `waitFor()` wakeups into `pipe()`. It awaits top-level `[Symbol.asyncDispose]()` on the returned object inside `finally`.
 
 ```ts
 import { defineContext } from "@we-are-singular/pipes"
@@ -95,8 +101,7 @@ import { type PipeCtxInfo, defineContext } from "@we-are-singular/pipes"
 
 export const ctx = defineContext(async ({ logger }) => {
   // Runs once per PipeServer start/stop cycle under a singleflight lock
-  logger.info("Opening shared downstream client")
-  const client = await DownstreamClient.connect()
+  const client = await DownstreamClient.connect({ logger })
 
   // Returned inner factory runs once per step attempt
   return Object.assign(
@@ -113,15 +118,17 @@ export const ctx = defineContext(async ({ logger }) => {
 })
 ```
 
-How two-tier memoization works at runtime:
+Two-tier runtime behavior:
 
-- **Singleflight concurrency locking:** On the first step attempt after `server.start()`, Pipes probes the factory once under a singleflight promise. If multiple concurrent steps start at the same time, they await the same initialization promise rather than opening duplicate pools or connections.
-- **Per-step inner execution:** Once the outer setup resolves to a function, Pipes caches that inner function and calls it with each step attempt's `PipeCtxInfo`.
-- **`stop()` → `start()` re-initialization:** `PipeServer.stop()` awaits `[Symbol.asyncDispose]()` on the cached inner function (when present) and resets the cache to unprobed. Calling `server.start()` again re-runs outer setup cleanly for the new lifecycle.
+- **Singleflight locking:** On the first step attempt after `server.start()`, Pipes probes the outer function once under a singleflight promise. Concurrent steps await the same promise instead of opening duplicate connections.
+- **Per-step inner calls:** When the outer setup returns a function, Pipes caches it and calls it with each attempt's `PipeCtxInfo`.
+- **Restart re-initialization:** `PipeServer.stop()` awaits `[Symbol.asyncDispose]()` on the cached inner function and resets the cache. Calling `server.start()` again runs outer setup fresh.
 
 ## Ambient typing with `PipeRegister`
 
-Augment the `PipeRegister` interface once in your application to declare project-wide types for application context (`ctx`), workflow metadata (`meta`), and step metadata (`stepMeta`). Every [`defineStep()`](/docs/reference/steps/#definestep), [`defineWorkflow()`](/docs/reference/workflows/#defineworkflow), [`PipeServer`](/docs/reference/pipe-server/), [`PipeClient`](/docs/reference/pipe-client/), and [`createTestServer()`](/docs/reference/testing/) picks up these types automatically without repeating generics.
+Augment `PipeRegister` once in your project to set global types for application context (`ctx`), workflow metadata (`meta`), and step metadata (`stepMeta`).
+
+Every [`defineStep()`](/docs/reference/steps/#definestep), [`defineWorkflow()`](/docs/reference/workflows/#defineworkflow), [`PipeServer`](/docs/reference/pipe-server/), [`PipeClient`](/docs/reference/pipe-client/), and [`createTestServer()`](/docs/reference/testing/) inherits these types without repeating generics.
 
 ```ts
 // src/ctx.ts
@@ -155,26 +162,26 @@ declare module "@we-are-singular/pipes" {
 
 Pipes resolves three public types from `PipeRegister`:
 
-| Type | Property on `PipeRegister` | Default when unaugmented | Where it flows |
+| Type | Property on `PipeRegister` | Default | Where it flows |
 | --- | --- | --- | --- |
 | `RegisteredAppCtx` | `ctx` | `Record<string, never>` | `StepRunContext.ctx`, `StepPipeContext.ctx`, `PipeServerOptions.ctx`, `TestServerOptions.ctx`. |
 | `RegisteredWorkflowMeta` | `meta` *(optional)* | `Readonly<Record<string, unknown>>` | `defineWorkflow({ meta })`, `WorkflowDefinition.meta`, `WorkflowGraph.meta`, `WorkflowInfo.meta`, `WorkflowDetail.meta`, and `PipeClient.http<WorkerServer>().listWorkflows()`. |
 | `RegisteredStepMeta` | `stepMeta` *(optional)* | `Readonly<Record<string, unknown>>` | `defineStep({ meta })`, inline `step(id, { meta })`, and `WorkflowGraphNode.meta`. |
 
-How `PipeRegister` changes compile-time checks:
+Compile-time rules:
 
-- **When `PipeRegister.ctx` is augmented** with a non-empty object type, `new PipeServer({ workflows, ctx, ... })` requires `ctx` at compile time and verifies that its resolved type satisfies every workflow's `TAppCtx`.
-- **When `PipeRegister.ctx` is unaugmented** (`RegisteredAppCtx` defaults to `Record<string, never>`), `ctx` remains optional on `new PipeServer(...)` for context-free workflows.
-- **When `PipeRegister.meta` or `PipeRegister.stepMeta` is augmented**, `meta` remains optional on each workflow or step definition, but whenever supplied it must match the registered shape, and admin UIs reading `WorkflowInfo.meta` or `WorkflowGraphNode.meta` receive the typed metadata directly.
-- **Per-step explicit context override:** If a reusable library step needs a narrow context without relying on global augmentation, pass the second generic to `defineStep<TStepState, CustomCtx>()`. Context-free steps (`Record<string, never>`) can always be combined with typed steps on a server that provides a richer `ctx`.
+- When you augment `PipeRegister.ctx` with a non-empty object type, `new PipeServer({ workflows, ctx, ... })` requires `ctx`. TypeScript verifies that `ctx` satisfies every workflow's `TAppCtx`.
+- When `PipeRegister.ctx` is unaugmented, `ctx` stays optional on `new PipeServer(...)`.
+- When you augment `PipeRegister.meta` or `PipeRegister.stepMeta`, `meta` stays optional on definitions. Supplied values must match the registered type, and `WorkflowInfo.meta` or `WorkflowGraphNode.meta` expose that type directly.
+- For reusable library steps that need a narrow context without global augmentation, pass the second generic to `defineStep<TStepState, CustomCtx>()`. Context-free steps (`Record<string, never>`) work on any server.
 
 <Aside type="caution" title="Monorepos and tsconfig.json include">
-  TypeScript only applies `declare module "@we-are-singular/pipes"` augmentations from files included in the compiling project's `tsconfig.json`. If your workflow files live in a separate package or tsconfig from `src/ctx.ts`, either include the declaration file in `tsconfig.json` `include` or add a type-only import (`import type {} from "../ctx.ts"`) in a shared entry file so `PipeRegister` stays active everywhere.
+  TypeScript only loads `declare module "@we-are-singular/pipes"` from files inside the compiling project's `tsconfig.json`. If workflow files live in a separate package from `src/ctx.ts`, include the declaration file in `tsconfig.json` or add `import type {} from "../ctx.ts"` in a shared entry file.
 </Aside>
 
 ## `PipeCtxInfo`
 
-Factory and two-tier context functions receive a `PipeCtxInfo` object describing the active step attempt (or the server logger during outer two-tier initialization).
+Factory and two-tier functions receive a `PipeCtxInfo` object for the active step attempt (or the server logger during outer two-tier setup).
 
 ```ts
 import { defineContext } from "@we-are-singular/pipes"
@@ -183,35 +190,31 @@ export const ctx = defineContext(({ runId, workflowId, stepId, externalKey, sign
   logger.debug("Creating scoped HTTP client", { externalKey })
   return {
     http: createHttpClient({
-      signal, // automatically cancels in-flight fetch on timeout, cancel, shutdown, or lease loss
-      headers: {
-        "x-run-id": runId,
-        "x-workflow-id": workflowId,
-        "x-step-id": stepId,
-      },
+      signal, // cancels in-flight fetch on timeout, cancel, shutdown, or lease loss
+      headers: { "x-run-id": runId, "x-workflow-id": workflowId, "x-step-id": stepId },
     }),
   }
 })
 ```
 
-| Field | Type | Per-step / inner factory | Outer two-tier setup |
+| Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `runId` | `string` | Active run ID. | Forbidden — throws `PipeError("definition_error")`. |
-| `workflowId` | `string` | Active workflow ID. | Forbidden — throws `PipeError("definition_error")`. |
-| `stepId` | `string` | Active step ID. | Forbidden — throws `PipeError("definition_error")`. |
-| `externalKey` | `string \| null` | Caller-supplied correlation key for the run, or `null`. | Forbidden — throws `PipeError("definition_error")`. |
-| `signal` | `AbortSignal` | Aborted on run cancel, step timeout, graceful shutdown, or lost worker lease. | Forbidden — throws `PipeError("definition_error")`. |
-| `logger` | `LoggerClass` | Step-scoped child logger bound to workflow, step, and run metadata. | Server-level `server.logger`. Safe to read and pass to shared pools. |
+| `runId` | `string` | Active run ID | Per-step and inner factory only. Reading it in outer two-tier setup records the access and throws `PipeError("definition_error")` after the outer function returns a function. |
+| `workflowId` | `string` | Active workflow ID | Per-step and inner factory only. Reading it in outer two-tier setup records the access and throws `PipeError("definition_error")` after the outer function returns a function. |
+| `stepId` | `string` | Active step ID | Per-step and inner factory only. Reading it in outer two-tier setup records the access and throws `PipeError("definition_error")` after the outer function returns a function. |
+| `externalKey` | `string \| null` | `null` when unset | Run correlation key. Reading it in outer two-tier setup records the access and throws `PipeError("definition_error")` after the outer function returns a function. |
+| `signal` | `AbortSignal` | Active attempt signal | Fires on cancel, timeout, shutdown, or lease loss. Reading it in outer two-tier setup records the access and throws `PipeError("definition_error")` after the outer function returns a function. |
+| `logger` | `LoggerClass` | Step or server logger | Step-scoped child logger (`@we-are-singular/logger`) in per-step/inner calls; `server.logger` in outer two-tier setup. |
 
-The first one-time probe invocation passes `server.logger` on `logger` while detecting per-step vs. two-tier mode; use `step.run({ logger })` or `step.pipe({ logger })` when you always need step-bound logs. When typing helper factories for outer-tier setup (for example, `createPool: (info: { logger: PipeCtxInfo["logger"] }) => ...`), reference `PipeCtxInfo["logger"]`.
+The one-time mode probe passes `server.logger` on `logger` while detecting per-step versus two-tier mode. Use `step.run({ logger })` or `step.pipe({ logger })` when you always need step-bound logs. Use `PipeCtxInfo["logger"]` to type helper functions called from outer setup.
 
 ## Disposal with `Symbol.asyncDispose`
 
-Pipes manages resource cleanup using JavaScript's standard `[Symbol.asyncDispose]()` protocol. Disposal failures are caught and logged as warnings so cleanup errors never mask a step outcome or interrupt `server.stop()`.
+Pipes cleans up context resources using JavaScript's `[Symbol.asyncDispose]()` protocol. Pipes catches disposal errors and logs warnings so cleanup failures never hide a step outcome or halt `server.stop()`.
 
-- **Static object:** `[Symbol.asyncDispose]()` is awaited **only on `PipeServer.stop()`**, never after individual step attempts.
-- **Per-step factory and two-tier inner return:** `[Symbol.asyncDispose]()` on the returned context object is awaited in per-step `finally` after every attempt — whether the step returned a directive, threw an error, timed out, or aborted.
-- **Top-level only:** Pipes checks `[Symbol.asyncDispose]` only on the top-level object returned for the step (not recursively on nested properties such as `ctx.db` or `ctx.cache`). When a step context wraps multiple disposable resources, forward disposal from the top-level object:
+- **Static object:** Pipes awaits `[Symbol.asyncDispose]()` once during `PipeServer.stop()`.
+- **Per-step factory and two-tier inner return:** Pipes awaits `[Symbol.asyncDispose]()` in `finally` after every attempt, whether the step succeeded, threw, timed out, or aborted.
+- **Top-level check only:** Pipes checks `[Symbol.asyncDispose]` only on the returned top-level object, not on nested properties like `ctx.db`. Forward disposal explicitly when a step context holds multiple resources:
 
 ```ts
 import { defineContext } from "@we-are-singular/pipes"
@@ -223,7 +226,6 @@ export const ctx = defineContext(async ({ runId, signal }) => {
   return {
     db,
     sandbox,
-    // Forward disposal explicitly so both nested resources release in per-step finally
     async [Symbol.asyncDispose]() {
       await Promise.allSettled([
         db[Symbol.asyncDispose](),
@@ -234,7 +236,7 @@ export const ctx = defineContext(async ({ runId, signal }) => {
 })
 ```
 
-- **Two-tier outer cleanup:** Attach `[Symbol.asyncDispose]()` directly to the returned inner factory function using `Object.assign`. Under strict TypeScript, `Object.assign` preserves the inner factory's call signature and inferred `TAppCtx`, and explicit `defineContext<MyAppCtx>(...)` accepts optional `[Symbol.asyncDispose]()` on returned objects without requiring `[Symbol.asyncDispose]` on `MyAppCtx` itself:
+- **Two-tier outer cleanup:** Attach `[Symbol.asyncDispose]()` to the returned inner function with `Object.assign`. Under strict TypeScript, `Object.assign` preserves the inner call signature and inferred `TAppCtx`. Explicit `defineContext<MyAppCtx>(...)` accepts optional `[Symbol.asyncDispose]()` on returned objects without requiring it on `MyAppCtx`.
 
 ```ts
 import { type PipeCtxInfo, defineContext } from "@we-are-singular/pipes"
@@ -246,13 +248,12 @@ export const ctx = defineContext(async ({ logger }) => {
     ({ runId, signal }: PipeCtxInfo) => ({
       db: pool.forAttempt({ runId, signal }),
       async [Symbol.asyncDispose]() {
-        // Per-step cleanup runs in finally after each step attempt
+        // Runs in finally after each step attempt
       },
     }),
     {
-      // Server-scoped cleanup runs once on server.stop()
       async [Symbol.asyncDispose]() {
-        await pool.end()
+        await pool.end() // Runs once on server.stop()
       },
     }
   )
@@ -263,21 +264,21 @@ export const ctx = defineContext(async ({ logger }) => {
 
 ### Illegal per-step property reads in outer two-tier setup
 
-Because a two-tier outer function runs once and serves many future runs, capturing the first step's `signal`, `runId`, `stepId`, `workflowId`, or `externalKey` in outer scope would leak stale identifiers or an already-aborted `AbortSignal` across unrelated runs.
+A two-tier outer function runs once and serves many future runs. Reading `signal`, `runId`, `stepId`, `workflowId`, or `externalKey` in outer scope would leak stale IDs or an aborted signal across runs.
 
-Pipes guards against this automatically during initialization:
+Pipes prevents this leak during the first probe:
 
-1. While probing a factory function, Pipes tracks reads on `signal`, `runId`, `stepId`, `workflowId`, and `externalKey` while exposing `server.logger` on `logger`.
-2. If the factory returns an object (confirming per-step factory mode), those reads are valid and execution continues normally.
-3. If the factory returns a function (confirming two-tier mode) **and** accessed any per-step property, Pipes disposes the returned function (if it implements `[Symbol.asyncDispose]`), resets the probe state to unprobed, and throws [`PipeError`](/docs/reference/errors/#pipeerror) with `code: "definition_error"`.
-4. Step failure classification treats `PipeError` with `code: "definition_error"` as **non-retriable**, so the run fails immediately without retrying under `step.retryPolicy`.
+1. Pipes tracks reads on `signal`, `runId`, `stepId`, `workflowId`, and `externalKey` while exposing `server.logger`.
+2. If the factory returns a plain object (per-step mode), those reads succeed.
+3. If the factory returns a function (two-tier mode) and read any per-step property, Pipes disposes the returned function, resets probe state, and throws [`PipeError`](/docs/reference/errors/#pipeerror) with `code: "definition_error"`.
+4. Pipes treats `definition_error` as non-retriable and fails the run immediately without using `step.retryPolicy`.
 
 ### Transient `defineContext()` errors and retry classification
 
-Errors thrown inside a per-step factory, a two-tier outer setup, or a two-tier inner factory follow the active step's retry and abort rules rather than crashing the worker loop:
+Errors thrown inside any context factory follow the active step's retry and abort rules instead of crashing the worker:
 
-- **Singleflight rejection is never cached:** If a two-tier outer setup throws a transient error (for example, a temporary connection error), Pipes resets the probe state back to unprobed. Concurrent step attempts waiting on that failed probe retry fresh with their own `PipeCtxInfo`, and later retries can succeed once the downstream dependency recovers.
-- **Step retry policy applies:** A plain `Error` thrown while acquiring `ctx` is classified through the active step's [`retryPolicy`](/docs/reference/steps/#stepretrypolicy). If `infraAttempt < retryPolicy.maximumAttempts`, Pipes schedules an `infra_retry` backoff; otherwise the run fails with `code: "uncaught_error"`.
-- **`NonRetriableError` fails immediately:** Throwing [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) inside a `defineContext()` factory bypasses `step.retryPolicy` and fails the run immediately with the error's `code`.
-- **Aborts and timeouts propagate cleanly:** If the step's `signal` aborts while awaiting an async `defineContext()` factory, Pipes classifies the attempt identically to an abort inside `step.run()` (`shutdown` yields cleanly without consuming retries, `cancel` / `lease_lost` aborts without failing, and `timeout` classifies as `step_timeout` under `step.retryPolicy`).
-- **Partial-resource cleanup:** A throwing factory owns cleaning up any partial resources it already acquired before throwing, because Pipes has no returned context object to dispose.
+- **No failed-probe caching:** If a two-tier outer setup throws a transient error, Pipes resets probe state to unprobed. Waiting attempts retry with their own `PipeCtxInfo` once the dependency recovers.
+- **Step retry policy applies:** A plain `Error` thrown while acquiring `ctx` follows the active step's [`retryPolicy`](/docs/reference/steps/#stepretrypolicy). If `infraAttempt < retryPolicy.maximumAttempts`, Pipes schedules an `infra_retry` backoff. Otherwise, the run fails with `code: "uncaught_error"`.
+- **`NonRetriableError` fails immediately:** Throwing [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) inside a factory skips `step.retryPolicy` and fails the run immediately with the error's `code`.
+- **Aborts and timeouts propagate:** If `signal` aborts while awaiting an async factory, Pipes handles it the same as an abort in `step.run()`. Shutdown yields cleanly without using retries, cancel and lease loss abort without failing, and timeout classifies as `step_timeout`.
+- **Partial cleanup:** A throwing factory must close any partial resources it opened before throwing, because Pipes receives no object to dispose.

@@ -29,7 +29,7 @@ export const siteMeta = {
 export const siteMetadata = siteMeta
 
 /**
- * Authoritative ordering of all 53 documentation slugs across the three sidebar areas
+ * Authoritative ordering of all documentation slugs across the three sidebar areas
  * (Learn -> Adapters -> Reference), used by `/llms.txt` and `/docs/llms.txt`.
  */
 export const sectionOrder = [
@@ -41,10 +41,21 @@ export const sectionOrder = [
   "docs/faq",
   "docs/changelog",
   // Learn — Building workflows
+  "docs/context",
   "docs/workflows",
+  "docs/state-and-patches",
   "docs/steps",
+  "docs/steps/run",
+  "docs/steps/pipe",
   "docs/directives",
+  "docs/directives/next",
+  "docs/directives/done",
+  "docs/directives/goto",
+  "docs/directives/retry",
+  "docs/directives/wait-for",
+  "docs/directives/fail",
   "docs/signals",
+  "docs/scheduling",
   "docs/errors-and-retries",
   "docs/cancellation",
   // Learn — HTTP & clients
@@ -63,6 +74,7 @@ export const sectionOrder = [
   // Learn — Cookbook
   "docs/cookbook",
   "docs/cookbook/webhooks",
+  "docs/cookbook/scheduled-workflows",
   "docs/cookbook/delays-and-timeouts",
   "docs/cookbook/vercel-ai",
   "docs/cookbook/opencode",

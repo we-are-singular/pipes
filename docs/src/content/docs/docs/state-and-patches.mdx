@@ -1,0 +1,160 @@
+---
+title: State & patches
+description: Model durable JSON state with Standard Schema, update frozen state via shallow patches or Immer draft callbacks, and inspect saved state diffs.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Every Pipes run carries one **state** object shared across all steps. Pipes validates state against your schema on trigger and after every update, saves it to SQLite or PostgreSQL, and records a diff of every change.
+
+## Defining a state schema
+
+Pass any [Standard Schema v1](https://standardschema.dev/) object validator (Zod, Valibot, or ArkType) to `defineWorkflow({ state })`:
+
+```ts
+import { z } from "zod"
+
+const TicketState = z.object({
+  ticketId: z.string(),
+  notes: z.array(z.string()).default([]),
+  approved: z.boolean().default(false),
+  reviewerNote: z.string().optional(),
+})
+```
+
+When you call `client.trigger()`, Pipes validates initial `state` (defaulting to `{}` if omitted) before creating the run. Missing required fields fail immediately with HTTP `400` (`state_validation_failed`).
+
+<Aside type="tip" title="Entry input vs. shared state">
+  Put read-only trigger payloads in step 0's `input` schema (saved on `run.input`). Put data that changes across steps in `workflow.state` (saved on `run.state`). Entry `input` does not automatically copy into `state`.
+</Aside>
+
+## State is frozen inside steps
+
+Inside [`run()`](/docs/steps/run/) and [`pipe()`](/docs/steps/pipe/), `state` is typed as `DeepReadonly<TState>` (so TypeScript catches direct writes at compile time) and deeply frozen at runtime via Immer (so runtime mutation throws `TypeError`).
+
+```ts
+// Wrong: fails tsc and throws TypeError at runtime
+run: ({ state }) => {
+  state.notes.push("hello")
+}
+
+// Right: read from `state`, and shallow-copy arrays if returning them in a mutable `output`
+run: ({ state }) => ({
+  existingNotes: [...state.notes],
+})
+```
+
+## Updating state from `pipe()` with patches
+
+All state updates happen through a **`patch`** (`StatePatch<TStepState>`) passed to any [directive](/docs/directives/) returned from `pipe()`. Pipes supports two patch forms.
+
+### 1. Shallow partial object
+
+Pass a plain object with the top-level fields you want to replace. Setting an optional property to `undefined` removes that key.
+
+```ts
+// Replaces `approved` and removes optional `reviewerNote`
+pipe: ({ next }) => next({ approved: true, reviewerNote: undefined })
+```
+
+<Aside type="caution" title="Shallow patches replace nested objects completely">
+  Partial objects are merged one level deep (`Object.assign`). Passing `{ customer: { tier: "vip" } }` replaces the entire `customer` object and drops sibling fields like `customer.email`. Use a draft callback below to update nested properties safely.
+</Aside>
+
+### 2. Draft callback (for nested objects and arrays)
+
+Pass a synchronous function `(s) => { ... }` to mutate nested fields or push onto arrays in place. Pipes runs it on a mutable [Immer](https://immerjs.github.io/immer/) draft and produces a new frozen state snapshot plus a minimal diff.
+
+```ts
+pipe: ({ output, goto }) =>
+  goto("draft", {
+    note: output.reason,
+    patch: s => {
+      s.notes.push(output.reason)
+      s.approved = false
+    },
+  })
+```
+
+<Aside type="caution" title="Two rules for draft callbacks">
+  - **Use curly braces (return `undefined`):** Writing `s => s.notes.push("x")` implicitly returns the new array length (a number), which fails validation. Always write `s => { s.notes.push("x") }`.
+  - **Keep draft callbacks synchronous:** `async` draft functions return a `Promise` and fail with `state_validation_failed`.
+</Aside>
+
+Omitting `patch` (leaving it `undefined`) leaves `state` unchanged and skips re-running `workflow.state` validation.
+
+## Structural state slices for reusable steps
+
+In multi-file workflows, a step only needs to declare the subset of state fields it reads or updates using `defineStep<Slice>()`:
+
+```ts
+import { defineStep } from "@we-are-singular/pipes"
+
+// Composes into any workflow whose state includes `approved: boolean` and `notes: string[]`
+interface ReviewSlice {
+  approved: boolean
+  notes: string[]
+}
+
+const step = defineStep<ReviewSlice>()
+
+export const approveStep = step({
+  id: "approve",
+  pipe: ({ next }) =>
+    next(s => {
+      s.approved = true
+      s.notes.push("Approved")
+    }),
+})
+```
+
+Because draft callbacks mutate fields in place and cannot return a replacement root object, a slice step can never accidentally wipe out unrelated fields on the workflow's state.
+
+## JSON rules (what is allowed and rejected)
+
+Because state persists to SQLite `TEXT` or PostgreSQL `jsonb`, Pipes checks JSON serializability before and after validation on `state`, step `input`/`output`, wait `meta`, `metrics`, and signal payloads.
+
+| Allowed | Rejected |
+| --- | --- |
+| Plain objects (`{}` or `Object.create(null)`), arrays, strings, finite numbers, booleans, `null` | `Date`, `Map`, `Set`, `RegExp`, `Error`, class instances |
+| Optional properties set to `undefined` (stripped cleanly) | `BigInt`, `NaN`, `Infinity`, `-Infinity`, functions, symbol keys |
+| Shared non-circular references | Circular references |
+| Dense arrays | `undefined` array items and sparse holes (`new Array(3)`) |
+
+Store timestamps as ISO-8601 strings (`new Date().toISOString()`) or epoch milliseconds (`Date.now()`).
+
+## Validation and failure codes
+
+| Error code | Cause | What happens |
+| --- | --- | --- |
+| **`state_not_serializable`** | Non-JSON value in state, step patch, `waitFor({ meta })`, or `recordMetrics()` on a succeeded step. (If a step threw after bad metrics, metrics degrades to `{ durationMs }` so the real error is preserved.) | Fails the run immediately (not retried by `retryPolicy`). |
+| **`state_validation_failed`** | Initial state, step patch, `client.retry({ patch })`, async draft callback, or a JSON-serializable [signal patch](/docs/signals/#sending-signals-with-clientsignal) failed `workflow.state`. | Returns HTTP `400` on `trigger()`/`retry()`, or fails the run immediately mid-flight. |
+| **`signal_invalid`** | Non-JSON value in `client.signal()` payload or `patch`. | Rejects immediately in `client.signal()` with HTTP `400` without failing the parked run. |
+| **`step_input_invalid`** / **`step_output_invalid`** | Non-JSON value or schema failure in step `input` / `goto({ input })` / `retry({ input })` or `run()` return value. | Returns HTTP `400` on `trigger()`/`retry()`, or fails the run immediately mid-flight. |
+
+## Inspecting state diffs (`listHistory`)
+
+Every committed transition appends a [`TransitionRecord`](/docs/reference/runs/#transitionrecord) containing **Immer patches** (`{ op: "add" | "replace" | "remove", path: (string | number)[], value? }`):
+
+```ts
+const history = await client.listHistory(run.id)
+for (const entry of history.data) {
+  console.log(entry.seq, entry.fromStep, "->", entry.toStep, entry.patches)
+  // Example Immer patch: [{ op: "add", path: ["notes", 0], value: "Too short" }]
+}
+```
+
+Note that `path` is an array of keys/indices (Immer's native format), not a slash-delimited RFC-6902 JSON Pointer string (`"/notes/0"`).
+
+<CardGrid>
+  <LinkCard
+    title="The pipe() handler"
+    href="/docs/steps/pipe/"
+    description="See every directive and property available when updating state in pipe()."
+  />
+  <LinkCard
+    title="Workflows & state"
+    href="/docs/workflows/"
+    description="Connect steps, validate handoffs, and configure workflow keys and overlap rules."
+  />
+</CardGrid>

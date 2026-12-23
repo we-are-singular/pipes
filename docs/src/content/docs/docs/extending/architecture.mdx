@@ -5,31 +5,33 @@ description: Internal module boundaries, deterministic OpenWorkflow replay, comp
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 
-This page documents Pipes' internal architecture for contributors and engineers evaluating how durability, replay, concurrency, and schema evolution work under the hood.
+Pipes splits workflow execution into two layers: a pure TypeScript state machine (`src/core/`) and a durable runtime (`src/runtime/`) built on [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) and six companion `pipes_*` database tables. This page explains the module boundaries, replay model, concurrency locks, and migration contract for contributors and engineers evaluating the runtime.
 
 ## Module layout and boundaries
 
-Pipes ships as a single ESM TypeScript library split into five modules with strict dependency boundaries:
+Pipes ships as a single ESM TypeScript package divided into five modules with strict dependency boundaries.
 
 | Module | Owns | Boundary invariant |
 | --- | --- | --- |
-| `src/core/` | Context definition (`context.ts` with ambient `PipeRegister`), workflow and step authoring (`workflow.ts`, `step.ts` with strict `run` + optional `pipe` and structural state slices), 6 branded directives (`directives.ts`), Immer + Standard Schema state transitions (`state.ts`), single-attempt execution (`step-runner.ts`), pure deterministic reducer and in-memory `history` reconstruction (`reducer.ts`), domain models (`types.ts`), and errors (`errors.ts`). | **Zero** database, HTTP, [OpenWorkflow](https://github.com/openworkflowdev/openworkflow), or AI/agent SDK imports. |
-| `src/runtime/` | `PipeServer`, `PipeClient`, [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) driver trampoline (`driver/`), backend proxy and budget guards (`engine/`), companion `pipes_*` stores (`stores/`), claim admission (`admission.ts`), `ControlBus`, `AbortRegistry`, logger, and `hookable` lifecycle hooks. | Isolates all I/O, timers, database drivers, and OpenWorkflow details behind `PipeStore` and `RunDriverDependencies`. |
-| `src/http/` | Stateless Web Standard [`PipeApi`](/docs/reference/pipe-api/) (`api.ts`), fail-closed auth (`auth.ts`), JSON/body guards (`request.ts`, `routes.ts`), and framework adapters (`node.ts`, `fastify.ts`, `express.ts`, `hono.ts`). | Depends only on `PipeClient` and `WorkflowDefinition` metadata; never starts a worker or executes step code. |
+| `src/core/` | `defineContext` (`context.ts`), `defineWorkflow` & `defineStep` (`workflow.ts`, `step.ts`), 6 branded directives (`directives.ts`), Immer + Standard Schema state (`state.ts`), step runner (`step-runner.ts`), pure reducer & `history` (`reducer.ts`), types (`types.ts`), and errors (`errors.ts`). | **Zero** database, HTTP, [OpenWorkflow](https://github.com/openworkflowdev/openworkflow), or AI/agent SDK imports. |
+| `src/runtime/` | `PipeServer`, `PipeClient`, driver trampoline (`driver/`), backend proxy & budget guards (`engine/`), `pipes_*` stores (`stores/`), `RunAdmissionController`, `ControlBus`, `AbortRegistry`, logger, and `hookable` hooks. | Isolates all I/O, timers, database drivers, and OpenWorkflow details behind `PipeStore` and `RunDriverDependencies`. |
+| `src/http/` | Stateless [`PipeApi`](/docs/reference/pipe-api/) (`api.ts`), fail-closed auth (`auth.ts`), JSON/body guards (`request.ts`, `routes.ts`), and Node/Hono/Fastify/Express adapters. | Depends only on `PipeClient` and `WorkflowDefinition` metadata. Never starts a worker or runs step code. |
 | `src/client/` | Remote [`PipeClient.http()`](/docs/reference/pipe-client/#pipeclienthttp) (`http-client.ts`). | Implements the full [`PipeClient`](/docs/reference/pipe-client/) interface and [`PipeError`](/docs/reference/errors/) contract over HTTP. |
-| `src/testing/` | Deterministic test helpers (`createTestServer`, signal helpers) exported at `@we-are-singular/pipes/testing`. | Wraps in-memory runtime wiring for fast behavior tests; see [Testing reference](/docs/reference/testing/). |
+| `src/testing/` | Deterministic helpers (`createTestServer`, signal helpers) at `@we-are-singular/pipes/testing`. | Wraps in-memory runtime wiring for fast behavior tests; see [Testing reference](/docs/reference/testing/). |
 
 ### Why `src/core/` stays pure
 
-Keeping `src/core/` free of runtime, database, HTTP, and AI SDK dependencies gives Pipes three structural properties:
+Keeping `src/core/` free of runtime, database, HTTP, and AI SDK dependencies gives Pipes three practical properties:
 
-- **Split-process safety:** Remote web apps and edge callers use [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) with TypeScript `import type`, loading zero workflow, database, or worker dependencies at runtime. Standalone [`PipeApi.open()`](/docs/reference/pipe-api/) and [`PipeClient.open()`](/docs/reference/pipe-client/#pipeclientopen) nodes inspect [`WorkflowDefinition`](/docs/reference/workflows/) metadata (state schemas, step order, signal schemas, `key` + `overlap`, and `toGraph()`) without starting a worker or instantiating [`defineContext()`](/docs/reference/context/) dependencies.
-- **Zero agent-framework coupling:** Core [runs & history records](/docs/reference/runs/) (`PipeRun`) and [step metrics](/docs/reference/steps/#recording-metrics) (`StepMetrics`, `RunMetrics`, `StepSpan`) never hardcode LLM or agent fields. External SDKs enter strictly through `PipeServer`'s [`defineContext()`](/docs/reference/context/) (`ctx`) wiring and release resources deterministically via `[Symbol.asyncDispose]`.
-- **Pure unit testing:** State validation, Immer patch reconciliation, directive resolution, and reducer state transitions execute synchronously or against plain promises with zero database, network, or engine overhead.
+- **Split-process safety:** Remote web apps and edge callers use [`PipeClient.http<WorkerServer>()`](/docs/reference/pipe-client/#pipeclienthttp) with `import type`, loading zero workflow, database, or worker code at runtime. Standalone [`PipeApi.open()`](/docs/reference/pipe-api/) and [`PipeClient.open()`](/docs/reference/pipe-client/#pipeclientopen) nodes read [`WorkflowDefinition`](/docs/reference/workflows/) metadata (state schemas, step order, signal schemas, `key`, `overlap`, and `toGraph()`) without starting a worker or creating [`defineContext()`](/docs/reference/context/) resources.
+- **Zero agent-framework coupling:** Core [runs & history records](/docs/reference/runs/) (`PipeRun`) and [step metrics](/docs/reference/steps/#recording-metrics) (`StepMetrics`, `RunMetrics`, `StepSpan`) never hardcode LLM or agent fields. External SDKs enter through `PipeServer`'s [`defineContext()`](/docs/reference/context/) (`ctx`) option and dispose deterministically via `[Symbol.asyncDispose]`.
+- **Fast pure unit tests:** State validation, Immer patch reconciliation, directive resolution, and reducer transitions run directly against plain values without a database, network, or engine.
 
 ## Deterministic replay and the driver trampoline
 
-[OpenWorkflow](https://github.com/openworkflowdev/openworkflow) replays a workflow function from the beginning whenever a run wakes from a `delayMs` sleep, receives a signal after `waitFor()`, or recovers on another worker after a crash. Pipes separates impure execution from pure state-machine transitions using a trampoline loop in `src/runtime/driver/index.ts`:
+The mental model for replay is simple: **OpenWorkflow replays the workflow function from line 1 every time a run wakes up, and Pipes never reads the database or clock during replay.**
+
+[OpenWorkflow](https://github.com/openworkflowdev/openworkflow) restarts the workflow function after every `delayMs` sleep, after every `waitFor()` signal wakeup, and after a crash recovery on another worker. To make replay deterministic, `createRunDriver` in `src/runtime/driver/index.ts` runs a trampoline loop that rebuilds all state strictly from `(runInput, memoized step outcomes)`:
 
 ```text
 OpenWorkflow replay
@@ -56,20 +58,22 @@ createRunDriver (src/runtime/driver/index.ts)
 
 ### Resolving steps inside `step.run`
 
-Every step cleanly separates doing work (`run`, receiving read-only `state`, validated `input`, `ctx`, and read-only 2-method `history`) from mutating state and routing (`pipe`, owning all `StatePatch` writes and returning one of six branded [control directives](/docs/reference/directives/): `next`, `goto`, `retry`, `waitFor`, `done`, `fail`, with durable zero-slot `delayMs` on `next`/`goto`/`retry` and terminal `fail()`). Workflow composition verifies structural state slices (`TStateOut extends TStepState`), linear `A.output -> B.input` flow, and literal `goto()` targets and inputs at compile time.
+Every step separates side effects from state transitions. `run()` receives frozen `state`, validated `input`, `ctx`, and read-only 2-method `history`. Optional `pipe()` owns every `StatePatch` write and returns one of six branded [control directives](/docs/reference/directives/): `next`, `goto`, `retry`, `waitFor`, `done`, or `fail` (with durable zero-slot `delayMs` on `next`, `goto`, and `retry`). Workflow composition verifies structural state slices (`TStateOut extends TStepState`), linear `A.output -> B.input` flow, and literal `goto()` targets and inputs at compile time.
 
-Branded control directives (`Symbol.for("pipes/directive")`), Immer draft recipes, and Standard Schema validators cannot cross OpenWorkflow's JSON memoization boundary. `executeStepAttempt()` (`src/core/step-runner.ts`) resolves all of them inside the memoized `step.run` callback:
+Branded directive symbols (`Symbol.for("pipes/directive")`), Immer draft recipes, and Standard Schema validators cannot cross OpenWorkflow's JSON memoization boundary. `executeStepAttempt()` (`src/core/step-runner.ts`) resolves all of them inside the memoized `step.run` callback:
 
-1. Validates incoming `input` against `step.input` when declared (failing terminally with non-retriable `step_input_invalid` or `step_input_missing` on bad or absent required input). On a fresh `"run"` phase, executes `step.run(runCtx)` (when defined) and validates its return value against `step.output` when declared; on a `"pipe"` phase (waking from `waitFor()` via signal or `onTimeout: "retry"`), skips `step.run()` and reuses the saved `input` and `output`. Then executes `step.pipe(pipeCtx)` (defaulting to `next()` forwarding `output` to the next step, or completing the run on the last step).
-2. Calls `applyStatePatch()` (`src/core/state.ts`): applies the `StatePatch` (`Partial<TStepState>` or `void`-returning Immer draft mutator so slice steps never replace the root object) via Immer `produceWithPatches`, verifies JSON/JSONB serializability (`assertJsonSerializable`), awaits Standard Schema validation on `workflow.state`, and reconciles Immer patches whenever `.default()` or `.transform()` alters the state so `applyPatches(currentState, patches)` always deep-equals the persisted state.
-3. Strips directive symbols, draft functions, and inline schemas, returning a plain JSON `DurableStepOutcome` with one of five variants:
+1. Validates incoming `input` against `step.input` when declared. Missing or invalid required input fails terminally with non-retriable `step_input_missing` or `step_input_invalid`.
+2. On a `"run"` phase, calls `step.run(runCtx)` (when defined) and validates the return value against `step.output`. On a `"pipe"` phase (waking from `waitFor()` via signal or `onTimeout: "retry"`), skips `step.run()` and reuses the saved `input` and `output`.
+3. Calls `step.pipe(pipeCtx)`. When omitted, `pipe()` defaults to `next()`, forwarding `output` to the next step or completing the run on the last step.
+4. Calls `applyStatePatch()` (`src/core/state.ts`) to apply `StatePatch` (`Partial<TStepState>` or a `void`-returning Immer draft mutator, so slice steps never replace the root object) via `produceWithPatches`. It checks JSON/JSONB serializability (`assertJsonSerializable`) and runs Standard Schema validation on `workflow.state`. When `.default()` or `.transform()` modifies state, it reconciles patches so `applyPatches(currentState, patches)` deep-equals the persisted state.
+5. Strips directive symbols, draft functions, and schemas, returning a plain JSON `DurableStepOutcome` in one of five variants:
    - `{ kind: "directive", phase, directive, input?, output?, state, patches, metrics }`
    - `{ kind: "infra_retry", phase?, input?, output?, delayMs, error, metrics }`
    - `{ kind: "shutdown_yield", phase?, input?, metrics }`
    - `{ kind: "aborted", phase?, input?, reason: "cancel" | "lease_lost", metrics }`
    - `{ kind: "failed", phase?, input?, output?, error, metrics }`
 
-On the first execution of a step key, `durable()` (`src/runtime/driver/lifecycle.ts`) executes the body, passes the outcome to the pure reducer (`src/core/reducer.ts`), commits the transition to the companion store, emits [lifecycle hooks](/docs/reference/hooks/), and returns the plain JSON event to OpenWorkflow for memoization. On every later replay, OpenWorkflow returns the memoized JSON event directly without re-running user code, store writes, or hooks; the driver feeds the event back into the pure reducer to reconstruct `WorkflowMachineState`, the 2-method `history` ledger (`history.last`, `history.all`), active step `input`, parked step `output`, and final `run.output`.
+On the first run of a step key, `durable()` (`src/runtime/driver/lifecycle.ts`) executes the callback and feeds the outcome into the pure reducer (`src/core/reducer.ts`). It then commits the transition to the companion store, emits [lifecycle hooks](/docs/reference/hooks/), and returns the plain JSON event to OpenWorkflow. On later replays, OpenWorkflow returns that memoized JSON event without re-running user code, store writes, or hooks. The driver passes the event back to the reducer to rebuild `WorkflowMachineState`, `history` (`history.last`, `history.all`), active step `input`, parked step `output`, and final `run.output`.
 
 ### Deterministic keys and crash adoption
 
@@ -79,83 +83,98 @@ Every memoized action encodes all loop dimensions into its OpenWorkflow step nam
 - **Signal wait:** `wait:<encodeURIComponent(stepId)>:v<visit>:w<waitEpoch>` (with `:poll` and `:resolve` sub-steps)
 - **Sleep / backoff / shutdown yield:** `sleep:<reason>:<encodeURIComponent(stepId)>:v<visit>:a<attempt>:i<infraAttempt>:e<execEpoch>`
 
-If a worker crashes *after* committing a step outcome to `pipes_step_attempts` but *before* OpenWorkflow finishes memoizing that `step.run` result, the next worker queries `store.getStepOutcome(runId, stepKey)` inside `executeStep()` (`src/runtime/driver/step-execution.ts`). When it finds an already-finished attempt (`status !== "running"` with non-null `outcome`), it adopts the persisted internal `DurableStepOutcome` and skips re-executing user code—while keeping the public `StepAttemptRecord.output` column strictly limited to clean user JSON output from `step.run()`.
+A worker can crash *after* committing a step outcome to `pipes_step_attempts` and *before* OpenWorkflow finishes memoizing that `step.run` result. To avoid running user code twice, `executeStep()` (`src/runtime/driver/step-execution.ts`) calls `store.getStepOutcome(runId, stepKey)` first. If it finds a finished row (`status !== "running"` with a non-null `outcome`), it adopts the saved internal `DurableStepOutcome` and skips re-execution. Meanwhile, `StepAttemptRecord.output` stays limited to clean user JSON from `step.run()`.
 
 ### OpenWorkflow boundaries and retry ownership
 
 <Aside type="caution" title="Invariants at the OpenWorkflow boundary">
-  - **Always pass `retryPolicy: { maximumAttempts: 1 }`:** Defined as `SINGLE_ATTEMPT_POLICY` in `src/runtime/engine/budget.ts` and applied to every OpenWorkflow workflow definition and every `step.run`. Pipes owns retry policies, exponential backoff (`computeRetryBackoffMs`), [`NonRetriableError`](/docs/reference/errors/) classification, and abort handling (`cancel`, `timeout`, `shutdown`, `lease_lost`). User errors are caught inside `executeStepAttempt()` and folded into `DurableStepOutcome` instead of escaping to OpenWorkflow.
-  - **Never wrap `step.sleep` or `step.waitForSignal` in outer `try/catch`:** OpenWorkflow parks a workflow run by throwing a private unwind error from `step.sleep` and `step.waitForSignal`. Swallowing that error breaks parking and corrupts replay.
-  - **Enforce the engine step budget at startup:** OpenWorkflow caps a single run at `ENGINE_STEP_LIMIT = 1000` step attempts. `assertTransitionBudget()` reserves `100` attempts of headroom and budgets `3` attempts per transition (poll + wait + resolve), capping `maxTransitions` at `300` during [`PipeServer`](/docs/reference/pipe-server/) construction so misconfigured workflows fail fast instead of dying mid-run.
+  - **Always pass `retryPolicy: { maximumAttempts: 1 }`:** `SINGLE_ATTEMPT_POLICY` (`src/runtime/engine/budget.ts`) applies to every OpenWorkflow workflow definition and every `step.run`. Pipes owns retries, exponential backoff (`computeRetryBackoffMs`), [`NonRetriableError`](/docs/reference/errors/) classification, and abort handling (`cancel`, `timeout`, `shutdown`, `lease_lost`). `executeStepAttempt()` catches user errors and folds them into `DurableStepOutcome` so they never escape to OpenWorkflow.
+  - **Never wrap `step.sleep` or `step.waitForSignal` in outer `try/catch`:** OpenWorkflow parks a run by throwing a private unwind error from `step.sleep` and `step.waitForSignal`. Catching that error breaks parking and corrupts replay.
+  - **Enforce the engine step budget at startup:** OpenWorkflow caps each run at `ENGINE_STEP_LIMIT = 1000` step attempts. `assertTransitionBudget()` reserves `100` attempts of headroom and budgets `3` attempts per transition (poll + wait + resolve). This caps `maxTransitions` at `300` during [`PipeServer`](/docs/reference/pipe-server/) construction so misconfigured workflows fail at startup instead of mid-run.
 </Aside>
 
-Because OpenWorkflow does not expose claim admission or heartbeat callbacks directly on `Worker`, `PipeServer` wraps the engine backend in a transparent `Proxy` via `guardBackend()` (`src/runtime/engine/guard.ts`) paired with `RunAdmissionController` (`src/runtime/admission.ts`):
+OpenWorkflow's `Worker` does not expose claim admission or heartbeat callbacks directly. `PipeServer` wraps the engine backend in a transparent `Proxy` via `guardBackend()` (`src/runtime/engine/guard.ts`) paired with `RunAdmissionController` (`src/runtime/admission.ts`):
 
-- **`claimWorkflowRun`:** Verifies the `pipes_runs` projection exists and is non-terminal (cleaning up orphaned or already-terminal engine runs), then acquires the entity lease lock when the workflow uses `overlap: "queue"` with a non-null key. If the entity is busy, the proxy releases the claim back to OpenWorkflow via `sleepWorkflowRun` (`250` ms) so the run never occupies a worker concurrency slot while waiting.
-- **`extendWorkflowRunLease`:** Renews the held entity lock alongside each engine heartbeat. If renewal fails or OpenWorkflow reports the worker no longer owns the run, `RunAdmissionController.loseLease()` aborts the run's `AbortSignal` with internal reason `"lease_lost"`, causing the driver to exit cleanly without writing to `pipes_runs`.
-- **`failWorkflowRun`:** Reconciles engine-originated terminal failures (such as unexpected crashes) onto `pipes_runs` via `store.failRun()` so no run is left stuck in a non-terminal status.
+- **`claimWorkflowRun`:** Verifies that the `pipes_runs` row exists and is non-terminal, cleaning up orphaned or terminal engine runs. For `overlap: "queue"` with a non-null key, it acquires the entity lease lock. If the entity is busy, the proxy releases the claim via `sleepWorkflowRun` (`250` ms) so waiting runs never hold a worker slot.
+- **`extendWorkflowRunLease`:** Renews the entity lock on every engine heartbeat. If renewal fails or OpenWorkflow reports the worker lost ownership, `RunAdmissionController.loseLease()` aborts the run's `AbortSignal` with reason `"lease_lost"`, and the driver exits without writing to `pipes_runs`.
+- **`failWorkflowRun`:** Reconciles engine-level terminal failures onto `pipes_runs` via `store.failRun()` so crashed runs never remain stuck in an active status.
 
 ## Companion `pipes_*` tables, fencing, and concurrency
 
-Alongside [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s own internal queue tables, Pipes maintains six companion tables in the configured schema (default `"pipes"` on PostgreSQL; root tables on SQLite), isolated by `namespace_id` (`src/runtime/stores/schema.ts`):
+Alongside [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s internal queue tables, Pipes maintains six companion tables in the configured schema (default `"pipes"` on PostgreSQL; root tables on SQLite), partitioned by `namespace_id` (`src/runtime/stores/schema.ts`).
 
 | Table | Primary key | Role |
 | --- | --- | --- |
-| `pipes_runs` | `(namespace_id, run_id)` | Queryable projection of each run (`status`, `current_step`, `state`, primer `input`, final `output`, `external_key`, `unique_key`, `schedule_id`, `waiting`, `error`, `metrics`, `step_visits`, `total_transitions`, `transition_seq`, timestamps). Supports idempotent trigger deduplication (`pipes_runs_idempotency_idx`), cron filtering (`pipes_runs_schedule_created_idx`), and per-workflow `overlap: "reject"` enforcement via the partial unique index `pipes_runs_unique_active_key_idx` on `(namespace_id, workflow_id, unique_key) WHERE unique_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')`. |
-| `pipes_step_attempts` | `(namespace_id, run_id, step_key)` | Per-attempt execution ledger storing `status`, `directive`, clean user `input` and `output` (exposed on `StepAttemptRecord` for admin UIs and backoffices), internal `outcome` (serialized `DurableStepOutcome` read only by `getStepOutcome()` during crash adoption), `metrics`, and error fields. Upserts idempotently when recovering from a mid-step crash. |
-| `pipes_transitions` | `(namespace_id, run_id, seq)` | Append-only path and Immer patch ledger powering `client.listHistory()` and `GET /v1/runs/:runId/history`. |
-| `pipes_signal_buffer` | `(namespace_id, id)` | Durable FIFO signal queue (`pending`, `delivered`, `expired`) with partial unique indexes on `(namespace_id, run_id, signal_name, idempotency_key)` and `(namespace_id, run_id, consumed_by)`. |
-| `pipes_entity_locks` | `(namespace_id, entity_key)` | Owner-reentrant lease table (`owner_run_id`, monotonic `fencing_token`, `expires_at`) serializing runs for workflows with `overlap: "queue"`. |
+| `pipes_runs` | `(namespace_id, run_id)` | Queryable run projection (`status`, `current_step`, `state`, `input`, `output`, `external_key`, `unique_key`, `schedule_id`, `stop_after`, `waiting`, `error`, `metrics`, `transition_seq`, timestamps). Backs idempotency (`pipes_runs_idempotency_idx`), cron lookup (`pipes_runs_schedule_created_idx`), and active-key uniqueness (`pipes_runs_unique_active_key_idx`). |
+| `pipes_step_attempts` | `(namespace_id, run_id, step_key)` | Per-attempt ledger storing `status`, `directive`, clean user `input`/`output`, internal crash-adoption `outcome`, `metrics`, and error fields. Upserts idempotently during crash recovery. |
+| `pipes_transitions` | `(namespace_id, run_id, seq)` | Append-only path and Immer patch ledger backing `client.listHistory()` and `GET /v1/runs/:runId/history`. |
+| `pipes_signal_buffer` | `(namespace_id, id)` | Durable FIFO signal queue (`pending`, `delivered`, `expired`) with partial unique indexes for signal idempotency and single-consumer claims (`consumed_by`). |
+| `pipes_entity_locks` | `(namespace_id, entity_key)` | Owner-reentrant lease table (`owner_run_id`, monotonic `fencing_token`, `expires_at`) serializing runs under `overlap: "queue"`. |
 | `pipes_migrations` | `(version)` | Integer version ledger tracking applied entries from `pipesMigrations()`. |
+
+For `overlap: "reject"`, `pipes_runs_unique_active_key_idx` is a partial unique index on `(namespace_id, workflow_id, unique_key)` filtered to `unique_key IS NOT NULL AND status IN ('pending', 'running', 'waiting', 'sleeping')`.
 
 ### Monotonic `transition_seq` fencing
 
-Every state-changing transition increments `transition_seq` strictly monotonically starting from `0` (the `created` transition). Before `commitTransition()` writes to `pipes_transitions`, updates `pipes_runs`, or finalizes `pipes_step_attempts`, the store locks the run row and runs `evaluateFence(run, seq)` (`src/runtime/stores/sql-helpers.ts`):
+Two workers can briefly overlap if a network partition delays a heartbeat or a cancel races with a step finishing. Pipes prevents stale writes with a strictly monotonic `transition_seq` starting at `0` (the `created` transition).
 
-- **`"rejected"`:** Returned if the run is missing, already in a terminal status (`completed`, `failed`, `canceled`), or `run.transition_seq > seq`. The driver abandons execution immediately and suppresses lifecycle hooks so a stale worker or raced cancellation cannot overwrite newer state.
-- **`"duplicate"`:** Returned if `run.transition_seq === seq` (the exact transition was already committed by an earlier incarnation). The driver skips duplicate writes and continues deterministically.
-- **`"ok"` -> `"applied"`:** Appends the `pipes_transitions` row, projects `pipes_runs` with the new `transition_seq`, finalizes the step attempt, and—if the new status is terminal—expires pending signals and deletes the run's entity lock inside the same transaction.
+Before `commitTransition()` modifies `pipes_transitions`, `pipes_runs`, or `pipes_step_attempts`, the store locks the run row and runs `evaluateFence(run, seq)` (`src/runtime/stores/sql-helpers.ts`):
+
+- **`"rejected"`:** The run is missing, already terminal (`completed`, `stopped`, `failed`, or `canceled`), or `run.transition_seq > seq`. The driver exits immediately and suppresses lifecycle hooks so stale workers cannot overwrite newer state.
+- **`"duplicate"`:** `run.transition_seq === seq`, meaning an earlier incarnation already committed this transition. The driver skips duplicate writes and continues deterministically.
+- **`"ok"` -> `"applied"`:** Appends the `pipes_transitions` row, updates `pipes_runs` with the new `transition_seq`, and finalizes the step attempt. When the new status is terminal, it expires pending signals and deletes the run's entity lock in the same transaction.
 
 ### PostgreSQL vs SQLite locking and clocks
 
-Both SQL stores generate their DDL from the same `pipesMigrations()` definition and pass the shared store conformance suite (`tests/integration/store/conformance.ts`), while adapting concurrency primitives to each engine:
+Both SQL stores generate DDL from `pipesMigrations()` and pass the same store conformance suite (`tests/integration/store/conformance.ts`), using engine-specific locking:
 
 - **PostgreSQL (`src/runtime/stores/postgres.ts`):**
   - `commitTransition()` and `cancelRun()` lock the target `pipes_runs` row with `SELECT ... FOR UPDATE`.
-  - `consumeSignal()` takes a transaction-scoped advisory lock per `(namespace, runId, waitKey)` (`pg_advisory_xact_lock`) so two incarnations of the same wait cannot claim different signals, then claims the oldest unexpired pending row atomically with `SELECT ... ORDER BY created_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED` inside an `UPDATE ... RETURNING` CTE.
-  - `acquireRunLock()` and `migrate()` serialize via `pg_advisory_xact_lock` (locking `pipes_runs ... FOR SHARE` before touching `pipes_entity_locks` to match the lock order of `cancelRun()` and `commitTransition()` and avoid deadlocks).
-  - Signal arrival timestamps, expiry checks, and entity lock leases use PostgreSQL's `clock_timestamp()` so clock skew between worker nodes cannot break FIFO ordering or steal leases.
-  - Externally injected `postgres.js` pools are owned by the caller; `PostgresPipeStore.close()` never calls `.end()` on them.
-- **SQLite (`src/runtime/stores/sqlite.ts` & `src/runtime/stores/memory.ts`):**
-  - File databases open via `node:sqlite` with `PRAGMA journal_mode = WAL` and `PRAGMA busy_timeout = 5000` so the companion store can share the file safely with OpenWorkflow's `BackendSqlite` connection.
-  - Every write operation runs inside a `BEGIN IMMEDIATE` transaction (`#transaction()`), acquiring the SQLite writer lock up front so concurrent writers serialize cleanly without mid-transaction lock upgrade failures.
+  - `consumeSignal()` takes a transaction-scoped `pg_advisory_xact_lock` per `(namespace, runId, waitKey)` so two incarnations of the same wait cannot claim different signals. It then claims the oldest unexpired pending row atomically using `SELECT ... ORDER BY created_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED` inside an `UPDATE ... RETURNING` CTE.
+  - `acquireRunLock()` and `migrate()` serialize with `pg_advisory_xact_lock`. `acquireRunLock()` locks `pipes_runs ... FOR SHARE` before touching `pipes_entity_locks` so lock order matches `cancelRun()` and `commitTransition()` and avoids deadlocks.
+  - Signal timestamps, expiry checks, and entity lock leases use PostgreSQL's `clock_timestamp()` so clock skew between worker nodes cannot break FIFO order or steal leases.
+  - `PostgresPipeStore` is internal to `src/runtime/stores/postgres.ts` (not exported from the package root). When an existing `postgres.js` pool is injected internally, `PostgresPipeStore.close()` never calls `.end()` on it; the connection owner closes its own pool.
+- **SQLite (`src/runtime/stores/sqlite.ts` and `src/runtime/stores/memory.ts`):**
+  - File databases open via `node:sqlite` with `PRAGMA journal_mode = WAL` and `PRAGMA busy_timeout = 5000` so the companion store shares the file safely with OpenWorkflow's `BackendSqlite` connection.
+  - Every write runs in a `BEGIN IMMEDIATE` transaction (`#transaction()`), taking the SQLite writer lock up front so concurrent writers serialize without mid-transaction upgrade failures.
   - `sqlite: ":memory:"` pairs OpenWorkflow's in-memory `BackendSqlite(":memory:")` with `MemoryPipeStore`.
 
 ### Cross-node cancellation (`ControlBus` + `AbortRegistry`)
 
-Cancellation is durable first and low-latency second:
+Cancellation is durable first and fast second:
 
 1. [`client.cancel(runId)`](/docs/reference/pipe-client/) commits `status = 'canceled'` to `pipes_runs` (expiring pending signals and releasing entity locks in the same transaction) and cancels the OpenWorkflow run.
-2. After commit, the canceling node publishes `{ type: "cancel", runId }` onto `ControlBus` (`src/runtime/control-bus.ts`).
-3. On PostgreSQL (when `listen !== false`), `PostgresNotifyControlBus` maintains one dedicated `LISTEN` connection per node on a deterministic channel name: `pipes_ctl_<base64url(sha256(schema + "\0" + namespace))>`. The 53-byte fixed width stays safely below PostgreSQL's 63-byte identifier limit, preventing silent channel collisions. Single-node SQLite or PostgreSQL with `listen: false` uses `MemoryControlBus`.
-4. Every subscribed `PipeServer` receives the notification and calls `AbortRegistry.abort(runId, "cancel")` (`src/runtime/abort-registry.ts`), immediately aborting the active step's `AbortSignal` and emitting `workflow:cancel` on the worker node.
-5. Because `LISTEN`/`NOTIFY` does not buffer messages across dropped connections, `PipeServer` also polls durable cancels on `worker.cancelCheckMs` (default `15_000` ms) and sweeps buffered signals every `1_000` ms to recover any missed wake-up from database state.
+2. After commit, the canceling node publishes `{ type: "cancel", runId }` to `ControlBus` (`src/runtime/control-bus.ts`).
+3. On PostgreSQL (when `listen !== false`), `PostgresNotifyControlBus` uses a deterministic channel: `pipes_ctl_<base64url(sha256(schema + "\0" + namespace))>` (fixed 53-byte width, below PostgreSQL's 63-byte identifier limit). `PipeServer` holds one dedicated `LISTEN` connection; both `PipeServer` and `PipeApi.open()` open a lazy `max: 1` `NOTIFY` pool only when publishing a cancel (`PipeApi.open()` holds `0` `LISTEN` connections at boot). Single-node SQLite or PostgreSQL with `listen: false` uses `MemoryControlBus`.
+4. Subscribed `PipeServer` instances receive the notification and call `AbortRegistry.abort(runId, "cancel")` (`src/runtime/abort-registry.ts`). This aborts the active step's `AbortSignal` and emits `workflow:cancel` on the worker node.
+5. Because `LISTEN`/`NOTIFY` does not buffer messages across dropped connections, `PipeServer` also polls durable cancels for its active local run IDs every `worker.cancelCheckMs` (default `15_000` ms) and sweeps buffered signals every `1_000` ms in batches of `100` (`minAgeMs: 500` ms, leaving fresh signals to their sender) to recover missed wakeups from the database.
 
-For deployment tuning and operational queries over these tables, see [Database & migrations](/docs/deploying/database/) and [PipeServer reference](/docs/reference/pipe-server/).
+For deployment tuning and operational SQL queries, see [Database & migrations](/docs/deploying/database/) and [PipeServer reference](/docs/reference/pipe-server/).
 
 ## Migration immutability contract
 
-`pipesMigrations(dialect)` in `src/runtime/stores/schema.ts` returns an ordered array of SQL statement lists where index `n` defines schema version `n + 1` (currently shipped versions `v1`, `v2`, `v3` `003_inputs_outputs_and_outcome`, `v4` `004_workflow_unique_key`, and `v5` `005_run_schedule_id`, which adds `pipes_runs.schedule_id` and `pipes_runs_schedule_created_idx`). Both SQLite and PostgreSQL record only applied integer version numbers in `pipes_migrations` and permanently skip versions already applied.
+`pipesMigrations(dialect)` in `src/runtime/stores/schema.ts` returns an ordered array of SQL statement lists where index `n` defines schema version `n + 1`. Both SQLite and PostgreSQL store only applied integer version numbers in `pipes_migrations` and skip already-applied versions permanently.
+
+Shipped versions `v1`–`v6`:
+
+| Version | Name / Change |
+| --- | --- |
+| `v1` | Initial companion tables (`pipes_runs`, `pipes_step_attempts`, `pipes_transitions`, `pipes_signal_buffer`, `pipes_entity_locks`) and base indexes. |
+| `v2` | Adds `pipes_runs.idempotency_hash`, atomic `pipes_signal_buffer_consumed_by_idx`, and overdue signal expiry index. |
+| `v3` | `003_inputs_outputs_and_outcome`: adds `pipes_runs.input`, `pipes_runs.output`, `pipes_step_attempts.input`, and `pipes_step_attempts.outcome`. |
+| `v4` | `004_workflow_unique_key`: adds `pipes_runs.unique_key` and partial unique index `pipes_runs_unique_active_key_idx`. |
+| `v5` | `005_run_schedule_id`: adds `pipes_runs.schedule_id` and `pipes_runs_schedule_created_idx`. |
+| `v6` | `006_run_stop_after`: adds `pipes_runs.stop_after`. |
 
 <Aside type="danger" title="Never edit shipped migration versions">
-  Editing, reordering, or deleting a shipped entry (`v1`–`v5`) in `pipesMigrations()` silently diverges existing databases from fresh installs. Every shipped version's `JSON.stringify(statements)` SHA-256 digest is locked in `tests/unit/runtime/schema.test.ts` (`LOCKED_SQLITE_MIGRATION_HASHES` and `LOCKED_POSTGRES_MIGRATION_HASHES`). Never update an existing hash to silence a test failure.
+  Editing, reordering, or deleting any shipped entry (`v1`–`v6`) in `pipesMigrations()` silently diverges upgraded databases from fresh installs. Every shipped version's `JSON.stringify(statements)` SHA-256 digest is locked in `tests/unit/runtime/schema.test.ts` (`LOCKED_SQLITE_MIGRATION_HASHES` and `LOCKED_POSTGRES_MIGRATION_HASHES`). Never update an existing hash to silence a test failure.
 </Aside>
 
 To evolve the companion schema:
 
-1. Append a new version array to the end of `pipesMigrations()` in `src/runtime/stores/schema.ts`, making sure every statement works under both `StoreDialect` configurations (`TEXT` for SQLite; `jsonb` / `timestamptz` and quoted `schemaPrefix` for PostgreSQL).
+1. Append a new version array to the end of `pipesMigrations()` in `src/runtime/stores/schema.ts`. Verify every statement works on both `StoreDialect` targets (`TEXT` on SQLite; `jsonb`, `timestamptz`, and quoted `schemaPrefix` on PostgreSQL).
 2. Append the new version's SQLite and PostgreSQL SHA-256 digests to `tests/unit/runtime/schema.test.ts`.
-3. Verify upgrade and fresh-install behavior against both SQLite and live PostgreSQL via the store conformance suite (`tests/integration/store/conformance.ts`).
+3. Verify both upgrade and fresh-install paths against SQLite and live PostgreSQL using `tests/integration/store/conformance.ts`.
 
 ## Where to go next
 

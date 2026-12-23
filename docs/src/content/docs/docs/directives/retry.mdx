@@ -1,0 +1,124 @@
+---
+title: retry()
+description: Parameter guide to the retry() directive—re-running the current step for semantic retries, patching feedback into state, bounding maxAttempts, and escalating via onExhausted.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Use **`retry()`** from [`pipe()`](/docs/steps/pipe/) to re-run the **current** step from the beginning (`run()` and `pipe()`) within the same visit.
+
+Use `retry()` when `run()` succeeded technically, but its output did not meet business or quality checks—for example, an LLM draft missed a required section or an external job is not ready yet.
+
+## `retry(options?)`
+
+### Parameters
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| **`options.input`** | Current step's raw `InferInput` (or `unknown` if no `input` schema) | Current `input` | Optional replacement input for the next attempt. Omit the `input` key to keep the current input. |
+| **`options.patch`** | `StatePatch<TStepState>` | `undefined` | Optional state patch committed before retrying. |
+| **`options.delayMs`** | `number` | `0` | Optional durable sleep in ms (`status = "sleeping"`, 0 worker slots, releases `overlap: "queue"` lock) before retrying. |
+| **`options.note`** | `string` | `undefined` | Audit note stored on the transition record. |
+
+<Aside type="caution" title="Do not pass { input: undefined } when you want to keep current input">
+  Pipes checks `Object.hasOwn(options, "input")`. Passing `{ input: maybeInput }` where `maybeInput` is `undefined` clears the current input and fails with `step_input_missing` if the step requires input. Omit the `input` key unless you are overriding it.
+</Aside>
+
+## Counter and escalation behavior
+
+Returning `retry()`:
+
+- Increments `attempt` up to `step.maxAttempts` (default `3` total attempts, including the initial run).
+- Resets `infraAttempt = 1`.
+- Keeps `visit` unchanged.
+- Counts `1` transition against `workflow.maxTransitions`.
+
+When the next attempt would exceed `step.maxAttempts`, Pipes runs `step.onExhausted` (`"fail"`, `{ waitFor }`, or `{ goto }`).
+
+## Micro-examples
+
+### Semantic retry with feedback patched into state
+
+```ts
+pipe: ({ output, attempt, next, retry }) => {
+  if (!output.includesDisclaimer) {
+    return retry({
+      delayMs: 1_000,
+      note: `Attempt ${attempt} missed legal disclaimer`,
+      patch: s => {
+        s.notes.push("Include standard legal disclaimer")
+      },
+    })
+  }
+  return next({ finalCopy: output.text })
+}
+```
+
+### Bounded retry with human escalation (`onExhausted: { waitFor }`)
+
+When `onExhausted` parks on a signal, always handle that `signalName` in `pipe()` so the human's reply advances the workflow instead of falling back into `retry()`:
+
+```ts
+const draft = step({
+  id: "draft",
+  maxAttempts: 3, // 1 initial attempt + up to 2 semantic retries
+  signals: {
+    specialist_help: z.object({ draft: z.string().min(40) }),
+  },
+  onExhausted: { waitFor: "specialist_help" },
+  run: ({ state, ctx }) => ctx.generateDraft(state),
+  pipe: ({ output, attempt, signalName, signalData, next, retry }) => {
+    // Handle human escalation wakeup directly (`run()` is skipped on wakeup)
+    if (signalName === "specialist_help") {
+      return next({ draft: signalData.draft })
+    }
+    if (output.text.length < 40) {
+      return retry({
+        delayMs: 1_000,
+        note: `Attempt ${attempt} too short`,
+        patch: s => {
+          s.notes.push("Expand with troubleshooting steps")
+        },
+      })
+    }
+    return next({ draft: output.text })
+  },
+})
+```
+
+### Retry with modified input
+
+```ts
+pipe: ({ input, output, next, retry }) => {
+  if (output.truncated) {
+    return retry({
+      input: { ...input, maxTokens: input.maxTokens * 2 },
+      note: "Doubled token budget after truncation",
+    })
+  }
+  return next({ summary: output.text })
+}
+```
+
+## Comparing `retry()`, `step.retryPolicy`, and `goto()`
+
+| Mechanism | When to use it | Counter | Patches state? | Runs `onExhausted`? |
+| --- | --- | --- | --- | --- |
+| **`retry()` directive** | `run()` returned cleanly, but output failed business checks | `attempt` (`maxAttempts`, default `3`) | Yes | Yes |
+| **`step.retryPolicy`** | `run()`, `pipe()`, or `ctx` threw a transient error or timed out | `infraAttempt` (`maximumAttempts`, default `1`) | No | No (fails directly) |
+| **`goto("currentStep")`** | Start a fresh visit to the same step (resets `attempt = 1`) | `visit` (`maxVisits`, default `5`) | Yes | Yes |
+
+Note that if `pipe()` throws on initial entry (right after `run()` executed), `step.retryPolicy` re-runs `run()` too. See [Errors & retries](/docs/errors-and-retries/) for the full breakdown.
+
+<CardGrid>
+  <LinkCard
+    title="waitFor()"
+    href="/docs/directives/wait-for/"
+    description="Pause runs without holding workers until a signal arrives."
+  />
+  <LinkCard
+    title="Errors & retries"
+    href="/docs/errors-and-retries/"
+    description="Compare semantic retries, infrastructure backoff, and domain fail()."
+  />
+</CardGrid>

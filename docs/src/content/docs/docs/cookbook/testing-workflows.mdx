@@ -1,46 +1,38 @@
 ---
 title: Testing with Vitest
-description: Write fast, deterministic Vitest suites for Pipes workflows using @we-are-singular/pipes/testing (createTestServer), covering signals, wait timeouts, goto loops, NonRetriableError, cancellation, pure workflow graph checks, authenticated HTTP control-plane tests, and SQLite restart recovery.
+description: Write deterministic Vitest suites for Pipes workflows using @we-are-singular/pipes/testing (createTestServer), covering goto loops, stopAfter, signals, wait timeouts, NonRetriableError, cancellation, SQLite restart recovery, and authenticated HTTP routes.
 sidebar:
   label: Testing with Vitest
 ---
 
-import { Badge, Steps } from "@astrojs/starlight/components"
+import { Aside, Badge } from "@astrojs/starlight/components"
 
 <div class="cookbook-intro">
-  <p>Test full durable workflow execution in <a href="https://vitest.dev/">Vitest</a> without external databases, live LLM credentials, or hand-rolled sleep loops using <code>@we-are-singular/pipes/testing</code>.</p>
+  <p>Test full durable workflow execution in <a href="https://vitest.dev/">Vitest</a> without external databases, live API keys, or sleep loops using <code>@we-are-singular/pipes/testing</code>.</p>
   <div class="cookbook-intro__badges">
     <Badge text="Vitest" variant="note" />
     <Badge text="SQLite" variant="note" />
   </div>
 </div>
 
-[Vitest](https://vitest.dev/) is a fast ESM-native TypeScript test runner. Pairing it with [`createTestServer()`](/docs/reference/testing/) gives each test an isolated [`PipeServer`](/docs/reference/pipe-server/) on in-memory [SQLite](/docs/adapters/sqlite/) with silent logging, automatic [`PipeHooks`](/docs/reference/hooks/) recording from `server:ready` onward, and deterministic helpers (`runUntilDone`, `runUntilWaiting`, `waitFor`, `waitForEnd`, `waitForHook`, `recordedHooks`).
-
-## Goal
-
-- Verify [`goto()`](/docs/reference/directives/) revision loops (automatically replaying `draft`'s last `input`), early buffered signals, UI-ready `run.input`/`run.output`, and exact hook ordering (including `workflowId` and `externalKey`) with `harness.recordedHooks()` and `harness.waitForHook(..., { after })`.
-- Assert immediate failure on [`NonRetriableError`](/docs/reference/errors/) (zero retries, custom `error.code`).
-- Test race-free mid-step cancellation (`cancel()`), `AbortSignal` delivery, `[Symbol.asyncDispose]` cleanup on fake [`defineContext()`](/docs/reference/context/) resources, and [`retry()`](/docs/reference/pipe-client/) linking (`retriedFromRunId`).
-- Prove restart recovery across `stop()` and reopen on a temporary SQLite file.
-- Cover [`waitFor({ timeoutMs, onTimeout })`](/docs/reference/directives/) timeouts, pure graph checks ([`toGraph()`](/docs/reference/workflows/), `definition_error`), and authenticated HTTP control-plane tests via [`PipeApi.request()`](/docs/reference/pipe-api/) and [`PipeClient.http<typeof server>()`](/docs/reference/pipe-client/#pipeclienthttp).
+Use [`createTestServer()`](/docs/reference/testing/) when you want to test real workflow execution end to end. Each call starts an isolated [`PipeServer`](/docs/reference/pipe-server/) on in-memory SQLite with silent logging, hook recording from `server:ready` onward, and helpers (`runUntilDone`, `runUntilWaiting`, `waitFor`, `waitForEnd`, `waitForHook`, `recordedHooks`).
 
 ## Prerequisites
 
-- Node.js 26+ (`"type": "module"`), `@we-are-singular/pipes` (includes `@we-are-singular/pipes/testing`), `zod` (`^4.0.0`).
-- `vitest` (`^4.0.0` or `^5.0.0`) with explicit imports.
+- Node.js 26+ with `"type": "module"` in `package.json`.
+- `@we-are-singular/pipes`, `zod` (`^4.0.0`), and `vitest` (`^4.0.0` or `^5.0.0`).
 
-## Complete source
+## 1. Build a fake context that tracks disposal and aborts
 
-Save as `tests/article-workflow.test.ts`. It tests a `draft -> review -> publish` workflow through a fake `defineContext()` adapter instead of module mocks.
+Inject a fake [`defineContext()`](/docs/context/) adapter instead of mocking modules. This exercises real schema validation, `AbortSignal` delivery, and `[Symbol.asyncDispose]()` cleanup. Always check `if (signal.aborted)` before attaching an `"abort"` listener so fast cancels never hang.
 
-```ts title="tests/article-workflow.test.ts"
+```ts title="tests/article-workflow.test.ts (1/4: fake context)"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { z } from "zod"
-import { defineContext, defineWorkflow, NonRetriableError, type InferContext } from "@we-are-singular/pipes"
+import { defineContext, defineStep, defineWorkflow, NonRetriableError } from "@we-are-singular/pipes"
 import { createTestServer, type TestPipeServer } from "@we-are-singular/pipes/testing"
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -50,7 +42,6 @@ interface ArticleContext {
   [Symbol.asyncDispose](): Promise<void>
 }
 
-/** Builds a fake per-attempt context factory that tracks open handles and optional slow steps. */
 function createFakeWriter(options: { readonly hangOn?: RegExp } = {}) {
   let openSessions = 0
   let abortedCount = 0
@@ -62,74 +53,43 @@ function createFakeWriter(options: { readonly hangOn?: RegExp } = {}) {
       draftWriter: async (topic, feedback, signal) => {
         if (options.hangOn?.test(topic)) {
           return new Promise<string>((_resolve, reject) => {
-            // Check `signal.aborted` BEFORE attaching a listener: a fast `cancel()` can abort
-            // the signal before `draftWriter` begins executing.
+            // Check `signal.aborted` before adding a listener to avoid cancel races.
             if (signal.aborted) {
               abortedCount += 1
-              reject(signal.reason)
-              return
+              return reject(signal.reason)
             }
-            signal.addEventListener(
-              "abort",
-              () => {
-                abortedCount += 1
-                reject(signal.reason)
-              },
-              { once: true }
-            )
+            signal.addEventListener("abort", () => { abortedCount += 1; reject(signal.reason) }, { once: true })
           })
         }
-        const revision = feedback.length + 1
-        return `Revision ${revision} for "${topic}"`
+        return `Revision ${feedback.length + 1} for "${topic}"`
       },
       [Symbol.asyncDispose]: async () => {
-        if (!closed) {
-          closed = true
-          openSessions -= 1
-        }
+        if (!closed) { closed = true; openSessions -= 1 }
       },
     }
   })
 
   return {
-    get openSessions() {
-      return openSessions
-    },
-    get abortedCount() {
-      return abortedCount
-    },
+    get openSessions() { return openSessions },
+    get abortedCount() { return abortedCount },
     ctx,
   }
 }
+```
 
-declare module "@we-are-singular/pipes" {
-  interface PipeRegister {
-    ctx: InferContext<ReturnType<typeof createFakeWriter>["ctx"]>
-  }
-}
+<Aside type="caution" title="Do not redeclare PipeRegister in test files">
+  If your application already declares `declare module "@we-are-singular/pipes" { interface PipeRegister { ctx: AppCtx } }` in `src/ctx.ts`, adding a second `PipeRegister` declaration with a different `ctx` type in a test file under the same `tsconfig.json` fails with TypeScript `TS2717`. Bind test-only workflows with `defineStep<ArticleState, ArticleContext>()` instead.
+</Aside>
 
-const ArticleInput = z.object({
-  topic: z.string().min(1),
-  reviewTimeoutMs: z.number().int().positive().default(60_000),
-})
+## 2. Define the workflow under test
 
-const DraftOutput = z.object({
-  topic: z.string(),
-  draft: z.string(),
-  reviewTimeoutMs: z.number().int().positive(),
-})
+This workflow uses `defineStep<ArticleState, ArticleContext>()` with the array `steps: [...]` form so it stays isolated from your app's `PipeRegister`. It combines a `NonRetriableError` policy check, two `pipe`-only steps (`review` and `escalate`, omitting `run()`), a `waitFor("approval")` gate with `onTimeout: { goto: "escalate" }`, and a bare [`goto("draft")`](/docs/directives/goto/) revision loop.
 
-const Approval = z.object({
-  reviewer: z.string().min(1),
-  approved: z.boolean(),
-  feedback: z.string().optional(),
-})
-
-const PublishedArticle = z.object({
-  topic: z.string(),
-  draft: z.string(),
-  publishedBy: z.string(),
-})
+```ts title="tests/article-workflow.test.ts (2/4: workflow)"
+const ArticleInput = z.object({ topic: z.string().min(1), reviewTimeoutMs: z.number().int().positive().default(60_000) })
+const DraftOutput = z.object({ topic: z.string(), draft: z.string(), reviewTimeoutMs: z.number().int().positive() })
+const Approval = z.object({ reviewer: z.string().min(1), approved: z.boolean(), feedback: z.string().optional() })
+const PublishedArticle = z.object({ topic: z.string(), draft: z.string(), publishedBy: z.string() })
 
 const Article = z.object({
   topic: z.string().default(""),
@@ -138,65 +98,65 @@ const Article = z.object({
   publishedBy: z.string().optional(),
   status: z.enum(["drafting", "awaiting_review", "published", "timed_out"]).default("drafting"),
 })
+type ArticleState = z.infer<typeof Article>
+
+const step = defineStep<ArticleState, ArticleContext>()
+
+const draft = step({
+  id: "draft",
+  input: ArticleInput,
+  output: DraftOutput,
+  run: async ({ input, state, ctx, signal }) => {
+    if (input.topic.startsWith("forbidden:")) {
+      throw new NonRetriableError("Topic violates editorial policy.", { code: "policy_rejected" })
+    }
+    return { topic: input.topic, draft: await ctx.draftWriter(input.topic, state.feedback, signal), reviewTimeoutMs: input.reviewTimeoutMs }
+  },
+  pipe: ({ output, next }) => next({ topic: output.topic, draft: output.draft, status: "awaiting_review" }),
+})
+
+// `review` is a pipe-only step (no `run()`): declare `signals` on the step for narrowed `signalData`.
+const review = step({
+  id: "review",
+  input: DraftOutput,
+  signals: { approval: Approval },
+  pipe: ({ input, signalName, signalData, waitFor, next, goto }) => {
+    if (signalName !== "approval") return waitFor("approval", { timeoutMs: input.reviewTimeoutMs, onTimeout: { goto: "escalate" } })
+    if (!signalData.approved) {
+      return goto("draft", {
+        note: signalData.feedback ?? "Needs revision",
+        patch: d => { d.status = "drafting"; d.feedback.push(signalData.feedback ?? "Needs revision") },
+      })
+    }
+    return next({ publishedBy: signalData.reviewer })
+  },
+})
+
+const publish = step({
+  id: "publish",
+  output: PublishedArticle,
+  run: ({ state }) => ({ topic: state.topic, draft: state.draft ?? "", publishedBy: state.publishedBy ?? "" }),
+  pipe: ({ done }) => done({ status: "published" }),
+})
+
+const escalate = step({
+  id: "escalate",
+  pipe: ({ done }) => done({ status: "timed_out" }),
+})
 
 const articleWorkflow = defineWorkflow({
   id: "article-review",
   state: Article,
-  signals: { approval: Approval },
   maxTransitions: 12,
-  steps: ({ step }) => [
-    step("draft", {
-      input: ArticleInput,
-      output: DraftOutput,
-      run: async ({ input, state, ctx, signal }) => {
-        if (input.topic.startsWith("forbidden:")) {
-          throw new NonRetriableError("Topic violates editorial policy.", { code: "policy_rejected" })
-        }
-        const draft = await ctx.draftWriter(input.topic, state.feedback, signal)
-        return { topic: input.topic, draft, reviewTimeoutMs: input.reviewTimeoutMs }
-      },
-      pipe: ({ output, next }) =>
-        next({ topic: output.topic, draft: output.draft, status: "awaiting_review" }),
-    }),
-    step("review", {
-      input: DraftOutput,
-      // Pure wait + routing gate with no side effects: omit `run` so `pipe` owns parking and routing.
-      pipe: ({ input, signalName, signalData, waitFor, next, goto }) => {
-        if (signalName !== "approval") {
-          return waitFor("approval", {
-            timeoutMs: input.reviewTimeoutMs,
-            onTimeout: { goto: "escalate" },
-          })
-        }
-        // `signalData` narrows automatically to `Approval` output from `signals.approval`.
-        if (!signalData.approved) {
-          // Bare `goto("draft")` automatically replays `draft`'s last `ArticleInput` from history.
-          return goto("draft", {
-            note: signalData.feedback ?? "Needs revision",
-            patch: draft => {
-              draft.status = "drafting"
-              draft.feedback.push(signalData.feedback ?? "Needs revision")
-            },
-          })
-        }
-        return next({ publishedBy: signalData.reviewer })
-      },
-    }),
-    step("publish", {
-      output: PublishedArticle,
-      run: ({ state }) => ({
-        topic: state.topic,
-        draft: state.draft ?? "",
-        publishedBy: state.publishedBy ?? "",
-      }),
-      pipe: ({ done }) => done({ status: "published" }),
-    }),
-    step("escalate", {
-      pipe: ({ done }) => done({ status: "timed_out" }),
-    }),
-  ],
+  steps: [draft, review, publish, escalate],
 })
+```
 
+## 3. Test `goto()` loops, buffered signals, `stopAfter`, and hooks
+
+Use `runUntilWaiting()` to park a run on `review`, reject the draft to verify the `goto("draft")` loop, and cursor past earlier hook events with `waitForHook("workflow:complete", { after })`. To test a single stage without driving downstream waits, pass `stopAfter: "draft"` so the run ends with `status: "stopped"` right after `draft`.
+
+```ts title="tests/article-workflow.test.ts (3/4: loops, hooks, and stopAfter)"
 describe("article-review workflow", () => {
   let harness: TestPipeServer<ArticleContext, readonly [typeof articleWorkflow]> | null = null
   const tempDirs: string[] = []
@@ -204,321 +164,152 @@ describe("article-review workflow", () => {
   afterEach(async () => {
     await harness?.stop()
     harness = null
-    while (tempDirs.length > 0) {
-      rmSync(tempDirs.pop()!, { recursive: true, force: true })
-    }
+    while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true })
   })
 
-  it("handles a goto revision loop and records ordered lifecycle hooks", async () => {
+  it("handles goto loops, ordered hooks, buffered signals, and stopAfter", async () => {
     const fake = createFakeWriter()
     harness = await createTestServer({ workflows: [articleWorkflow], ctx: fake.ctx })
 
-    const firstPark = await harness.runUntilWaiting("article-review", {
-      input: { topic: "Durable signals" },
-      externalKey: "art-1",
-    })
-    expect(firstPark.currentStep).toBe("review")
+    const firstPark = await harness.runUntilWaiting("article-review", { input: { topic: "Durable signals" }, externalKey: "art-1" })
     expect(firstPark.waiting?.signal).toBe("approval")
 
-    // Reject first draft -> loops back to `draft` via bare goto("draft")
-    await harness.signal(firstPark.id, "approval", {
-      reviewer: "ada",
-      approved: false,
-      feedback: "Add a timeout example.",
-    })
-
-    await harness.waitFor(
-      firstPark.id,
-      candidate => candidate.status === "waiting" && candidate.state.draft === 'Revision 2 for "Durable signals"'
-    )
+    // Reject first draft -> bare goto("draft") replays ArticleInput automatically.
+    await harness.signal(firstPark.id, "approval", { reviewer: "ada", approved: false, feedback: "Add a timeout example." })
+    await harness.waitFor(firstPark.id, r => r.status === "waiting" && r.state.draft === 'Revision 2 for "Durable signals"')
 
     const completedHook = harness.waitForHook("workflow:complete")
     await harness.signal(firstPark.id, "approval", { reviewer: "ada", approved: true })
-
     const done = await harness.waitForEnd(firstPark.id)
-    expect(done).toMatchObject({
-      status: "completed",
-      input: { topic: "Durable signals", reviewTimeoutMs: 60_000 },
-      output: {
-        topic: "Durable signals",
-        draft: 'Revision 2 for "Durable signals"',
-        publishedBy: "ada",
-      },
-      state: {
-        draft: 'Revision 2 for "Durable signals"',
-        feedback: ["Add a timeout example."],
-        publishedBy: "ada",
-        status: "published",
-      },
-    })
-    expect((await completedHook).args[0]).toMatchObject({
-      runId: firstPark.id,
-      workflowId: "article-review",
-      externalKey: "art-1",
-      status: "completed",
-    })
+    expect(done.output).toEqual({ topic: "Durable signals", draft: 'Revision 2 for "Durable signals"', publishedBy: "ada" })
+    expect((await completedHook).args[0]).toMatchObject({ runId: firstPark.id, workflowId: "article-review", externalKey: "art-1" })
 
-    // Each `review` visit fires `step:before` twice: first to park on `waitFor("approval")`,
-    // and a second time when the signal wakes `review.pipe()` with `signalName === "approval"`.
-    expect(harness.recordedHooks("step:before").map(e => `${e.args[0].stepId}:v${e.args[0].visit}`)).toEqual([
-      "draft:v1",
-      "review:v1",
-      "review:v1",
-      "draft:v2",
-      "review:v2",
-      "review:v2",
-      "publish:v1",
-    ])
-    expect(harness.recordedHooks("wait:resolved")).toHaveLength(2)
-
-    // Cursor past the first completion with `after` to await a second run's completion hook
-    const firstDoneIndex = (await completedHook).index
-    const nextCompleted = harness.waitForHook("workflow:complete", { after: firstDoneIndex + 1 })
-    const secondRun = await harness.trigger("article-review", {
-      input: { topic: "Early signal" },
-      externalKey: "art-2",
-    })
-    // Send before `review` parks; Pipes buffers the signal and drains it on park.
+    // Capture the current event cursor before triggering the second run, then send an early buffered signal.
+    const cursor = harness.events.length
+    const nextCompleted = harness.waitForHook("workflow:complete", { after: cursor })
+    const secondRun = await harness.trigger("article-review", { input: { topic: "Early signal" }, externalKey: "art-2" })
     await harness.signal(secondRun.id, "approval", { reviewer: "grace", approved: true })
     expect((await nextCompleted).args[0]).toMatchObject({ runId: secondRun.id, status: "completed" })
+
+    // Test just the `draft` step in isolation using `stopAfter`.
+    const stopped = await harness.runUntilDone("article-review", { input: { topic: "Draft only" }, stopAfter: "draft" })
+    expect(stopped.status).toBe("stopped")
+    expect(stopped.output).toMatchObject({ draft: 'Revision 1 for "Draft only"' })
     expect(fake.openSessions).toBe(0)
   })
+```
 
+## 4. Test errors, cancellation, timeouts, and SQLite restarts
+
+Call `await harness.stop()` after `cancel()` before asserting `abortedCount` and `openSessions` so the aborted step finishes disposing `ctx`. For restart recovery, pass a temporary SQLite file path to `createTestServer({ database })`, stop mid-wait, and reopen the same file. For `waitFor()` timeouts, pass a short real duration (such as `80` ms) instead of fake timers.
+
+```ts title="tests/article-workflow.test.ts (4/4: errors, cancel, restarts, and timeouts)"
   it("fails immediately on NonRetriableError without retrying", async () => {
-    const fake = createFakeWriter()
-    harness = await createTestServer({ workflows: [articleWorkflow], ctx: fake.ctx })
-
-    const failed = await harness.runUntilDone("article-review", {
-      input: { topic: "forbidden: leaked credentials" },
-      externalKey: "art-forbidden",
-    })
-
+    harness = await createTestServer({ workflows: [articleWorkflow], ctx: createFakeWriter().ctx })
+    const failed = await harness.runUntilDone("article-review", { input: { topic: "forbidden: keys" } })
     expect(failed.status).toBe("failed")
     expect(failed.error?.code).toBe("policy_rejected")
     expect(harness.recordedHooks("step:before")).toHaveLength(1)
-    expect(harness.recordedHooks("workflow:fail")).toHaveLength(1)
   })
 
-  it("aborts an in-flight step on cancel, disposes ctx, and allows retry()", async () => {
+  it("aborts an in-flight step on cancel, disposes ctx, and supports retry()", async () => {
     const fake = createFakeWriter({ hangOn: /slow-draft/ })
     harness = await createTestServer({ workflows: [articleWorkflow], ctx: fake.ctx })
 
     const run = await harness.trigger("article-review", { input: { topic: "slow-draft" } })
-    await harness.waitFor(run.id, candidate => candidate.status === "running" && candidate.currentStep === "draft")
+    await harness.waitFor(run.id, r => r.status === "running" && r.currentStep === "draft")
+    expect((await harness.cancel(run.id)).status).toBe("canceled")
 
-    const canceled = await harness.cancel(run.id)
-    expect(canceled.status).toBe("canceled")
-    expect((await harness.waitForEnd(run.id)).status).toBe("canceled")
-
-    // Stopping drains the aborted step so `abortedCount` and `[Symbol.asyncDispose]` have settled.
+    // Drain the aborted step before asserting abort and disposal counts.
     await harness.stop()
     expect(fake.abortedCount).toBe(1)
     expect(fake.openSessions).toBe(0)
 
-    // Restart with a fast writer to demonstrate `retry()` linking a new run
-    const fast = createFakeWriter()
-    harness = await createTestServer({ workflows: [articleWorkflow], ctx: fast.ctx })
+    harness = await createTestServer({ workflows: [articleWorkflow], ctx: createFakeWriter().ctx })
     const initial = await harness.runUntilWaiting("article-review", { input: { topic: "Cancelable" } })
     await harness.cancel(initial.id)
-
     const retried = await harness.retry(initial.id)
-    expect(retried.id).not.toBe(initial.id)
     expect(retried.retriedFromRunId).toBe(initial.id)
-    await harness.waitFor(retried.id, "waiting")
-    await harness.signal(retried.id, "approval", { reviewer: "ada", approved: true })
-    expect((await harness.waitForEnd(retried.id)).status).toBe("completed")
-    expect(fast.openSessions).toBe(0)
   })
 
-  it("persists run state across a stop and restart on a SQLite file", async () => {
+  it("persists state across a SQLite file restart and fires waitFor timeouts", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pipes-test-"))
     tempDirs.push(dir)
     const database = join(dir, "runs.db")
     const fake = createFakeWriter()
 
     harness = await createTestServer({ database, workflows: [articleWorkflow], ctx: fake.ctx })
-    const run = await harness.runUntilWaiting("article-review", { input: { topic: "Restart durability" } })
+    const parked = await harness.runUntilWaiting("article-review", { input: { topic: "Restart" } })
     await harness.stop()
 
-    // Reopen the same SQLite file on a fresh server instance and resume the parked run
+    // Reopen the same file on a fresh server and resume the parked run.
     harness = await createTestServer({ database, workflows: [articleWorkflow], ctx: fake.ctx })
-    await harness.signal(run.id, "approval", { reviewer: "ada", approved: true })
-    const finished = await harness.waitForEnd(run.id)
+    await harness.signal(parked.id, "approval", { reviewer: "ada", approved: true })
+    expect((await harness.waitForEnd(parked.id)).status).toBe("completed")
 
-    expect(finished.status).toBe("completed")
-    expect(finished.state.publishedBy).toBe("ada")
-  })
-
-  it("escalates via onTimeout when a waitFor expires", async () => {
-    const fake = createFakeWriter()
-    harness = await createTestServer({ workflows: [articleWorkflow], ctx: fake.ctx })
-
-    // Use a short real duration rather than fake timers
-    const finished = await harness.runUntilDone("article-review", {
-      input: { topic: "SLA escalation", reviewTimeoutMs: 80 },
-    })
-
-    expect(finished.status).toBe("completed")
-    expect(finished.state.status).toBe("timed_out")
+    // Use a short real timeout instead of `vi.useFakeTimers()`.
+    const timedOut = await harness.runUntilDone("article-review", { input: { topic: "SLA", reviewTimeoutMs: 80 } })
+    expect(timedOut.state.status).toBe("timed_out")
     expect(harness.recordedHooks("wait:timeout")).toHaveLength(1)
   })
 })
 ```
 
-### Pure workflow graph tests and in-memory HTTP tests
+## 5. Test static graphs and authenticated HTTP routes
 
-Test workflow structure with [`defineWorkflow()`](/docs/reference/workflows/) without starting a server, or exercise [`PipeApi`](/docs/reference/pipe-api/) in memory via `api.request()`:
+Test `toGraph()` and `definition_error` without starting a server. For HTTP tests, call `api.request()` in memory (zero TCP sockets) or pass `http: { port: 0, auth }` to `createTestServer()` to drive [`PipeClient.http<typeof harness.server>()`](/docs/reference/pipe-client/#pipeclienthttp) over loopback.
 
-```ts title="tests/workflow-and-api.test.ts"
+```ts title="tests/http-and-graph.test.ts"
 import { describe, expect, it } from "vitest"
 import { z } from "zod"
-import { defineStep, defineWorkflow } from "@we-are-singular/pipes"
+import { defineStep, defineWorkflow, PipeClient, PipeError } from "@we-are-singular/pipes"
 import { createTestServer } from "@we-are-singular/pipes/testing"
 
-describe("workflow graph contracts and in-memory PipeApi", () => {
-  it("inspects toGraph() and rejects invalid workflow definitions without a server", () => {
-    const invoiceWorkflow = defineWorkflow({
-      id: "invoice",
-      state: z.object({ id: z.string() }),
+describe("graph checks and HTTP control plane", () => {
+  it("validates static graphs without a server", () => {
+    const linear = defineWorkflow({
+      id: "linear",
+      state: z.object({ ok: z.boolean().default(false) }),
       steps: ({ step }) => [
-        step("validate", { pipe: ({ next }) => next() }),
-        step("send", { pipe: ({ done }) => done() }),
+        step("first", { pipe: ({ next }) => next() }),
+        step("second", { pipe: ({ done }) => done({ ok: true }) }),
       ],
     })
-
-    expect(invoiceWorkflow.toGraph().steps.map(step => step.id)).toEqual(["validate", "send"])
+    const graph = linear.toGraph()
+    expect(graph.steps.map(s => s.id)).toEqual(["first", "second"])
+    expect(graph.edges).toEqual([{ from: "first", to: "second", kind: "next" }])
 
     const dup = defineStep({ id: "dup", pipe: ({ done }) => done() })
     expect(() =>
-      defineWorkflow({
-        id: "bad-workflow",
-        state: z.object({ id: z.string() }),
-        steps: [dup, dup],
-      })
+      defineWorkflow({ id: "bad", state: z.object({ id: z.string() }), steps: [dup, dup] })
     ).toThrow(expect.objectContaining({ code: "definition_error" }))
   })
 
-  it("exercises PipeApi auth and routes in memory via api.request()", async () => {
-    const workflow = defineWorkflow({
+  it("enforces bearer auth and drives PipeClient.http over an ephemeral port", async () => {
+    const ping = defineWorkflow({
       id: "ping",
-      state: z.object({ ok: z.boolean() }),
+      state: z.object({ ok: z.boolean().default(false) }),
       steps: ({ step }) => [step("finish", { pipe: ({ done }) => done({ ok: true }) })],
     })
-    const harness = await createTestServer({ workflows: [workflow] })
-    try {
-      const api = harness.server.api({ auth: { type: "bearer", token: "secret-token" } })
-
-      const unauth = await api.request("/v1/workflows")
-      expect(unauth.status).toBe(401)
-
-      const triggered = await api.request("/v1/workflows/ping/runs", {
-        method: "POST",
-        headers: { authorization: "Bearer secret-token", "content-type": "application/json" },
-        body: JSON.stringify({ state: { ok: false } }),
-      })
-      expect(triggered.status).toBe(201)
-    } finally {
-      await harness.stop()
-    }
-  })
-})
-```
-
-### Authenticated HTTP control plane & remote client
-
-Bind [`PipeApi`](/docs/reference/pipe-api/) on an ephemeral port (`port: 0`) with bearer auth and drive the full control-plane lifecycle through [`PipeClient.http<typeof harness.server>()`](/docs/reference/pipe-client/#pipeclienthttp):
-
-```ts title="tests/http-control-plane.test.ts"
-import { describe, expect, it } from "vitest"
-import { z } from "zod"
-import { defineWorkflow, PipeClient, PipeError } from "@we-are-singular/pipes"
-import { createTestServer } from "@we-are-singular/pipes/testing"
-
-const OrderInput = z.object({
-  orderId: z.string(),
-})
-
-const OrderState = z.object({
-  orderId: z.string().default(""),
-  approved: z.boolean().default(false),
-})
-
-const ApprovalPayload = z.object({ approved: z.boolean() })
-
-const OrderResult = z.object({
-  orderId: z.string(),
-  approved: z.boolean(),
-})
-
-const orderWorkflow = defineWorkflow({
-  id: "order-approval",
-  state: OrderState,
-  signals: { approval: ApprovalPayload },
-  steps: ({ step }) => [
-    step("approve", {
-      input: OrderInput,
-      pipe: ({ input, signalName, signalData, waitFor, next }) => {
-        if (signalName !== "approval") return waitFor("approval", { patch: { orderId: input.orderId } })
-        // `signalData` narrows automatically from `signals.approval`.
-        return next({ approved: signalData.approved })
-      },
-    }),
-    step("complete", {
-      output: OrderResult,
-      run: ({ state }) => ({ orderId: state.orderId, approved: state.approved }),
-    }),
-  ],
-  key: ({ input }) => input.orderId,
-})
-
-describe("authenticated HTTP control plane", () => {
-  it("enforces bearer auth and drives signal, listSteps, and cancel over HTTP", async () => {
     const token = "test-bearer-secret"
     const harness = await createTestServer({
-      workflows: [orderWorkflow],
+      workflows: [ping],
+      // Use `allowUnauthenticated: true` only when testing local routes without auth.
       http: { port: 0, auth: { type: "bearer", token } },
     })
 
     try {
+      // `harness.server.address!.url` already includes `basePath` (default "/v1").
       const baseUrl = harness.server.address!.url
+      const unauthErr = await PipeClient.http<typeof harness.server>({ baseUrl }).listWorkflows().catch(e => e)
+      expect(unauthErr).toBeInstanceOf(PipeError)
+      expect(unauthErr).toMatchObject({ code: "unauthorized", status: 401 })
 
-      // 1. Unauthenticated requests fail closed with a 401 PipeError
-      const unauthClient = PipeClient.http<typeof harness.server>({ baseUrl })
-      const authError = await unauthClient.listWorkflows().catch(error => error)
-      expect(authError).toBeInstanceOf(PipeError)
-      expect(authError).toMatchObject({ code: "unauthorized", status: 401 })
-
-      // 2. Authenticated client triggers, waits for parked state, signals, and inspects steps
       const client = PipeClient.http<typeof harness.server>({ baseUrl, token })
-      const { run } = await client.trigger("order-approval", {
-        input: { orderId: "ord-1" },
-      })
-
-      const parked = await client.waitForRun(run.id, { until: r => r.status === "waiting" })
-      expect(parked.waiting?.signal).toBe("approval")
-
-      await client.signal(run.id, "approval", { approved: true })
-      const finished = await client.waitForRun(run.id)
-      expect(finished.status).toBe("completed")
-      expect(finished.state.approved).toBe(true)
-      expect(finished.output).toEqual({ orderId: "ord-1", approved: true })
-
-      const steps = await client.listSteps(run.id)
-      expect(steps.data.map(s => `${s.stepId}:${s.status}`)).toEqual([
-        "approve:waiting",
-        "approve:succeeded",
-        "complete:succeeded",
-      ])
-      expect(steps.data[0]?.input).toEqual({ orderId: "ord-1" })
-      expect(steps.data[2]?.output).toEqual({ orderId: "ord-1", approved: true })
-
-      // 3. Cancel a parked run over HTTP
-      const { run: toCancel } = await client.trigger("order-approval", {
-        input: { orderId: "ord-2" },
-      })
-      await client.waitForRun(toCancel.id, { until: r => r.status === "waiting" })
-      const canceled = await client.cancel(toCancel.id)
-      expect(canceled.status).toBe("canceled")
+      const { run } = await client.trigger("ping")
+      const done = await client.waitForRun(run.id)
+      expect(done.status).toBe("completed")
+      expect(done.state.ok).toBe(true)
     } finally {
       await harness.stop()
     }
@@ -526,41 +317,35 @@ describe("authenticated HTTP control plane", () => {
 })
 ```
 
-## Run and expected output
+## Run it
 
 ```sh
 npx vitest run tests/article-workflow.test.ts
 ```
 
 ```text
- ✓ tests/article-workflow.test.ts (5 tests)
-   ✓ article-review workflow > handles a goto revision loop and records ordered lifecycle hooks
+ ✓ tests/article-workflow.test.ts (4 tests)
+   ✓ article-review workflow > handles goto loops, ordered hooks, buffered signals, and stopAfter
    ✓ article-review workflow > fails immediately on NonRetriableError without retrying
-   ✓ article-review workflow > aborts an in-flight step on cancel, disposes ctx, and allows retry()
-   ✓ article-review workflow > persists run state across a stop and restart on a SQLite file
-   ✓ article-review workflow > escalates via onTimeout when a waitFor expires
-
- Test Files  1 passed (1)
-      Tests  5 passed (5)
+   ✓ article-review workflow > aborts an in-flight step on cancel, disposes ctx, and supports retry()
+   ✓ article-review workflow > persists state across a SQLite file restart and fires waitFor timeouts
 ```
 
-## Key takeaways
+<Aside type="tip" title="Speed up large test files">
+  `harness.stop()` waits up to ~1 second for the background sweep tick to exit cleanly. In files with many fast tests, create one shared server in `beforeAll`/`afterAll`, isolate runs with unique `externalKey` values, and pass `{ after: harness.events.length }` to `waitForHook()`.
+</Aside>
 
-<Steps>
-1. **Fake adapters through [`defineContext()`](/docs/reference/context/), not module mocks.** Passing `createFakeWriter().ctx` exercises real Zod/Immer state validation, `AbortSignal` wiring, and `[Symbol.asyncDispose]` cleanup. Asserting `fake.openSessions === 0` proves zero leaked handles across completion, failure, and cancel.
-2. **Race-free cancel testing.** Checking `if (signal.aborted)` before attaching an `"abort"` listener prevents hangs when `harness.cancel(run.id)` fires before `draftWriter` starts. Calling `await harness.stop()` after `cancel()` guarantees the aborted step has unwound and disposed `ctx` before asserting.
-3. **Cursoring sequential runs with `waitForHook(..., { after })`.** Every recorded [`PipeHooks`](/docs/reference/hooks/) event carries a monotonically increasing `index`. Passing `{ after: firstDoneIndex + 1 }` ensures a second run matches only new events.
-4. **Restart durability on a SQLite file.** Pass `database: join(dir, "runs.db")` to [`createTestServer()`](/docs/reference/testing/), `stop()` mid-wait, reopen the same file on a fresh server, and resume with `harness.signal()`.
-</Steps>
+## What happens when things go wrong
 
-## Scope notes
-
-- **Use real short durations, not fake timers.** [`TestPipeServer`](/docs/reference/testing/) polls on real timers — pass short durations (such as `reviewTimeoutMs: 80`) instead of `vi.useFakeTimers()`.
-- **Share a server across independent tests when optimizing teardown time.** `harness.stop()` waits up to ~1s for [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s background sweep tick to exit cleanly even when idle. In suites with dozens of fast tests that do not need per-test hook resets, open one `createTestServer` in `beforeAll` and close it in `afterAll` (isolating runs by unique `externalKey`). See [Testing workflows](/docs/testing/) and [Testing reference](/docs/reference/testing/).
-- **SQLite vs. multi-node PostgreSQL tests.** `createTestServer` proves control flow, schemas, signals, retries, cancellation, and hook ordering on single-process SQLite. Cover multi-worker claiming and cross-node cancellation with PostgreSQL — see [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/).
+| Pitfall | What happens | How to fix it |
+| --- | --- | --- |
+| Calling `vi.useFakeTimers()` with `createTestServer` | Polling, `waitFor` timeouts, and `delayMs` wakeups stall. | Use real timers with short durations (50 to 150 ms) and `waitForEnd` timeouts of at least `2_000` ms so OpenWorkflow's ~1 s timer sweep has time to fire. |
+| Asserting `openSessions === 0` right after `cancel()` | The aborted step may still be running `[Symbol.asyncDispose]()`. | Call `await harness.stop()` first so the worker drains and finishes disposal. |
+| `waitForHook()` matches an event from an earlier run | Hook history accumulates across the server's lifetime. | Capture `const cursor = harness.events.length` before triggering and pass `{ after: cursor }`. |
+| Need to test multi-worker claiming or cross-node cancels | `createTestServer()` runs one SQLite worker in one process. | Run multi-process tests against PostgreSQL as shown in [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/). |
 
 ## Related docs
 
-- [Testing workflows](/docs/testing/) · [Workflows & state](/docs/workflows/) · [Directives & loops](/docs/directives/) · [Signals & waits](/docs/signals/) · [Errors & retries](/docs/errors-and-retries/) · [Lifecycle hooks](/docs/deploying/hooks/)
-- Reference: [Testing harness](/docs/reference/testing/) · [Context](/docs/reference/context/) · [Workflows](/docs/reference/workflows/) · [Steps](/docs/reference/steps/) · [Directives](/docs/reference/directives/) · [Errors](/docs/reference/errors/) · [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/) · [Lifecycle hooks](/docs/reference/hooks/) · [PipeApi](/docs/reference/pipe-api/)
+- [Testing workflows](/docs/testing/) · [Context and dependencies](/docs/context/) · [Jumping between steps (`goto`)](/docs/directives/goto/) · [Waiting for signals (`waitFor`)](/docs/directives/wait-for/)
+- Reference: [Testing harness](/docs/reference/testing/) · [PipeServer](/docs/reference/pipe-server/) · [PipeClient](/docs/reference/pipe-client/) · [PipeApi](/docs/reference/pipe-api/)
 - Source: [`src/testing/index.ts`](https://github.com/we-are-singular/pipes/blob/main/src/testing/index.ts) · [`tests/integration/testing/test-server.test.ts`](https://github.com/we-are-singular/pipes/blob/main/tests/integration/testing/test-server.test.ts)

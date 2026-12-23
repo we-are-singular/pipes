@@ -6,17 +6,19 @@ description: Reference for defineStep, strict run and optional pipe handlers, St
 import { Aside } from "@astrojs/starlight/components"
 import StepLifecycleFlow from "../../../../components/docs/StepLifecycleFlow.astro"
 
-Step APIs separate doing the work (`run`) from mutating durable `state` and routing (`pipe`), expose a minimal 2-method `history` ledger, record framework-agnostic telemetry (`StepMetrics`, `RunMetrics`, `StepSpan`), and configure per-step infrastructure retry policies (`StepRetryPolicy`). All symbols on this page are exported from `@we-are-singular/pipes`. For dependency injection see [Context](/docs/reference/context/), and for assembling workflows and compile-time graph checks see [Workflows](/docs/reference/workflows/).
+Steps separate work (`run`) from state mutation and routing (`pipe`). They also expose a two-method `history` ledger, record `StepMetrics`, and configure per-step `StepRetryPolicy`. All symbols on this page are exported from `@we-are-singular/pipes`.
+
+For guided walkthroughs, see [The `run` handler](/docs/steps/run/), [The `pipe` handler](/docs/steps/pipe/), and [State & patches](/docs/state-and-patches/). For dependency injection and workflow assembly, see [Context](/docs/reference/context/) and [Workflows](/docs/reference/workflows/).
 
 ## `defineStep`
 
-Creates a reusable, typed `StepDefinition` for [`defineWorkflow()`](/docs/reference/workflows/#defineworkflow). Separating step definitions lets teams split large workflows across files while preserving TypeScript checking on structural state slices, [`ctx`](/docs/reference/context/#ambient-typing-with-piperegister), `input` → `run` → `output` → `pipe` types, and literal [`goto()`](/docs/reference/directives/#stephelpers) targets and payloads.
+`defineStep` creates a typed `StepDefinition` for [`defineWorkflow()`](/docs/reference/workflows/#defineworkflow). Defining steps separately lets you split workflows across files while keeping compile-time checks for state slices, [`ctx`](/docs/reference/context/#ambient-typing-with-piperegister), `input`/`output`, and `goto()` targets.
 
-`defineStep` supports three call forms depending on how a step declares its state dependency:
+`defineStep` supports three call forms:
 
 ### 1. Generic state or slice binder (recommended for multi-file steps)
 
-Call `defineStep<TStepState>()` (or `defineStep<TStepState, CustomCtx>()`) once with zero runtime arguments to create a bound `step(config)` builder (`BoundStateStep`). `TStepState` can be the full workflow state or a smaller structural slice — any workflow whose state satisfies `TStateOut extends TStepState` accepts the step.
+Call `defineStep<TStepState>()` (or `defineStep<TStepState, CustomCtx>()`) with zero arguments to create a bound `step(config)` builder (`BoundStateStep`). `TStepState` can be the full workflow state or a smaller structural slice. Any workflow satisfying `TStateOut extends TStepState` accepts the step.
 
 ```ts
 import { defineStep } from "@we-are-singular/pipes"
@@ -24,7 +26,6 @@ import { z } from "zod"
 
 interface OrderState {
   readonly orderId: string
-  readonly totalCents?: number
   readonly riskScore?: number
 }
 
@@ -33,49 +34,33 @@ const step = defineStep<OrderState>()
 // run-only step: omitting pipe defaults to next(), forwarding output to the next step
 export const fetchOrder = step({
   id: "fetch",
-  label: "Fetch order",
   input: z.object({ couponCode: z.string().optional() }),
-  output: z.object({ totalCents: z.number(), currency: z.string() }),
-  timeoutMs: 15_000,
+  output: z.object({ totalCents: z.number() }),
   retryPolicy: { maximumAttempts: 3 },
-  async run({ input, state, ctx }) {
-    const order = await ctx.db.getOrder(state.orderId, { couponCode: input.couponCode })
-    return { totalCents: order.totalCents, currency: order.currency }
-  },
+  run: ({ input, state, ctx }) => ctx.db.getOrder(state.orderId, input.couponCode),
 })
 
-// run + pipe step: run() computes data; pipe() mutates state and picks a directive
+// run + pipe step: run() computes output; pipe() patches state and chooses a directive
 export const scoreOrder = step({
   id: "score",
-  input: z.object({ totalCents: z.number(), currency: z.string() }),
+  input: z.object({ totalCents: z.number() }),
   output: z.object({ score: z.number(), flagged: z.boolean() }),
-  maxAttempts: 2,
-  onExhausted: { waitFor: "manual_review" },
   signals: { manual_review: z.object({ approved: z.boolean() }) },
-  async run({ input, state, ctx }) {
-    return ctx.fraud.scoreOrder(state.orderId, input.totalCents)
-  },
-  pipe({ output, signalName, signalData, next, retry, waitFor, fail }) {
+  run: ({ input, state, ctx }) => ctx.fraud.scoreOrder(state.orderId, input.totalCents),
+  pipe({ output, signalName, signalData, next, waitFor, fail }) {
     if (signalName === "manual_review") {
-      // `signalData` narrows automatically to `{ approved: boolean }` from `signals.manual_review`.
       return signalData.approved
         ? next({ riskScore: output.score })
-        : fail("Rejected during manual review", { code: "fraud_rejected", patch: { riskScore: output.score } })
+        : fail("Rejected in review", { code: "fraud_rejected" })
     }
-    if (output.score > 0.95) {
-      return waitFor("manual_review", { meta: { score: output.score } })
-    }
-    if (output.flagged) {
-      return retry({ note: `High risk score: ${output.score}`, delayMs: 2_000 })
-    }
-    return next({ riskScore: output.score })
+    return output.flagged ? waitFor("manual_review") : next({ riskScore: output.score })
   },
 })
 ```
 
 ### 2. Schema-bound single call (`state: StandardSchemaV1`)
 
-Pass a Standard Schema v1 validator on `state` to infer `TState` in a single call when a step stands alone with its own schema:
+Pass a Standard Schema validator on `state` to infer `TState` in one call for a standalone step:
 
 ```ts
 import { defineStep } from "@we-are-singular/pipes"
@@ -97,7 +82,7 @@ export const checkUrl = defineStep({
 
 ### 3. Stateless single call (no `state`)
 
-Omit `state` when a step is workflow-agnostic and does not read typed state fields (`TState = Record<string, unknown>`). Stateless steps can be dropped into any workflow regardless of its state schema:
+Omit `state` when a step does not read typed state fields (`TState = Record<string, unknown>`). Stateless steps fit into any workflow:
 
 ```ts
 import { defineStep } from "@we-are-singular/pipes"
@@ -108,55 +93,51 @@ export const pauseForApproval = defineStep({
   signals: { approval: z.object({ approved: z.boolean() }) },
   pipe({ signalName, signalData, waitFor, next, fail }) {
     if (signalName !== "approval") return waitFor("approval")
-    // `signalData` narrows automatically to `{ approved: boolean }`.
     return signalData.approved ? next() : fail("Approval denied", { code: "approval_denied" })
   },
 })
 ```
 
-> For single-file workflows, use the inline `steps: ({ step }) => [step("fetch", { ... })]` callback inside [`defineWorkflow`](/docs/reference/workflows/#defineworkflow) without calling `defineStep` directly. Both `defineStep` and inline `step(...)` preserve literal step IDs, `input`/`output` types, and `goto()` targets.
+For single-file workflows, use the inline `steps: ({ step }) => [step("fetch", { ... })]` callback inside [`defineWorkflow()`](/docs/reference/workflows/#defineworkflow). Both forms preserve literal step IDs, `input`/`output` types, and `goto()` targets.
 
 ## `StepDefinition`
 
-Every step declares an `id`, optional `input` / `output` schemas, bounds, metadata, and at least one of `run` or `pipe` (enforced at both compile time and runtime with `definition_error`).
+Every step declares an `id` and at least one of `run` or `pipe`. Omitting both throws `PipeError` with `code: "definition_error"` and fails at compile time.
 
 ### Step options
 
-| Property | Type | Required | Default | Description |
-| --- | --- | --- | --- | --- |
-| `id` | `string` | Yes (positional in inline `step(id, config)`) | — | Step ID matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
-| `state` | `StandardSchemaV1` | Only in 1-arg schema form | `undefined` | Optional Standard Schema used for `TState` inference in `defineStep({ id, state, ... })`. |
-| `input` | `StandardSchemaV1` | No | `undefined` (`void`) | Validates incoming step payload before `run()` executes. Invalid payloads fail terminally with [`step_input_invalid`](/docs/reference/errors/#step-and-run-execution-errors); missing required input fails with [`step_input_missing`](/docs/reference/errors/#step-and-run-execution-errors). |
-| `output` | `StandardSchemaV1` | No | `undefined` | Validates the awaited return value of `run()` before `pipe()` (or default `next()`) runs. Cannot be declared without `run`. Failures throw [`step_output_invalid`](/docs/reference/errors/#step-and-run-execution-errors). |
-| `run` | `(ctx: StepRunContext) => TOutput \| Promise<TOutput>` | At least one of `run` or `pipe` | `undefined` | Executes the step's work and returns a JSON-serializable output (or `void`). Receives read-only `state` and zero directives; returning a directive from `run()` fails with `invalid_directive`. |
-| `pipe` | `(ctx: StepPipeContext) => StepDirective \| Promise<StepDirective>` | At least one of `run` or `pipe` | Defaults to `next()` | Owns all `state` mutations (via directive `patch`) and routing. Receives `output`, `signalName`, `signalData`, `timedOutSignal`, and all 6 directive helpers. Must return a branded directive (`invalid_directive` otherwise). |
-| `label` | `string` | No | `undefined` | Human-readable label exposed in [`WorkflowGraph`](/docs/reference/workflows/#workflowgraph). |
-| `meta` | [`RegisteredStepMeta`](/docs/reference/context/#ambient-typing-with-piperegister) | No | `undefined` | JSON-serializable step metadata exposed on `WorkflowGraphNode.meta`. |
-| `maxAttempts` | `number` | No | workflow `defaults.maxAttempts` (`3`) | Maximum semantic attempts per visit (including the initial run). Positive integer. |
-| `maxVisits` | `number` | No | workflow `defaults.maxVisits` (`5`) | Maximum visits to this step across a run. Positive integer. |
-| `onExhausted` | [`ExhaustedPolicy`](/docs/reference/directives/#exhaustedpolicy) | No | workflow `defaults.onExhausted` (`"fail"`) | Policy applied when `maxAttempts` or `maxVisits` is exceeded. |
-| `retryPolicy` | [`StepRetryPolicy`](#stepretrypolicy) | No | [`DEFAULT_STEP_RETRY_POLICY`](#default_step_retry_policy) | Infrastructure retry policy for uncaught errors and `step_timeout`. |
-| `timeoutMs` | `number` | No | [`PipeServer`](/docs/reference/pipe-server/#pipeserveroptions) `worker.stepTimeoutMs` (`300_000`) | Per-step attempt timeout in milliseconds. Positive finite number. |
-| `signals` | `SignalSchemas` | No | `undefined` | Step-scoped declarative signal schemas. Overrides workflow-level `signals[name]` when a wait is parked on this step. |
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `id` | `string` *(required; positional in inline `step(id, config)`)* | None | Step ID matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
+| `state` | `StandardSchemaV1` *(1-arg schema form only)* | `undefined` | Schema used to infer `TState` in `defineStep({ id, state, ... })`. |
+| `input` | `StandardSchemaV1` | `undefined` (`void`) | Validates incoming payload before `run()`. Invalid payloads (or passing non-`undefined` input at `trigger()`/`retry()` to a step with no `input` schema) fail with [`step_input_invalid`](/docs/reference/errors/#step-and-run-execution-errors); missing required input fails with [`step_input_missing`](/docs/reference/errors/#step-and-run-execution-errors). |
+| `output` | `StandardSchemaV1` | `undefined` | Validates awaited `run()` output before `pipe()` runs. Requires `run`. Failures throw [`step_output_invalid`](/docs/reference/errors/#step-and-run-execution-errors). |
+| `run` | `(ctx: StepRunContext) => TOutput \| Promise<TOutput>` | `undefined` | Executes work and returns JSON-serializable output (or `void`). Receives read-only `state` and no directives; returning a directive fails with `invalid_directive`. |
+| `pipe` | `(ctx: StepPipeContext) => StepDirective \| Promise<StepDirective>` | `next()` | Owns all `state` mutations (via directive `patch`) and routing. Receives `output`, signal fields, and all 6 directive helpers. Must return a branded directive (`invalid_directive` otherwise). |
+| `label` | `string` | `undefined` | Human-readable label shown in [`WorkflowGraph`](/docs/reference/workflows/#workflowgraph). |
+| `meta` | [`RegisteredStepMeta`](/docs/reference/context/#ambient-typing-with-piperegister) | `undefined` | JSON-serializable metadata exposed on `WorkflowGraphNode.meta`. |
+| `maxAttempts` | `number` | `defaults.maxAttempts` (`3`) | Maximum semantic attempts per visit, including the initial run. Positive integer. |
+| `maxVisits` | `number` | `defaults.maxVisits` (`5`) | Maximum visits to this step across a run. Positive integer. |
+| `onExhausted` | [`ExhaustedPolicy`](/docs/reference/directives/#exhaustedpolicy) | `defaults.onExhausted` (`"fail"`) | Policy applied when `maxAttempts` or `maxVisits` is exceeded. |
+| `retryPolicy` | [`StepRetryPolicy`](#stepretrypolicy) | [`DEFAULT_STEP_RETRY_POLICY`](#default_step_retry_policy) | Infrastructure retry policy for uncaught errors and `step_timeout`. |
+| `timeoutMs` | `number` | `worker.stepTimeoutMs` (`300_000`; `0` disables) | Per-step attempt timeout in milliseconds. Positive finite number; overrides `worker.stepTimeoutMs`. |
+| `signals` | `SignalSchemas` | `undefined` | Step-scoped signal schemas. Overrides workflow-level `signals[name]` while parked on this step. |
 
 ### Step execution shapes and `waitFor()` wakeup
 
 <StepLifecycleFlow />
 
-1. **Schema-validated `run` + optional `pipe` (`SchemaRunStepConfig`):**
-   - Validates incoming `input` (when declared) → executes `run(runCtx)` → validates the return value against `output` and checks JSON serializability → runs `pipe(pipeCtx)` (or defaults to `next()` forwarding `output` to `steps[i + 1]`, or completing on the last step).
-2. **Inferred `run` + optional `pipe` (`RunStepConfig`):**
-   - Same lifecycle without an `output` schema; `pipe`'s `output` type is inferred directly from `Awaited<ReturnType<typeof run>>` and still checked for JSON serializability at runtime.
-3. **`pipe`-only step (`PipeOnlyStepConfig`):**
-   - Omits `run` (and `output`, which is `void`). Ideal for pure routing branches, state-only updates, or signal gates that park immediately on `waitFor()`.
+1. **Schema-validated `run` + optional `pipe` (`SchemaRunStepConfig`):** Validates `input`, runs `run(runCtx)`, validates the return value against `output` and JSON rules, then runs `pipe(pipeCtx)` (or default `next()`).
+2. **Inferred `run` + optional `pipe` (`RunStepConfig`):** Same lifecycle without an `output` schema. TypeScript infers `pipe`'s `output` from `Awaited<ReturnType<typeof run>>`; JSON rules still run at runtime.
+3. **`pipe`-only step (`PipeOnlyStepConfig`):** Omits `run` and `output` (`output` is `void`). Use for pure routing, state patches, or signal gates.
 
 <Aside type="note" title="waitFor() wakes directly into pipe() without re-running run()">
-  When `pipe()` returns `waitFor(signal, ...)`, `run()` has already completed and persisted its validated `output` (and `input`). When `client.signal()` delivers a signal — or when `onTimeout: "retry"` fires — Pipes resumes in `phase: "pipe"`, skipping `run()` completely and invoking `pipe()` with the saved `input`, saved `output`, and `signalName`/`signalData` (or `timedOutSignal`). Chained `waitFor()` calls inside `pipe()` continue preserving `input` and `output`. Returning `retry()` from `pipe()` re-executes the full step (`run` + `pipe`) on `attempt + 1`.
+  When `pipe()` returns `waitFor(signal, ...)`, `run()` has already persisted its `input` and `output`. When `client.signal()` delivers a signal or `onTimeout: "retry"` fires, Pipes resumes in `phase: "pipe"` (`StepExecutionPhase`). It skips `run()` and invokes `pipe()` with the saved `input`, saved `output`, and `signalName`/`signalData` (or `timedOutSignal`). Returning `retry()` from `pipe()` re-runs both `run` and `pipe` on `attempt + 1`. See [Pausing with `waitFor()`](/docs/directives/wait-for/).
 </Aside>
 
 ## `StepRunContext` and `StepPipeContext`
 
-`StepRunContext` is passed to `step.run()`. It exposes read-only `state`, typed `input`, injected `ctx`, `history`, run metadata, `signal` (`AbortSignal`), `logger`, and `recordMetrics()` — and **intentionally omits all directives and signal fields** so `run()` stays focused on doing the work.
+`StepRunContext` is passed to `step.run()`. It provides read-only `state`, typed `input`, `ctx`, `history`, identifiers, `signal`, `logger`, and `recordMetrics()`. It omits directives and signal fields so `run()` stays focused on work.
 
 `StepPipeContext` extends `StepRunContext` with `output`, `signalName`, `signalData`, `timedOutSignal`, and all six [directive helpers](/docs/reference/directives/#stephelpers) (`next`, `goto`, `retry`, `waitFor`, `done`, `fail`).
 
@@ -166,68 +147,55 @@ export const approveOrder = step({
   input: z.object({ totalCents: z.number() }),
   output: z.object({ approverEmail: z.string() }),
   signals: { approval: z.object({ approved: z.boolean() }) },
-  async run({ input, state, ctx, signal, recordMetrics }) {
-    const started = performance.now()
+  async run({ input, state, ctx, signal }) {
     const reviewer = await ctx.directory.findApprover(state.orderId, input.totalCents, { signal })
-    recordMetrics({
-      counters: { directoryLookups: 1 },
-      spans: [{ name: "directory.findApprover", durationMs: Math.round(performance.now() - started) }],
-    })
     return { approverEmail: reviewer.email }
   },
-  pipe({ output, logger, runId, attempt, signalName, signalData, timedOutSignal, waitFor, next, fail }) {
+  pipe({ output, signalName, signalData, timedOutSignal, waitFor, next, fail }) {
     if (timedOutSignal === "approval") {
-      logger.warn("Approval timed out", { runId, attempt })
       return fail("Approval expired", { code: "approval_expired", patch: { status: "expired" } })
     }
-
     if (signalName === "approval") {
       return signalData.approved
         ? next({ status: "approved" })
         : fail("Order rejected", { code: "approval_rejected", patch: { status: "rejected" } })
     }
-
-    // Parks after run() already succeeded; waking re-enters pipe() with output.approverEmail intact
-    return waitFor("approval", {
-      meta: { assignee: output.approverEmail },
-      timeoutMs: 24 * 60 * 60 * 1000,
-      onTimeout: "retry",
-    })
+    return waitFor("approval", { meta: { assignee: output.approverEmail }, onTimeout: "retry" })
   },
 })
 ```
 
 | Property / Method | Context | Type | Description |
 | --- | --- | --- | --- |
-| `input` | `run` & `pipe` | `TInput` (`void` when no `input` schema) | Validated incoming payload for this step attempt. |
-| `state` | `run` & `pipe` | `DeepReadonly<TState>` | Immer-frozen, deeply read-only workflow state (or step slice). Direct mutation throws a `TypeError`; mutate via [`StatePatch`](/docs/reference/directives/#statepatch) in `pipe()`. |
-| `ctx` | `run` & `pipe` | `TAppCtx` | Application context resolved from [`defineContext()`](/docs/reference/context/) / [`PipeServerOptions.ctx`](/docs/reference/pipe-server/#pipeserveroptions). |
-| `history` | `run` & `pipe` | [`StepHistory`](#stephistory-and-stephistoryentry) | Minimal 2-method read-only execution ledger (`history.last(step?)`, `history.all(step?)`). |
-| `runId`, `workflowId`, `externalKey`, `stepId` | `run` & `pipe` | `string` (`externalKey: string \| null`) | Identifiers for the active run and current step. |
-| `attempt` | `run` & `pipe` | `number` | 1-based semantic [`retry()`](/docs/reference/directives/#stephelpers) attempt within the current visit. |
-| `infraAttempt` | `run` & `pipe` | `number` | 1-based infrastructure retry attempt under [`retryPolicy`](#stepretrypolicy) for this execution. |
+| `input` | `run` & `pipe` | `TInput` (`void` if no `input` schema) | Validated incoming payload for this attempt. |
+| `state` | `run` & `pipe` | `DeepReadonly<TState>` | Immer-frozen read-only workflow state (or slice). Direct mutation throws `TypeError`; mutate via [`StatePatch`](/docs/reference/directives/#statepatch) in `pipe()`. |
+| `ctx` | `run` & `pipe` | `TAppCtx` | Application context from [`defineContext()`](/docs/reference/context/) / [`PipeServerOptions.ctx`](/docs/reference/pipe-server/#pipeserveroptions). |
+| `history` | `run` & `pipe` | [`StepHistory`](#stephistory-and-stephistoryentry) | Two-method read-only execution ledger (`history.last(step?)`, `history.all(step?)`). |
+| `runId`, `workflowId`, `externalKey`, `stepId` | `run` & `pipe` | `string` (`externalKey: string \| null`) | Identifiers for the active run and step. |
+| `attempt` | `run` & `pipe` | `number` | 1-based semantic [`retry()`](/docs/reference/directives/#stephelpers) attempt in the current visit. |
+| `infraAttempt` | `run` & `pipe` | `number` | 1-based infrastructure retry attempt under [`retryPolicy`](#stepretrypolicy). |
 | `visit` | `run` & `pipe` | `number` | 1-based total visits to this step across the run. |
-| `signal` | `run` & `pipe` | `AbortSignal` | Standard Web `AbortSignal` fired on cancel, step timeout, graceful shutdown, or lease loss (reason carries [`run_aborted`](/docs/reference/errors/#step-and-run-execution-errors)). |
-| `logger` | `run` & `pipe` | `LoggerClass` | Scoped `@we-are-singular/logger` child bound with `workflowId` (module), `stepId` (context), and `{ runId, externalKey, attempt, visit }`. Never logs `state`. |
-| `recordMetrics(metrics)` | `run` & `pipe` | `(metrics: StepMetrics) => void` | Records or merges [`StepMetrics`](#recording-metrics) into the current step attempt. |
+| `signal` | `run` & `pipe` | `AbortSignal` | Fires on cancel, timeout, graceful shutdown, or lease loss. `signal.reason` is [`PipeError("run_aborted")`](/docs/reference/errors/#step-and-run-execution-errors) (`details: { reason }`) for cancel, shutdown, and lease loss, and a plain `Error` for step timeout. |
+| `logger` | `run` & `pipe` | `LoggerClass` (`@we-are-singular/logger`) | Scoped child logger bound to `workflowId`, `stepId`, and `{ runId, externalKey, attempt, visit }`. Never logs `state`. |
+| `recordMetrics(metrics)` | `run` & `pipe` | `(metrics: StepMetrics) => void` | Records or merges [`StepMetrics`](#recording-metrics) for the active attempt. |
 | `output` | `pipe` only | `TOutput` (`void` when `run` omitted) | Validated return value of `step.run()`, preserved across `waitFor()` wakeups. |
-| `signalName` | `pipe` only | `StepPipeSignalFields<TSignals>["signalName"]` | Signal name that woke this step from `waitFor()`, or `undefined`. Forms a discriminated union with `signalData` when `signals` are declared on the step or enclosing inline workflow (step schemas override workflow schemas); falls back to `string \| undefined` otherwise. |
-| `signalData` | `pipe` only | `StepPipeSignalFields<TSignals>["signalData"]` | Payload delivered with the waking signal (validated against declared `signals` schemas). Narrows automatically on `if (signalName === "...")` with zero casts; falls back to `unknown` when no `signals` are declared. Cleared on subsequent hops. |
-| `timedOutSignal` | `pipe` only | `string \| undefined` | Signal name whose `waitFor()` timed out under `onTimeout: "retry"` or `onTimeout: { goto }`, or `undefined`. |
-| `next`, `goto`, `retry`, `waitFor`, `done`, `fail` | `pipe` only | [`StepHelpers`](/docs/reference/directives/#stephelpers) | Six branded control-flow directive constructors. |
+| `signalName` | `pipe` only | `StepPipeSignalFields<TSignals>["signalName"]` | Signal name that woke `pipe()`, or `undefined`. Forms a discriminated union with `signalData` when `signals` are declared (step schemas override workflow schemas); otherwise `string \| undefined`. |
+| `signalData` | `pipe` only | `StepPipeSignalFields<TSignals>["signalData"]` | Validated signal payload. Narrows automatically on `if (signalName === "...")`; falls back to `unknown` when undeclared. Cleared on subsequent hops. |
+| `timedOutSignal` | `pipe` only | `string \| undefined` | Signal name that expired under `onTimeout: "retry"` or `onTimeout: { goto }`, or `undefined`. |
+| `next`, `goto`, `retry`, `waitFor`, `done`, `fail` | `pipe` only | [`StepHelpers`](/docs/reference/directives/#stephelpers) | Six branded directive constructors. |
 
 ## `StepHistory` and `StepHistoryEntry`
 
-Both `StepRunContext` and `StepPipeContext` expose `history`, a deterministic in-memory execution ledger reconstructed from durable replay outcomes (never querying the database during replay). Use `history` to inspect prior step outputs, inputs, retries, or failure codes without duplicating transient outputs into durable workflow `state`.
+Both `run()` and `pipe()` receive `history`, a deterministic in-memory ledger rebuilt from durable replay outcomes without querying the database. Use `history` to read prior step inputs, outputs, retries, or error codes without copying transient data into workflow `state`.
 
 ### Methods
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| `history.last(step?)` | `(step?: StepRef \| string) => StepHistoryEntry \| undefined` | Returns the most recent entry for `step`, or the latest entry in the run when omitted. Pass a `StepDefinition` reference (`StepRef`) for typed `input`/`output` narrowing; passing a step ID string or omitting the argument returns `StepHistoryEntry<unknown, unknown>`. |
-| `history.all(step?)` | `(step?: StepRef \| string) => readonly StepHistoryEntry[]` | Returns all chronological entries for `step` (including retries and waits), or all entries in the run when omitted. Same narrowing rule as `history.last(step?)`. |
+| `history.last(step?)` | `(step?: StepRef \| string) => StepHistoryEntry \| undefined` | Returns the latest entry for `step`, or the latest entry in the run when omitted. Pass a `StepDefinition` (`StepRef`) to narrow `input` and `output`; passing a string or nothing returns `StepHistoryEntry<unknown, unknown>`. |
+| `history.all(step?)` | `(step?: StepRef \| string) => readonly StepHistoryEntry[]` | Returns all chronological entries for `step` (including retries and waits), or all entries in the run when omitted. Uses the same narrowing rule as `history.last()`. |
 
-Passing an imported `StepDefinition` (`StepRef`) narrows `entry.input` and `entry.output` automatically:
+Pass an imported `StepDefinition` (`StepRef`) to narrow `entry.input` and `entry.output` automatically:
 
 ```ts
 import { fetchOrder } from "./steps/fetch-order.ts"
@@ -236,13 +204,11 @@ export const summarize = step({
   id: "summarize",
   run({ history }) {
     const fetched = history.last(fetchOrder)
-    if (!fetched?.ok) {
-      return { summary: "No order data recorded" }
-    }
-    // Narrowed by `ok: true` + `fetchOrder` StepRef -> `{ totalCents: number; currency: string }`
+    if (!fetched?.ok) return { summary: "No order data" }
+    // Narrowed by `ok: true` + StepRef -> `{ totalCents: number }`
     return {
-      summary: `Charged ${fetched.output.totalCents} ${fetched.output.currency}`,
-      previousAttempts: history.all("score").length,
+      summary: `Total: ${fetched.output.totalCents} cents`,
+      scoreAttempts: history.all("score").length,
     }
   },
 })
@@ -250,104 +216,82 @@ export const summarize = step({
 
 ### `StepHistoryEntry` shape (`ok`-discriminated union)
 
-Narrow on `entry.ok` before reading `entry.output` or `entry.error`:
+Check `entry.ok` before reading `entry.output` or `entry.error`:
 
 | Variant | `ok` | `status` | `output` | `error` | Common fields |
 | --- | --- | --- | --- | --- | --- |
 | Succeeded attempt | `true` | `"succeeded"` | `TOutput` (validated output of `run()`) | `null` | `stepId`, `visit`, `attempt`, `infraAttempt`, `input` (`TInput`), `metrics` (`StepMetrics \| null`) |
 | Non-succeeded attempt | `false` | `"failed" \| "waiting" \| "sleeping" \| "canceled"` | `undefined` | `RunError \| null` | `stepId`, `visit`, `attempt`, `infraAttempt`, `input` (`TInput`), `metrics` (`StepMetrics \| null`) |
 
-Attempts returning `next`, `goto`, `retry`, or `done` (with or without `delayMs`) record `{ ok: true, status: "succeeded", output }`. Attempts that park on `waitFor()`, fail via `fail()` or an exception, or abort on cancel record `{ ok: false, output: undefined }`.
+Attempts returning `next`, `goto`, `retry`, or `done` (with or without `delayMs`) record `{ ok: true, status: "succeeded", output }`. Attempts that park on `waitFor()`, fail (including `infra_retry` attempts under `retryPolicy`), or abort on cancel record `{ ok: false, output: undefined }`.
+
+`lease_lost` aborts and `shutdown_yield` drains append no entry to `history`, so a re-claimed run sees only committed attempts.
 
 ## Recording metrics
 
-Telemetry in Pipes is framework-agnostic — there are no hardcoded LLM, token, or billing fields. Steps emit arbitrary additive counters, sub-operation spans, and metadata through `recordMetrics()` inside `run()` or `pipe()`. Pipes persists the attempt's `StepMetrics` on [`StepAttemptRecord.metrics`](/docs/reference/runs/#stepattemptrecord) and [`TransitionRecord.metrics`](/docs/reference/runs/#transitionrecord), and automatically rolls up `durationMs`, `stepCount`, and `counters` into [`PipeRun.metrics`](/docs/reference/runs/#piperun) (`RunMetrics`).
+Pipes telemetry is framework-agnostic and has no hardcoded LLM or billing fields. Call `recordMetrics()` inside `run()` or `pipe()` to attach additive counters, sub-operation spans, and metadata.
+
+Pipes saves per-attempt `StepMetrics` on [`StepAttemptRecord.metrics`](/docs/reference/runs/#stepattemptrecord) and [`TransitionRecord.metrics`](/docs/reference/runs/#transitionrecord). It rolls up `durationMs`, `stepCount`, and `counters` into [`PipeRun.metrics`](/docs/reference/runs/#piperun) (`RunMetrics`).
 
 ```ts
 export const draftReply = step({
   id: "draft",
   async run({ state, ctx, signal, recordMetrics }) {
-    const t0 = performance.now()
-    const docs = await ctx.search.retrieve(state.ticketId, { signal })
+    const start = performance.now()
+    const res = await ctx.ai.generate({ prompt: state.prompt, signal })
     recordMetrics({
-      counters: { docsRetrieved: docs.length },
-      spans: [{ name: "search.retrieve", durationMs: Math.round(performance.now() - t0) }],
-    })
-
-    const t1 = performance.now()
-    const res = await ctx.ai.generate({ prompt: state.prompt, docs, signal })
-    recordMetrics({
-      counters: {
-        inputTokens: res.usage.inputTokens,
-        outputTokens: res.usage.outputTokens,
-        costUsd: res.usage.costUsd,
-      },
-      spans: [
-        {
-          name: "model.generate",
-          durationMs: Math.round(performance.now() - t1),
-          attrs: { model: res.model, cacheHit: res.cacheHit },
-        },
-      ],
+      counters: { inputTokens: res.usage.inputTokens, costUsd: res.usage.costUsd },
+      spans: [{ name: "model.generate", durationMs: Math.round(performance.now() - start), attrs: { model: res.model } }],
       meta: { provider: res.provider },
     })
-
     return { draft: res.text }
   },
   pipe: ({ output, next }) => next({ draft: output.draft }),
 })
-
-// Later, callers read rolled-up RunMetrics directly from PipeRun:
-const run = await client.getRun(runId)
-console.log(run.metrics.durationMs)           // total ms across finalized step attempts
-console.log(run.metrics.stepCount)            // count of finalized step attempts
-console.log(run.metrics.counters.inputTokens) // sum of inputTokens across all attempts
 ```
 
 ### `StepMetrics`, `StepSpan`, and `RunMetrics`
 
 | Type | Field | Type signature | Description |
 | --- | --- | --- | --- |
-| `StepSpan` | `name` | `string` | Label for a sub-operation inside a step (for example, `"db.query"` or `"model.generate"`). |
+| `StepSpan` | `name` | `string` | Label for a sub-operation inside a step (for example, `"db.query"`). |
 | `StepSpan` | `durationMs` | `number` | Elapsed milliseconds for the sub-operation. |
-| `StepSpan` | `attrs` | `Readonly<Record<string, unknown>>` *(optional)* | JSON-serializable span attributes (for example, `{ model: "gpt-4.1", cacheHit: false }`). |
-| `StepMetrics` | `durationMs` | `number` *(optional)* | Explicit step duration in milliseconds. Overrides automatic wall-clock timing when set. |
-| `StepMetrics` | `counters` | `Readonly<Record<string, number>>` *(optional)* | Additive numeric counters rolled up into `RunMetrics.counters` (for example, `inputTokens`, `costUsd`, or `rowsProcessed`). |
-| `StepMetrics` | `spans` | `readonly StepSpan[]` *(optional)* | Ordered sub-operation spans recorded during the step attempt. |
-| `StepMetrics` | `meta` | `Readonly<Record<string, unknown>>` *(optional)* | JSON-serializable metadata attached to the step attempt (kept on step/transition records, not rolled into `RunMetrics`). |
-| `RunMetrics` | `durationMs` | `number` | Sum of `durationMs` across all finalized step attempts in the run. |
-| `RunMetrics` | `stepCount` | `number` | Total count of finalized step attempts in the run. |
-| `RunMetrics` | `counters` | `Readonly<Record<string, number>>` | Sum of finite numeric values per counter key across all finalized step attempts. |
+| `StepSpan` | `attrs` | `Readonly<Record<string, unknown>>` *(optional)* | JSON-serializable span attributes. |
+| `StepMetrics` | `durationMs` | `number` *(optional)* | Explicit step duration in milliseconds. Overrides automatic wall-clock timing. |
+| `StepMetrics` | `counters` | `Readonly<Record<string, number>>` *(optional)* | Additive numeric counters rolled into `RunMetrics.counters`. |
+| `StepMetrics` | `spans` | `readonly StepSpan[]` *(optional)* | Ordered sub-operation spans recorded during the attempt. |
+| `StepMetrics` | `meta` | `Readonly<Record<string, unknown>>` *(optional)* | JSON-serializable attempt metadata. Kept on step and transition records, not rolled into `RunMetrics`. |
+| `RunMetrics` | `durationMs` | `number` | Sum of `durationMs` across all finalized step attempts. |
+| `RunMetrics` | `stepCount` | `number` | Count of finalized step attempts in the run. |
+| `RunMetrics` | `counters` | `Readonly<Record<string, number>>` | Sum of finite numeric values per counter key across finalized attempts. |
 
 ### Aggregation and validation rules
 
-- **Multiple `recordMetrics()` calls per attempt:** Calling `recordMetrics()` more than once in the same attempt (across `run()` and `pipe()`) sums matching numeric keys in `counters`, appends entries in order to `spans`, shallow-merges `meta`, and replaces `durationMs` whenever a call supplies an explicit `durationMs`.
-- **Automatic wall-clock timing:** When no call sets `durationMs`, Pipes records elapsed wall-clock milliseconds (`Math.max(0, Math.round(end - start))`) automatically when the attempt finishes.
-- **Run-level rollup:** Each finalized attempt adds its `durationMs` to `run.metrics.durationMs`, increments `run.metrics.stepCount` by `1`, and sums every finite numeric entry in `counters` into `run.metrics.counters`. Per-attempt `spans` and `meta` stay on [`StepAttemptRecord.metrics`](/docs/reference/runs/#stepattemptrecord) and [`TransitionRecord.metrics`](/docs/reference/runs/#transitionrecord).
-- **JSON serializability:** All values passed to `StepMetrics` (including `spans[].attrs` and `meta`) must satisfy [JSON state rules](/docs/reference/workflows/#json-state-rules). On normal completion, non-serializable metrics fail the attempt with [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) (`code: "state_not_serializable"`, path `$.metrics`). If the step itself threw an error and also recorded invalid metrics, Pipes falls back to `{ durationMs }` so the original step failure is preserved.
+- **Multiple calls per attempt:** Calling `recordMetrics()` multiple times across `run()` and `pipe()` sums matching keys in `counters`, appends to `spans`, shallow-merges `meta`, and replaces `durationMs` when explicitly supplied.
+- **Automatic timing:** When no call sets `durationMs`, Pipes records `Math.max(0, Math.round(end - start))` when the attempt finishes.
+- **Run-level rollup:** Each finalized attempt adds `durationMs` to `run.metrics.durationMs`, increments `run.metrics.stepCount` by `1`, and sums finite counter values into `run.metrics.counters`.
+- **JSON rules:** All `StepMetrics` values must follow [JSON state rules](/docs/reference/workflows/#json-state-rules). On normal completion, invalid metrics fail the attempt with [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) (`code: "state_not_serializable"`, path `$.metrics`). If the step already threw and recorded invalid metrics, Pipes falls back to `{ durationMs }` so the original failure stays intact.
 
-For production forwarding to OpenTelemetry or Prometheus, see [Telemetry & metrics](/docs/deploying/telemetry/), [Lifecycle hooks](/docs/reference/hooks/), and [Runs & history](/docs/reference/runs/).
+For OpenTelemetry and Prometheus guides, see [Telemetry & metrics](/docs/deploying/telemetry/), [Lifecycle hooks](/docs/reference/hooks/), and [Runs & history](/docs/reference/runs/).
 
 ## `StepRetryPolicy`
 
-Controls automatic infrastructure retries for uncaught retriable errors and `step_timeout`. It never triggers for [`NonRetriableError`](/docs/reference/errors/#nonretriableerror), `fail()` directives, `PipeError("definition_error")`, or semantic [`retry()`](/docs/reference/directives/#stephelpers) directives (which follow `maxAttempts` instead).
+`StepRetryPolicy` configures automatic infrastructure retries for uncaught retriable errors and `step_timeout`. It never retries [`NonRetriableError`](/docs/reference/errors/#nonretriableerror), `fail()` directives, `PipeError("definition_error")`, or semantic [`retry()`](/docs/reference/directives/#stephelpers) directives (which use `maxAttempts`).
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `maximumAttempts` | `number` | `1` | Total attempts including the initial run (`1` disables automatic retries). |
+| `initialIntervalMs` | `number` | `1_000` | First backoff delay in milliseconds. |
+| `backoffCoefficient` | `number` | `2` | Exponential multiplier per retry attempt. |
+| `maximumIntervalMs` | `number` | `60_000` | Upper cap on backoff delay in milliseconds. |
 
 ```ts
 export const chargeCard = step({
   id: "charge_card",
-  // Retries transient network/5xx errors at 1s -> 2s -> 4s (capped at 30s)
-  retryPolicy: {
-    maximumAttempts: 4,        // total attempts including initial run (1 disables retries)
-    initialIntervalMs: 1_000,  // default: 1_000
-    backoffCoefficient: 2,     // default: 2
-    maximumIntervalMs: 30_000, // default: 60_000
-  },
+  // Retries transient errors at 1s -> 2s -> 4s (capped at 30s)
+  retryPolicy: { maximumAttempts: 4, initialIntervalMs: 1_000, backoffCoefficient: 2, maximumIntervalMs: 30_000 },
   async run({ state, ctx, signal }) {
-    const charge = await ctx.payments.charge({
-      idempotencyKey: `order:${state.orderId}`,
-      amountCents: state.totalCents,
-      signal,
-    })
+    const charge = await ctx.payments.charge({ idempotencyKey: `order:${state.orderId}`, signal })
     return { chargeId: charge.id }
   },
   pipe: ({ output, next }) => next({ chargeId: output.chargeId }),
@@ -371,4 +315,4 @@ export const DEFAULT_STEP_RETRY_POLICY = {
 } as const
 ```
 
-`maximumAttempts` defaults to `1` (automatic retries disabled) to prevent silent double-billing or duplicate side effects on LLM, payment, or external API steps. Opt into automatic retries explicitly per step when the handler is idempotent. See [Errors & retries](/docs/errors-and-retries/) for backoff and escalation patterns.
+`maximumAttempts` defaults to `1` to avoid duplicate side effects or double-billing on payment, LLM, or API calls. Opt into automatic retries only on idempotent steps. See [Errors & retries](/docs/errors-and-retries/) for retry patterns.

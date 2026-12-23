@@ -1,52 +1,41 @@
 ---
 title: Database & migrations
-description: Provision and operate SQLite or PostgreSQL for Pipes—table inventory, advisory-locked immutable v1–v5 migrations, role privileges, connection budgeting, PgBouncer, retention, and active-key uniqueness.
+description: Provision and operate SQLite or PostgreSQL for Pipes with table inventory, immutable v1-v6 migrations, role privileges, connection sizing, PgBouncer, and retention.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 
-This guide covers what operators and DBAs need to provision, migrate, size, and maintain a database for `@we-are-singular/pipes`. For driver installation and connection strings, see [SQLite](/docs/adapters/sqlite/), [PostgreSQL](/docs/adapters/postgresql/), and [`DatabaseConfig`](/docs/reference/pipe-server/). For internal storage mechanics, see [How Pipes works internally](/docs/extending/architecture/).
+This guide covers provisioning, migrating, sizing, and maintaining SQLite or PostgreSQL for Pipes. For driver installation and connection options, see [SQLite](/docs/adapters/sqlite/) and [PostgreSQL](/docs/adapters/postgresql/).
 
-<Aside type="danger" title="Never read or mutate Pipes tables directly">
-  Treat all `pipes_*` tables and [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) companion tables as internal storage owned by Pipes. Direct SQL `INSERT`, `UPDATE`, or `DELETE` statements bypass schema validation, idempotency checks, entity locks, and durable replay guarantees, and can corrupt active runs. Always inspect and mutate runs through [`PipeClient`](/docs/reference/pipe-client/) or [`PipeApi`](/docs/reference/pipe-api/).
+<Aside type="danger" title="Do not read or write Pipes tables directly">
+  Treat `pipes_*` and OpenWorkflow tables as internal storage. Direct SQL queries bypass schema validation, idempotency checks, locks, and replay guarantees. Always read and mutate runs through [`PipeClient`](/docs/reference/pipe-client/) or [`PipeApi`](/docs/http-api/).
 </Aside>
 
 ## Table inventory
 
-Pipes manages five `pipes_*` tables plus `pipes_migrations`. The underlying **[OpenWorkflow](https://github.com/openworkflowdev/openworkflow)** execution engine manages its own companion tables in the **same SQLite database or PostgreSQL schema** (default schema `"pipes"`).
+Pipes manages six tables (`pipes_runs`, `pipes_step_attempts`, `pipes_transitions`, `pipes_signal_buffer`, `pipes_entity_locks`, `pipes_migrations`). OpenWorkflow stores five companion engine tables (`workflow_runs`, `step_attempts`, `workflow_signals`, `workflow_schedules`, `openworkflow_migrations`) in the same SQLite database or PostgreSQL schema (default schema `"pipes"`).
 
-| Table | Owner | Operational role |
-| --- | --- | --- |
-| `pipes_runs` | Pipes | Queryable projection of every run (status, current step, validated JSON state, immutable primer `input`, final `output` when completed, `external_key`, `unique_key` for `overlap: "reject"`, `schedule_id` for cron-triggered runs, waiting snapshot, error, rolled-up metrics, timestamps, idempotency metadata). |
-| `pipes_step_attempts` | Pipes | Per-attempt execution ledger recording clean user `input` and `output` (for UIs and backoffices), internal crash-adoption `outcome`, retry counters, status, directive, metrics, and error diagnostics. |
-| `pipes_transitions` | Pipes | Append-only audit log of every state transition and RFC-6902 Immer patch applied to a run. |
-| `pipes_signal_buffer` | Pipes | Durable FIFO queue holding early or unconsumed signals until a parked run consumes them or they expire. |
-| `pipes_entity_locks` | Pipes | Active lease table serializing concurrent runs for workflows with [`overlap: "queue"`](/docs/reference/workflows/). |
-| `pipes_migrations` | Pipes | Tracks applied Pipes schema migration version numbers. |
-| *OpenWorkflow tables* | [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) | Durable workflow queue, step memoization, worker leases, scheduled timers, and signal wakeups in the same database/schema. |
+| Table | Role |
+| --- | --- |
+| **`pipes_runs`** | Queryable run projection (status, current step, `stop_after`, `state`, `input`, `output`, `external_key`, `unique_key`, `schedule_id`, `waiting`, `error`, `metrics`, timestamps, idempotency). |
+| **`pipes_step_attempts`** | Per-attempt execution ledger (`input`, `output`, internal crash-adoption `outcome`, counters, status, directive, metrics, error). |
+| **`pipes_transitions`** | Append-only audit log of every state transition and Immer state diff (`patches`). |
+| **`pipes_signal_buffer`** | Durable FIFO buffer holding early or delivered signals and idempotency receipts. |
+| **`pipes_entity_locks`** | Active lease rows serializing runs under `overlap: "queue"`. |
+| **`pipes_migrations`** | Applied Pipes schema migration versions (`v1`–`v6`). |
+| **`workflow_runs`, `step_attempts`, `workflow_signals`, `workflow_schedules`, `openworkflow_migrations`** | OpenWorkflow engine queue, memoized step state snapshots, leases, timers, cron schedules, and engine migrations. |
 
-### Dialect and scoping overview
+## Migrations (`v1`–`v6`) and `runMigrations`
 
-| Aspect | [SQLite](/docs/adapters/sqlite/) (`node:sqlite`) | [PostgreSQL](/docs/adapters/postgresql/) (`postgres.js`) |
-| --- | --- | --- |
-| Schema isolation | Single file or `":memory:"` | Dedicated schema (default `"pipes"`, set via `schema`) |
-| Tenant isolation | `namespace_id` column (default `"default"`) | `namespace_id` column (default `"default"`) |
-| JSON storage | `TEXT` | `jsonb` |
-| Timestamps | ISO-8601 UTC `TEXT` | `timestamptz` |
-| Concurrency mode | WAL mode with busy timeout (single-process / single-host) | Multi-node safe (row locks, advisory locks, `LISTEN`/`NOTIFY`) |
+- **Safe automatic migrations:** `PipeServer.start()`, `PipeClient.open()`, and `PipeApi.open()` check `pipes_migrations` automatically. PostgreSQL acquires `pg_advisory_xact_lock` so concurrent replicas never race on DDL; SQLite uses an immediate transaction.
+- **Immutable versions (`v1`–`v6`):** Shipped migrations, including `v3` (`input`/`output`/`outcome`), `v4` (`unique_key` + partial active-key index), `v5` (`schedule_id`), and `v6` (`stop_after`), are immutable and never rewritten in place.
+- **`runMigrations: false` skips OpenWorkflow DDL only:** Pending `pipes_*` DDL still runs on every `PipeServer.start()`, `PipeClient.open()`, and `PipeApi.open()`. Once your pre-deploy migration job applies all `pipes_*` versions, application pods find `pipes_migrations` up to date and execute no further DDL until you upgrade to a Pipes release with a new migration.
 
-## Migrations and `runMigrations` behavior
+### Pre-deploy migration job (optional)
 
-- **`pipes_*` migrations auto-run safely on every open:** `PipeServer.start()`, `PipeClient.open()`, and `PipeApi.open()` check `pipes_migrations` automatically. On PostgreSQL, migrations acquire `pg_advisory_xact_lock` before any DDL so concurrent replicas never race on `CREATE SCHEMA` or `CREATE TABLE`. On SQLite, migrations run inside an immediate transaction. Steady-state startups perform only a lightweight read check.
-- **Schema version immutability (`v1`–`v5`):** Shipped migrations `v1`, `v2`, `v3` (`003_inputs_outputs_and_outcome`, adding `pipes_runs.input`, `pipes_runs.output`, `pipes_step_attempts.input`, and `pipes_step_attempts.outcome`), `v4` (`004_workflow_unique_key`, adding `pipes_runs.unique_key` and partial unique index `pipes_runs_unique_active_key_idx`), and `v5` (`005_run_schedule_id`, adding `pipes_runs.schedule_id` and partial index `pipes_runs_schedule_created_idx`) in `pipesMigrations()` are immutable and locked by SHA-256 digests in `tests/unit/runtime/schema.test.ts`. Applied version numbers in `pipes_migrations` are never rewritten; upgrades only append new versions.
-- **What `DatabaseConfig.runMigrations: false` controls:** Setting `runMigrations: false` skips **[OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s** DDL migrations on startup (useful when a dedicated deploy job initializes OpenWorkflow tables ahead of application pods). It does **not** skip Pipes' `pipes_*` migration check.
+If your production pods run without DDL privileges, run a one-shot Node.js job before deploying new replicas:
 
-### Separate migrator job vs application boot
-
-For most teams, letting replicas run migrations on startup (`runMigrations: true`, the default) is safe because PostgreSQL serializes DDL with `pg_advisory_xact_lock`. In environments where application pods should not run engine DDL on boot, run a one-shot Node.js deploy job before rolling out replicas:
-
-```ts
-// migrate.ts — one-shot pre-deploy job (Pipes ships no separate CLI)
+```ts title="migrate.ts"
 import { PipeClient } from "@we-are-singular/pipes"
 import { orderWorkflow } from "./workflows/order.ts"
 
@@ -58,109 +47,76 @@ const client = await PipeClient.open({
     runMigrations: true,
   },
 })
-
 await client.close()
 ```
 
-Application pods can then connect with `runMigrations: false`.
+Application pods can then boot with `runMigrations: false`.
 
-## Required PostgreSQL role privileges
+## Required PostgreSQL privileges
 
-Grant the role used by [`PipeServer`](/docs/reference/pipe-server/), [`PipeApi.open()`](/docs/reference/pipe-api/), and [`PipeClient.open()`](/docs/reference/pipe-client/):
-
-- **Schema creation (first boot or auto-migration):** If Pipes creates the configured schema (default `"pipes"`), the role needs `CREATE` on the database. In hardened environments, pre-create the schema as a DBA and grant `USAGE, CREATE` on that schema so Pipes can create tables and indexes without database-level `CREATE`.
-- **Tables and indexes (DDL):** `CREATE` on the target schema to apply migrations (`v1`–`v5`).
-- **Steady-state operations (DML):** `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on all `pipes_*` and [OpenWorkflow](https://github.com/openworkflowdev/openworkflow) tables in the target schema.
-- **Advisory locks:** Permission to execute `pg_advisory_xact_lock(...)` (enabled by default for standard PostgreSQL roles) to serialize concurrent migrations, signal claims, and `overlap: "queue"` entity locks across pods.
-- **Real-time cancel notifications (`LISTEN`/`NOTIFY`):** `LISTEN` and `NOTIFY` permissions when `listen: true` (default).
+- **First boot / migrations:** `CREATE` on the database (or pre-create the `"pipes"` schema as a DBA and grant `USAGE, CREATE` on that schema).
+- **Steady-state operations:** `SELECT`, `INSERT`, `UPDATE`, `DELETE` on all `pipes_*` and OpenWorkflow tables in the schema.
+- **Advisory locks & notifications:** Standard PostgreSQL `pg_advisory_xact_lock(...)` (used for migrations, signal claims, and `overlap: "queue"` locks) and `LISTEN` / `NOTIFY` when `listen: true` (default).
 
 ## Connection budgeting and PgBouncer
 
-On SQLite, `PipeServer` opens a single embedded connection (plus a second handle on the same file when scheduled workflows are registered). On **PostgreSQL**, each `PipeServer` opens **up to 3 separate pools/connections** (plus a tiny `max: 2` schedule pool only when workflows declare `schedule`):
+On **SQLite**, a file-backed `PipeServer` opens **2** embedded handles (`BackendSqlite` + `SqlitePipeStore`, plus a **3rd** handle when workflows declare `schedule`); `:memory:` opens **1** handle (+1 private `:memory:` handle with `schedule`). On **PostgreSQL**, budget exact per-process connection counts across both API and worker fleets (plus 1 transient connection during startup migrations when `runMigrations: true`):
 
-1. **[OpenWorkflow](https://github.com/openworkflowdev/openworkflow) engine pool:** Claims runs, extends leases, and writes memoized step outcomes.
-2. **Pipes store pool:** Serves `pipes_*` reads and writes, sized by `database.maxConnections` (default `10`, valid `1`–`1000`).
-3. **Dedicated `LISTEN` connection:** One persistent session-mode connection for instant cross-node cancellation when `database.listen` is `true` (the default).
+### Per `PipeServer` (up to 24 connections; 22 without schedules)
 
-Size `database.maxConnections` and PostgreSQL `max_connections` (or PgBouncer pool limits) across all running API and worker replicas so bursts never exhaust database connections.
+1. **OpenWorkflow engine pool (`10`, default):** Claims runs, renews leases, and writes memoized step outcomes. Managed by OpenWorkflow and **not** capped by `database.maxConnections`.
+2. **Pipes store pool (`database.maxConnections`, default `10`, range `1`–`1000`):** Reads and writes `pipes_*` tables.
+3. **Control bus (`1` `LISTEN` + `1` lazy `NOTIFY` when `database.listen: true`):** One persistent session-mode `LISTEN` connection plus one lazy `max: 1` `NOTIFY` pool opened when the node publishes a cancel.
+4. **Schedule pool (`max: 2`, optional):** Opened only when at least one registered workflow declares `schedule` (scoped to `<namespace>:__schedules`).
 
-### PgBouncer transaction pooling
+### Per `PipeApi.open()` (20–21 connections by default)
 
-PgBouncer in `transaction` pool mode cannot hold persistent `LISTEN` sessions. Use either of these patterns:
+- **OpenWorkflow engine pool (`10`)** + **Pipes store pool (`database.maxConnections`, default `10`)** + **`0` `LISTEN` connections at boot** (`1` lazy `max: 1` `NOTIFY` pool opens on the first `cancel()` call).
+- On large API fleets, lower `database.maxConnections` to `3–5` while still budgeting OpenWorkflow's `10` connections per API replica.
 
-- **Direct `listenUrl` (recommended):** Keep pooled queries on `postgresUrl` and pass an unpooled session-mode PostgreSQL URL in `listenUrl` exclusively for `LISTEN`/`NOTIFY` cancel notifications.
-- **Disable `LISTEN` (`listen: false`):** Omit the extra persistent connection and rely on `worker.cancelCheckMs` polling (default `15_000ms`) for cross-node cancellation.
+### Using PgBouncer in transaction mode
+
+PgBouncer `transaction` pooling has three constraints to plan for:
+
+- **Prepared statements (`prepare: true`):** `postgres.js` enables prepared statements by default. Use **PgBouncer 1.21+** with `max_prepared_statements > 0` configured.
+- **Run OpenWorkflow migrations over a direct URL:** OpenWorkflow's migrator uses session-scoped `pg_try_advisory_lock`, which is unsafe over transaction pooling. Run your pre-deploy migration job against an unpooled `MIGRATION_DATABASE_URL` and boot pooled pods with `runMigrations: false`.
+- **Handle `LISTEN`/`NOTIFY`:** Transaction pooling does not support persistent `LISTEN` sessions. Pass your pooled URL as `postgresUrl` and a direct session-mode URL as `listenUrl` (recommended), or set `listen: false` to rely on `worker.cancelCheckMs` polling (default `15_000ms`).
 
 ```ts
-const server = new PipeServer({
-  workflows: [orderWorkflow],
-  ctx,
-  database: {
-    postgresUrl: process.env.PGBOUNCER_DATABASE_URL!,
-    listenUrl: process.env.DIRECT_POSTGRES_URL!,
-    maxConnections: 10,
-  },
-})
+database: {
+  postgresUrl: process.env.PGBOUNCER_DATABASE_URL!,
+  listenUrl: process.env.DIRECT_POSTGRES_URL!,
+  runMigrations: false, // OpenWorkflow migrations ran via direct URL in pre-deploy job
+  maxConnections: 10,
+}
 ```
 
-See [PostgreSQL adapter](/docs/adapters/postgresql/) for TLS parameters and connection URL options.
+## Retention and storage growth
 
-## Storage growth, retention, and archival
+**Pipes does not auto-prune old rows.** Before running high-volume workloads:
 
-**Pipes has no built-in automatic pruning.** Plan monitoring and retention before running high-volume workloads:
+- **Keep state and I/O small:** Store IDs, hashes, and object-storage URIs instead of large documents or raw transcripts (large state diffs grow `pipes_transitions` quickly).
+- **Archive both Pipes and OpenWorkflow tables:** Periodically archive or prune old terminal rows (`status IN ('completed', 'stopped', 'failed', 'canceled')`) and their child attempt, transition, and signal rows once outside your idempotency replay window (neither Pipes nor OpenWorkflow defines `ON DELETE CASCADE` foreign keys, so delete child rows explicitly). **Include OpenWorkflow's `workflow_runs`, `step_attempts`, and `workflow_signals` tables** (and `<namespace>:__schedules` cron runs): OpenWorkflow persists full serialized state snapshots per step and delivered signal payloads, which can outgrow `pipes_runs`.
+- **Tune autovacuum:** Watch `pipes_signal_buffer`, `pipes_entity_locks`, and OpenWorkflow's `step_attempts` under heavy churn.
 
-- **`pipes_runs`** retains one row per run indefinitely, including the latest JSON `state` snapshot, primer `input`, and final `output`.
-- **`pipes_step_attempts`** appends a row for every step execution and retry attempt, including per-attempt `input`, clean user `output`, and internal crash-adoption `outcome`.
-- **`pipes_transitions`** appends a row for every state transition, including RFC-6902 Immer `patches` (which grow quickly if steps replace large arrays or nested objects).
-- **`pipes_signal_buffer`** retains delivered and expired signal rows (including payloads and patches) so idempotent replays return consistent [`SignalReceipt`](/docs/reference/pipe-client/) results.
-- **`pipes_entity_locks`** stays small (at most one row per currently active entity key).
+## Active-key uniqueness (`overlap: "reject"`)
 
-**Operational recommendations:**
-
-- Keep workflow `state` and step `input`/`output` payloads lean: store IDs, hashes, and object-storage URIs instead of large blobs, documents, or full HTTP transcripts.
-- Monitor table and PostgreSQL TOAST growth on `pipes_runs`, `pipes_step_attempts`, `pipes_transitions`, and [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s companion tables.
-- Schedule periodic archival or pruning of old **terminal** runs (`status` in `'completed'`, `'failed'`, `'canceled'`) and their associated attempts, transitions, and signal rows during maintenance windows, strictly outside your idempotency replay window.
-- Tune PostgreSQL autovacuum for `pipes_signal_buffer` and `pipes_entity_locks` under high signal or lock churn.
-
-## Active-key uniqueness (`004_workflow_unique_key`)
-
-Migration `v4` (`004_workflow_unique_key`) adds the nullable `unique_key` column on `pipes_runs` and creates the partial unique index `pipes_runs_unique_active_key_idx` automatically on both SQLite and PostgreSQL:
-
-```sql
-CREATE UNIQUE INDEX IF NOT EXISTS "pipes_runs_unique_active_key_idx"
-  ON "pipes_runs" ("namespace_id", "workflow_id", "unique_key")
-  WHERE "unique_key" IS NOT NULL AND "status" IN ('pending', 'running', 'waiting', 'sleeping');
-```
-
-Per-workflow [`defineWorkflow({ key, overlap })`](/docs/reference/workflows/) policies map cleanly onto this schema with zero cluster-wide toggles:
-
-| `workflow.overlap` | `pipes_runs.unique_key` | `pipes_entity_locks` | Behavior on overlapping active runs |
-| --- | --- | --- | --- |
-| `"reject"` *(default when `key` is set)* | Populated with resolved key | Not used | Rejected atomically by `pipes_runs_unique_active_key_idx` with [`PipeError`](/docs/reference/errors/) (`409 external_key_conflict`). Once prior runs reach `"completed"`, `"failed"`, or `"canceled"`, new triggers and retries with the same key succeed. |
-| `"queue"` | `NULL` | Acquired while executing steps | Permits overlapping triggers and serializes step execution across nodes; locks release while parked in `"waiting"` or `"sleeping"`. |
-| `"allow"` *(default when `key` is omitted)* | `NULL` | Not used | Concurrent runs execute in parallel; `external_key` acts purely as correlation metadata. |
-
-Because `pipes_runs.unique_key` starts `NULL` on pre-`v4` rows, upgrading existing databases to migration `v4` succeeds cleanly even if historical overlapping runs exist.
+Migration `v4` enforces `overlap: "reject"` atomically via a partial unique index on `pipes_runs (namespace_id, workflow_id, unique_key)` filtered to active statuses (`'pending'`, `'running'`, `'waiting'`, `'sleeping'`). Once a run reaches any terminal status (`'completed'`, `'stopped'`, `'failed'`, `'canceled'`), a new run with the same key succeeds.
 
 <CardGrid>
   <LinkCard
     title="SQLite adapter"
     href="/docs/adapters/sqlite/"
-    description="Embedded node:sqlite setup, WAL mode, file paths, and single-host deployment limits."
+    description="Built-in node:sqlite setup, WAL mode, and single-host rules."
   />
   <LinkCard
     title="PostgreSQL adapter"
     href="/docs/adapters/postgresql/"
-    description="postgres.js setup, schema isolation, TLS options, and PgBouncer configuration."
+    description="postgres.js setup, schema isolation, pool sizing, TLS, and PgBouncer."
   />
   <LinkCard
     title="Topologies & scaling"
     href="/docs/deploying/topologies/"
-    description="Multi-node connection patterns, entity serialization, and crash takeover."
-  />
-  <LinkCard
-    title="PipeServer reference"
-    href="/docs/reference/pipe-server/"
-    description="Full DatabaseConfig schema, validation rules, and defaults."
+    description="Multi-node split API and worker scaling over PostgreSQL."
   />
 </CardGrid>

@@ -1,0 +1,98 @@
+---
+title: The pipe() handler
+description: Property-by-property guide to step.pipe(). Update immutable state, return directives, handle signal wakeups without re-running run(), and write pure wait gates.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+`pipe()` runs right after [`run()`](/docs/steps/run/) finishes (or on its own when a step omits `run`). It can be sync or `async`, and it owns two jobs: **updating workflow state** and **returning one of six directives** telling Pipes what to do next.
+
+If you omit `pipe()`, Pipes runs `next()` automatically and forwards `run()`'s output to the next step.
+
+```ts
+const review = step({
+  id: "review",
+  input: z.object({ draft: z.string() }),
+  output: z.object({ ok: z.boolean(), reason: z.string() }),
+  run: ({ input, ctx }) => ctx.reviewDraft(input.draft),
+  pipe: ({ output, next, goto }) => {
+    if (!output.ok) {
+      return goto("draft", {
+        note: output.reason,
+        patch: s => {
+          s.notes.push(output.reason)
+        },
+      })
+    }
+    return next({ approved: true })
+  },
+})
+```
+
+## `StepPipeContext` properties
+
+`pipe(context)` receives **every property from [`StepRunContext`](/docs/steps/run/#stepruncontext-properties)** (`input`, `state`, `ctx`, `history`, `signal`, `logger`, `recordMetrics`, `runId`, `workflowId`, `stepId`, `externalKey`, `visit`, `attempt`, `infraAttempt`) **plus** the output, signal, and directive properties below.
+
+### Output & signal properties
+
+| Property | Type | Behavior & tips |
+| --- | --- | --- |
+| **`output`** | `TOutput` | Validated return value from `run()` (or `undefined` when `run` is omitted). Preserved across `waitFor()` pauses, chained `waitFor()` calls, and signal wakeups. |
+| **`signalName`** | Literal union \| `undefined` (or `string \| undefined`) | Signal name that woke this step from `waitFor()`, or `undefined` on initial entry. Always check `signalName`, never `if (!signalData)`. |
+| **`signalData`** | Narrowed by `signalName` (or `unknown`) | Validated payload from `client.signal()`. Narrows automatically in TypeScript when `signals` schemas are declared on the step (or on an inline workflow). Cleared on the next transition. |
+| **`timedOutSignal`** | `string \| undefined` | Signal name whose `waitFor()` expired under `onTimeout: "retry"` or `{ goto }`, or `undefined`. Always `string \| undefined`. |
+
+<Aside type="tip" title="Signal narrowing in multi-file steps">
+  Inline `steps: ({ step }) => [...]` steps inherit `signals` narrowing from `defineWorkflow({ signals })`. Separate-file steps authored with `defineStep<Slice>()` only see their own step-level `signals` at compile time—declare `signals` on the step itself if you want automatic `signalData` narrowing there (runtime validation still checks workflow-level `signals` as fallback).
+</Aside>
+
+### Directive helpers (return exactly one)
+
+| Helper | Category | What it does | Full guide |
+| --- | --- | --- | --- |
+| **`next(patch?, opts?)`** | Move | Apply `patch`, optionally sleep `delayMs`, and advance to the next step (completes on the last step). | [`next()`](/docs/directives/next/) |
+| **`done(patch?, opts?)`** | Terminate | Apply `patch` and complete the run immediately from any step. | [`done()`](/docs/directives/done/) |
+| **`goto(stepId, opts?)`** | Move | Apply `patch`, optionally sleep `delayMs`, and jump to `stepId`. | [`goto()`](/docs/directives/goto/) |
+| **`retry(opts?)`** | Move | Apply `patch`, optionally sleep `delayMs`, and re-run `run()` + `pipe()` on `attempt + 1`. | [`retry()`](/docs/directives/retry/) |
+| **`waitFor(signal, opts?)`** | Pause | Apply `patch` and park at 0 worker slots until `signal` arrives or `timeoutMs` expires. | [`waitFor()`](/docs/directives/wait-for/) |
+| **`fail(message, opts?)`** | Terminate | Atomically commit `patch` and `note`, save `output` on `StepAttemptRecord`, and mark the run `"failed"`. | [`fail()`](/docs/directives/fail/) |
+
+Returning anything other than one of these six directives fails the run immediately with `invalid_directive`.
+
+## Important execution rules
+
+- **Direct wakeup into `pipe()`:** When a signal (or `onTimeout: "retry"`) wakes a step parked on `waitFor()`, Pipes skips `run()`, resets `attempt = 1`, preserves `input` and `output`, and enters `pipe()` directly. If `client.signal(..., { goto })` redirects to another step, the target's `run()` runs first (without seeing `signalName`/`signalData`) and then its `pipe()` receives the signal fields.
+- **Throwing inside `pipe()`:** If `pipe()` throws an uncaught error on **initial entry** (right after `run()` executed) and `step.retryPolicy.maximumAttempts > 1`, Pipes **re-runs `run()` from scratch** on the next `infraAttempt`. If `pipe()` throws on a **signal wakeup** (when `run()` was skipped), Pipes retries `pipe()` only.
+- **Persist signal data you need later:** `signalName` and `signalData` clear on the next transition. Copy values later steps need into `state` via `patch`.
+
+## Micro-example: pure `pipe`-only routing step
+
+Omit `run()` when a step only inspects `state` and routes with no side effects:
+
+```ts
+const checkThreshold = step({
+  id: "check_threshold",
+  pipe: ({ state, next, goto }) =>
+    state.amountCents >= 50_000 ? next() : goto("auto_approve"),
+})
+```
+
+For full `waitFor()` wakeup and `timedOutSignal` examples, see [`waitFor()`](/docs/directives/wait-for/) and [Signals & waits](/docs/signals/).
+
+<CardGrid>
+  <LinkCard
+    title="Directives & loops"
+    href="/docs/directives/"
+    description="Choose the right directive, add durable delays, and cap retry or goto loops."
+  />
+  <LinkCard
+    title="State & patches"
+    href="/docs/state-and-patches/"
+    description="Write shallow partial patches and Immer draft callbacks safely."
+  />
+  <LinkCard
+    title="The run() handler"
+    href="/docs/steps/run/"
+    description="Explore every property available during side-effecting work in run()."
+  />
+</CardGrid>

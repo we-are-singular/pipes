@@ -1,0 +1,181 @@
+---
+title: Steps overview
+description: Learn how Pipes steps separate work (run) from state updates and routing (pipe), choose a step authoring style, and read prior step history.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+import IllustrationFigure from "../../../../components/docs/IllustrationFigure.astro"
+import StepLifecycleFlow from "../../../../components/docs/StepLifecycleFlow.astro"
+
+A step is one durable checkpoint in a workflow. Every step splits its logic into two handlers:
+
+- **[`run()`](/docs/steps/run/)** does the work. It reads validated `input`, frozen `state`, `ctx`, and `history`, performs I/O or computation, and returns validated `output`. It never mutates `state` and never routes.
+- **[`pipe()`](/docs/steps/pipe/)** updates state and routes. It receives `run()`'s `output` (plus any incoming signal) and returns one of six [directives](/docs/directives/). If you omit `pipe()`, Pipes calls `next()` automatically.
+
+Splitting `run()` from `pipe()` makes pauses safe: when a paused run resumes after `waitFor()`, Pipes skips `run()` and re-enters `pipe()` directly with the saved `output`.
+
+<IllustrationFigure
+  src="/illustrations/steps-run-pipe.jpg"
+  alt="Green warp-pipe step split into a left work chamber transforming a blue input capsule into a gold output capsule and a right brass switching lever routing the result."
+  eyebrow="Two-Stage Step"
+  caption="run() transforms validated input into output; pipe() patches state and switches the route."
+/>
+
+<StepLifecycleFlow />
+
+## Three ways to define a step
+
+Pick the form that fits your file layout. All three verify types at compile time.
+
+| Style | Syntax | Best for |
+| --- | --- | --- |
+| **Inline in a workflow** | `steps: ({ step }) => [step("id", { ... })]` | Single-file workflows (inherits `state` and `ctx` automatically) |
+| **State-slice binder** | `const step = defineStep<Slice>(); export const x = step({ id, ... })` | Multi-file workflows and reusable steps |
+| **Standalone / stateless** | `defineStep({ id, state?, ... })` | Steps with no state (`Record<string, unknown>`) or a self-contained schema |
+
+```ts
+import { defineStep } from "@we-are-singular/pipes"
+import { z } from "zod"
+
+// Bind only the slice of workflow state this step reads or updates
+const step = defineStep<{ shippedAt?: string }>()
+
+export const ship = step({
+  id: "ship",
+  label: "Ship verified order",
+  input: z.object({ orderId: z.string() }),
+  output: z.object({ shippedAt: z.string() }),
+  timeoutMs: 30_000,
+  retryPolicy: { maximumAttempts: 3, initialIntervalMs: 1_000 },
+  run: async ({ input, ctx }) => ({
+    shippedAt: await ctx.shipOrder(input.orderId),
+  }),
+  pipe: ({ output, done }) => done({ shippedAt: output.shippedAt }),
+})
+```
+
+## Step options
+
+Every step requires `id` and at least one of `run` or `pipe` (omitting both throws `definition_error`).
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| **`id`** | Required | Unique step ID matching `/^[a-z0-9][a-z0-9._-]{0,119}$/i`. |
+| **`input`** | `void` | Standard Schema v1 validator checked before `run()` (and on `pipe`-only steps). Bad values fail with `step_input_invalid`; missing required input fails with `step_input_missing`. |
+| **`output`** | `void` | Standard Schema v1 validator checked on `run()`'s return value before `pipe()`. Declaring `output` without `run` throws `definition_error`. |
+| **`run`** | `undefined` | Async or sync work handler. Omit for pure wait or routing steps. See [The `run()` handler](/docs/steps/run/). |
+| **`pipe`** | `() => next()` | Routing and state-patch handler. Omit for linear steps that forward `output` to the next step. See [The `pipe()` handler](/docs/steps/pipe/). |
+| **`label`** / **`meta`** | `undefined` | Display label and optional JSON metadata (typed by `PipeRegister["stepMeta"]`) exposed by `toGraph()` and `listWorkflows()`. |
+| **`signals`** | `undefined` | Step-scoped signal schemas (override workflow-level `signals` for the same signal name). |
+| **`timeoutMs`** | `worker.stepTimeoutMs` (`300_000`) | Positive per-attempt execution timeout in ms (`<= 0` throws `definition_error`; disable timeouts globally via `worker.stepTimeoutMs: 0`). |
+| **`retryPolicy`** | `{ maximumAttempts: 1, initialIntervalMs: 1_000, backoffCoefficient: 2, maximumIntervalMs: 60_000 }` | Backoff policy for **thrown errors and timeouts**. See [Errors & retries](/docs/errors-and-retries/). |
+| **`maxAttempts`** | `workflow.defaults.maxAttempts` (`3`) | Max **business retries** (total attempts via `retry()` from `pipe()`, including the initial attempt). |
+| **`maxVisits`** | `workflow.defaults.maxVisits` (`5`) | Max total visits to this step across `goto()` loops. |
+| **`onExhausted`** | `workflow.defaults.onExhausted` (`"fail"`) | Policy when `maxAttempts` or `maxVisits` is exceeded: `"fail"`, `{ waitFor, meta? }`, or `{ goto }`. |
+
+## Three common step patterns
+
+### 1. Linear work step (`run` only)
+
+Omit `pipe` when a step only transforms `input` into `output`. Pipes automatically runs `next()` and hands `output` to the next step's `input` (or finishes the run on the last step):
+
+```ts
+const fetchProfile = defineStep({
+  id: "fetch_profile",
+  input: z.object({ userId: z.string() }),
+  output: z.object({ userId: z.string(), tier: z.enum(["free", "pro"]) }),
+  run: ({ input, ctx }) => ctx.accounts.getProfile(input.userId),
+})
+```
+
+### 2. Work plus routing (`run` + `pipe`)
+
+Do the I/O in `run()`, then inspect `output` in `pipe()` to update state and branch:
+
+```ts
+const reviewStep = defineStep<{ approved: boolean; feedback: string[] }>()
+
+export const review = reviewStep({
+  id: "review",
+  input: z.object({ draft: z.string() }),
+  output: z.object({ approved: z.boolean(), reason: z.string() }),
+  run: ({ input, ctx }) => ctx.askReviewer(input.draft),
+  pipe: ({ output, next, goto }) => {
+    if (!output.approved) {
+      return goto("draft", {
+        note: output.reason,
+        patch: s => {
+          s.feedback.push(output.reason)
+        },
+      })
+    }
+    return next({ approved: true })
+  },
+})
+```
+
+### 3. Pure wait or routing gate (`pipe` only)
+
+Omit `run` when a step only inspects `state`, parks for a signal, or branches with no side effects (`output` is `undefined`):
+
+```ts
+const gateStep = defineStep<{ approved: boolean }>()
+
+export const awaitApproval = gateStep({
+  id: "await_approval",
+  signals: { manager_decision: DecisionSchema },
+  pipe: ({ signalName, signalData, waitFor, next, fail }) => {
+    if (signalName !== "manager_decision") {
+      return waitFor("manager_decision", { meta: { prompt: "Approve expense?" } })
+    }
+    return signalData.approved
+      ? next({ approved: true })
+      : fail("Manager declined claim", { code: "claim_declined" })
+  },
+})
+```
+
+## Reading earlier step results with `history`
+
+Both `run()` and `pipe()` receive a read-only `history` object containing all **previously committed** attempts in this run (inside `pipe()`, the currently executing attempt is not in `history` yet):
+
+- **`history.last(step?)`**: Latest [`StepHistoryEntry`](/docs/reference/steps/#stephistoryentry-shape-ok-discriminated-union) for that step (or across the whole run if omitted), or `undefined`.
+- **`history.all(step?)`**: Chronological array of entries for that step (including retries), or all entries in the run if omitted.
+
+Pass an imported `StepDefinition` reference (`history.last(draftStep)`) to narrow `entry.input` and `entry.output` automatically in TypeScript. Passing a string step ID (`history.last("draft")`) works at runtime, but returns untyped `output: unknown`.
+
+```ts
+// Pass the StepDefinition reference for typed `output` narrowing
+const latestDraft = history.last(draftStep)
+if (latestDraft?.ok) {
+  console.log(latestDraft.output.draft) // Narrowed from `draftStep`'s output schema
+}
+
+// Filter by `status === "failed"` (not `!entry.ok`, which also matches "waiting" and "canceled")
+const failedCount = history.all("draft").filter(entry => entry.status === "failed").length
+```
+
+## Deep dives
+
+<CardGrid>
+  <LinkCard
+    title="The run() handler"
+    href="/docs/steps/run/"
+    description="Property-by-property guide to StepRunContext, timeouts, AbortSignal, metrics, and errors."
+  />
+  <LinkCard
+    title="The pipe() handler"
+    href="/docs/steps/pipe/"
+    description="Property-by-property guide to StepPipeContext, signal wakeups, narrowing, and directives."
+  />
+  <LinkCard
+    title="Context & dependencies"
+    href="/docs/context/"
+    description="Wire static, per-step, or pooled services with defineContext() and automatic disposal."
+  />
+  <LinkCard
+    title="Steps reference"
+    href="/docs/reference/steps/"
+    description="Complete TypeScript signatures for defineStep, StepRunContext, StepPipeContext, and StepMetrics."
+  />
+</CardGrid>

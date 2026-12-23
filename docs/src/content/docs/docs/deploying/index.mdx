@@ -1,37 +1,36 @@
 ---
 title: Production overview
-description: Choose a deployment topology, review the production readiness checklist, and operate Pipes workers, databases, and observability reliably.
+description: Choose a deployment topology and review the production checklist for operating Pipes workers, databases, shutdowns, and observability.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 
-Pipes runs inside your existing Node.js 26+ services with no external orchestrator cluster or message broker to manage. Production operations reduce to three choices: how you arrange API and worker processes, how you provision SQLite or PostgreSQL, and how you wire lifecycle, telemetry, and logs into your platform.
+Pipes runs inside your existing Node.js 26+ services with no separate orchestrator cluster or message broker to run. Preparing for production comes down to three choices: how you arrange API and worker processes, how you configure SQLite or PostgreSQL, and how you hook up shutdowns, metrics, and logs.
 
 ## Choosing a topology
 
-Start with the simplest process layout that matches your throughput and availability requirements. Workflow definitions stay identical across every topology.
+Start with the simplest layout that meets your availability and throughput needs. Your workflow code stays identical across all three.
 
-| Topology | Process shape | Storage | Best for |
+| Topology | Process layout | Database | Best for |
 | --- | --- | --- | --- |
-| **1. Embedded single-process** | Host HTTP app ([Node.js](/docs/adapters/node/), [Fastify](/docs/adapters/fastify/), [Express](/docs/adapters/express/), [Hono](/docs/adapters/hono/)) + `PipeServer` in one process | [SQLite WAL](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Internal tools, sidecars, monoliths, single-host apps |
-| **2. Standalone worker + HTTP** | One `PipeServer` with `http: { port, auth }` | [SQLite WAL](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Dedicated workflow service called over [`PipeClient.http`](/docs/remote-client/) |
-| **3. Multi-node split** | Stateless `PipeApi.open({ workflows: [orderWorkflow] })` replicas + N `PipeServer` worker nodes | [PostgreSQL](/docs/adapters/postgresql/) | High availability, independent API/worker scaling, isolating worker SDKs from API pods |
+| **1. Embedded** | Your web app ([Node](/docs/adapters/node/), [Fastify](/docs/adapters/fastify/), [Express](/docs/adapters/express/), [Hono](/docs/adapters/hono/)) + `PipeServer` in one process | [SQLite](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Internal tools, sidecars, single-host monoliths |
+| **2. Standalone service** | One `PipeServer` with `http: { port, auth }` | [SQLite](/docs/adapters/sqlite/) or [PostgreSQL](/docs/adapters/postgresql/) | Dedicated workflow service called via [`PipeClient.http`](/docs/remote-client/) |
+| **3. Multi-node split** | Stateless `PipeApi.open()` replicas + N `PipeServer` workers | [PostgreSQL](/docs/adapters/postgresql/) | High availability, scaling API and workers separately, isolating worker SDKs |
 
-See [Topologies & scaling](/docs/deploying/topologies/) for cross-node entity locks, crash takeover, and connection budgeting.
+## Production checklist
 
-## Production readiness checklist
+Check each item before serving live traffic:
 
-Verify every item below before serving live traffic:
+- **Require HTTP auth and TLS:** Configure `auth` on `PipeApi` and terminate TLS at your ingress or load balancer. Never ship `allowUnauthenticated: true` to production. See [HTTP API](/docs/http-api/).
+- **Size PostgreSQL connections:** Budget up to **24 connections** per `PipeServer` (**22** without `schedule`): OpenWorkflow engine pool (`10`, default, not capped by `maxConnections`) + Pipes store pool (`database.maxConnections`, default `10`) + control bus (`1` `LISTEN` + `1` lazy `max: 1` `NOTIFY` pool when canceling) + schedule pool (`max: 2` only when workflows declare `schedule`). Each `PipeApi.open()` uses **20–21 connections** (`10` OpenWorkflow + `maxConnections` + `0` `LISTEN` at boot + `1` lazy `NOTIFY` pool on first `cancel()`); lower `maxConnections` to `3–5` on large API fleets while still budgeting OpenWorkflow's `10`. Behind PgBouncer transaction pooling, use PgBouncer 1.21+ with `max_prepared_statements > 0`, set `listenUrl` or `listen: false`, and run OpenWorkflow migrations over a direct URL. See [Database & migrations](/docs/deploying/database/).
+- **Plan retention:** Pipes does not auto-prune old rows. Keep state lean (store IDs and URIs instead of blobs) and schedule periodic archival for `pipes_*` tables plus OpenWorkflow's `workflow_runs`, `step_attempts`, and `workflow_signals` tables.
+- **Wire health probes:** Point liveness checks at `GET /v1/health` and readiness checks at `GET /v1/ready` (both skip auth; `PipeApi.open()` returns `worker: null`). See [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/).
+- **Leave shutdown headroom:** When workflows declare `schedule`, `server.stop()` drains `scheduleWorker` and `worker` sequentially (`2 * shutdownMs`), allows `5s` for `storePool`/`schedulePool` close timeouts, waits for active OpenWorkflow queries and in-flight HTTP requests to finish, and allows `5s` for log flush. Set `worker.shutdownMs` well below `terminationGracePeriodSeconds` (for example `15_000` inside `60s` with schedules, or `20_000` inside `45s` without). Use `handleSignals: true` only on dedicated `PipeServer` processes; wire `SIGINT`/`SIGTERM` to `api.close()` manually on `PipeApi.open()`.
+- **Keep rolling deploys backward-compatible:** Make new state/I/O fields optional or defaulted, keep existing step IDs and signal names until parked runs drain, and bump `workflow.version` (recorded as metadata only).
+- **Export metrics and alerts:** Record custom counters and spans with `recordMetrics()`, export via non-blocking [lifecycle hooks](/docs/deploying/hooks/), and keep `logger.errorMode: "safe"`.
 
-- **Fail-closed HTTP authentication:** Configure `auth` on [`PipeApi`](/docs/reference/pipe-api/) (bearer token, header, or custom verifier) and terminate TLS at your ingress or reverse proxy. Never deploy `allowUnauthenticated: true` outside local development. See [HTTP API](/docs/http-api/).
-- **Database provisioning, backups, and migrations:** Use [PostgreSQL](/docs/adapters/postgresql/) for multi-node deployments, size connection limits for up to 3 connections/pools per `PipeServer` (plus a `max: 2` schedule pool when workflows declare `schedule`), configure `listenUrl` or `listen: false` behind PgBouncer transaction pooling, enable automated database backups, and choose between automatic startup migrations or a deploy-time migration job. Plan archival for terminal runs because Pipes does not auto-prune. See [Database & migrations](/docs/deploying/database/).
-- **Health and readiness probes:** Point orchestrator liveness checks at auth-exempt [`GET /v1/health`](/docs/reference/http-endpoints/) and readiness checks at auth-exempt `GET /v1/ready` (which verifies database connectivity and reports active runs). See [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/).
-- **Graceful shutdown headroom:** Keep `worker.shutdownMs` (default `30_000ms`) below your container `terminationGracePeriodSeconds` so in-flight steps yield, database pools close, and the 5-second logger flush completes before `SIGKILL`. Use `handleSignals: true` only on dedicated worker processes; keep `handleSignals: false` when embedded inside a host web server. See [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/).
-- **Safe rolling deploys:** Keep persisted state schemas backwards-compatible (optional fields or `.default(...)`), preserve step IDs and signal names until parked runs drain, and tag releases with `workflow.version`. For breaking changes alongside long-lived waits, deploy a new `workflow.id`. See [Worker lifecycle & shutdown](/docs/deploying/worker-lifecycle/).
-- **Observability and alerting:** Record step usage and sub-operation timings via `recordMetrics()`, export metrics and alerts through non-blocking lifecycle hooks (`step:after`, `step:error`, `workflow:fail`), keep `logger.errorMode: "safe"` so credentials stay out of log sinks, and monitor queue depth via `client.getWorkflowSummary()`. See [Telemetry & metrics](/docs/deploying/telemetry/), [Lifecycle hooks](/docs/deploying/hooks/), and [Logging](/docs/deploying/logging/).
-
-<Aside type="tip" title="Validate the full stack before production">
-  Use [`createTestServer`](/docs/testing/) to test retries, signal races, timeouts, and hook emissions in Vitest before provisioning PostgreSQL. For a complete multi-node starter, see the [Multi-node PostgreSQL workers cookbook](/docs/cookbook/multi-node-postgres/).
+<Aside type="tip" title="Starter architecture">
+  See the [Multi-node PostgreSQL workers cookbook](/docs/cookbook/multi-node-postgres/) for a step-by-step split API + worker setup.
 </Aside>
 
 ## Deploying guides
@@ -40,31 +39,31 @@ Verify every item below before serving live traffic:
   <LinkCard
     title="Topologies & scaling"
     href="/docs/deploying/topologies/"
-    description="Embedded, standalone, and multi-node split architectures, overlap: 'queue' entity locks, crash takeover, and cross-node cancellation."
+    description="Embedded, standalone, and split API + worker topologies, entity locks, and crash takeover."
   />
   <LinkCard
     title="Worker lifecycle & shutdown"
     href="/docs/deploying/worker-lifecycle/"
-    description="Atomic start() and rollback, /v1/health and /v1/ready probes, Kubernetes shutdown budgets, worker tuning, defineContext() disposal, and rolling deploys."
+    description="Startup rollback, health probes, Kubernetes grace periods, worker tuning, and rolling deploys."
   />
   <LinkCard
     title="Database & migrations"
     href="/docs/deploying/database/"
-    description="pipes_* and OpenWorkflow tables, advisory-locked immutable v1–v5 migrations, PostgreSQL privileges, PgBouncer, retention, and active-key uniqueness."
+    description="Table inventory, immutable v1–v6 migrations, PostgreSQL roles, PgBouncer, and retention."
   />
   <LinkCard
     title="Telemetry & metrics"
     href="/docs/deploying/telemetry/"
-    description="StepMetrics and RunMetrics rollups with recordMetrics(), OpenTelemetry and Prometheus export, and run history or backlog queries."
+    description="Record counters and spans with recordMetrics(), and export to Prometheus or OpenTelemetry."
   />
   <LinkCard
     title="Lifecycle hooks"
     href="/docs/deploying/hooks/"
-    description="All 15 typed hooks, commit-before-emit ordering, split-node workflow:cancel rules, error isolation, and non-blocking alerting."
+    description="All 15 hooks, commit-before-emit ordering, split-node cancel rules, and error isolation."
   />
   <LinkCard
     title="Logging"
     href="/docs/deploying/logging/"
-    description="Safe @we-are-singular/logger defaults, immutable per-step child loggers, custom log levels, shutdown flushing, and hook warning routing."
+    description="Safe error redaction, per-step child loggers, custom log levels, and shutdown flushing."
   />
 </CardGrid>

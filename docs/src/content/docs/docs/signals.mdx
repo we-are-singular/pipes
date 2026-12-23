@@ -1,166 +1,105 @@
 ---
-title: Signals & human-in-the-loop
-description: Pause runs at zero worker slots with waitFor and delayMs, wake directly into pipe() without re-running run(), validate payloads across worker nodes with declarative signal schemas, and deliver race-free buffered signals.
+title: Signals & waits
+description: Pause runs at zero worker slots with waitFor(), send race-free buffered signals with client.signal(), validate payloads, and handle timeouts.
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 import IllustrationFigure from "../../../components/docs/IllustrationFigure.astro"
 import SignalProtocolDiagram from "../../../components/docs/SignalProtocolDiagram.astro"
 
-[`waitFor()`](/docs/reference/directives/) and `delayMs` sleeps on [`next()` / `goto()` / `retry()`](/docs/reference/directives/) park a run durably in the database and free the worker slot immediately—whether the pause lasts two seconds or fourteen days.
+Use [`waitFor()`](/docs/directives/wait-for/) to pause a workflow until an external event arrives, such as a human approval, webhook callback, or manual override. While paused, the run holds zero worker slots and releases any `overlap: "queue"` lock, whether the wait lasts two seconds or fourteen days.
 
 <IllustrationFigure
   src="/illustrations/signal-gate.jpg"
   alt="Warp-pipe workflow parked at a brass signal gate while an external envelope unlocks and resumes the pipeline."
   eyebrow="Buffered Signal Gate"
-  caption="Runs park at zero worker slots; signals buffer durably so early deliveries are never lost."
+  caption="Runs park at zero worker slots; early signals buffer durably so nothing is lost."
 />
 
-## Parking a run with `waitFor()`
+## Declare signal schemas once
 
-Return `waitFor(signalName, options?)` from `step.pipe()`. Because `pipe` runs *after* `run` has already completed and persisted its validated `output`, a step can send an approval request in `run` and park in `pipe` without duplicating the request on wakeup:
+Declare signal schemas statically on `defineWorkflow({ signals })` or `step({ signals })` (step schemas override workflow schemas for the same signal name). Doing this gives you three things:
+
+1. Automatic TypeScript narrowing of `signalData` inside [`pipe()`](/docs/steps/pipe/).
+2. Typed payloads on [`client.signal()`](/docs/reference/pipe-client/) (including over HTTP).
+3. Consistent validation across worker restarts and multi-node deployments.
 
 ```ts
-import { defineStep } from "@we-are-singular/pipes"
+import { defineWorkflow } from "@we-are-singular/pipes"
 import { z } from "zod"
 
+const ClaimState = z.object({
+  claimId: z.string(),
+  approved: z.boolean().default(false),
+  reviewerNote: z.string().optional(),
+})
 const ManagerDecision = z.object({
   approved: z.boolean(),
   note: z.string().max(500).optional(),
 })
-
-const step = defineStep<{ approved: boolean; reviewerNote?: string }>()
-
-export const approve = step({
-  id: "approve",
-  input: z.object({ claimId: z.string(), employeeId: z.string(), amountCents: z.number().int() }),
-  output: z.object({ requestId: z.string() }),
-  signals: { manager_decision: ManagerDecision },
-  // Executes ONCE: sends the Slack/email notification and persists `{ requestId }`.
-  run: ({ input, ctx }) => ctx.notifier.requestApproval(input),
-  // Signal wakeup re-enters `pipe` directly with the saved `input` and `output`—`run()` never executes twice.
-  pipe: ({ input, output, signalName, signalData, waitFor, next, fail }) => {
-    if (signalName !== "manager_decision") {
-      return waitFor("manager_decision", {
-        meta: {
-          requestId: output.requestId,
-          prompt: `Approve $${(input.amountCents / 100).toFixed(2)} for ${input.employeeId}?`,
-        },
-        timeoutMs: 7 * 24 * 60 * 60 * 1000, // 7 days (default: 14 days)
-        onTimeout: { goto: "escalate" },
-      })
-    }
-
-    // `signalData` narrows automatically to `{ approved: boolean; note?: string }` from `signals.manager_decision`.
-    if (!signalData.approved) {
-      return fail(signalData.note ?? "Declined by manager", {
-        code: "claim_declined",
-        patch: { approved: false, reviewerNote: signalData.note ?? "Declined" },
-      })
-    }
-    return next({ approved: true, reviewerNote: signalData.note })
-  },
-})
-```
-
-<Aside type="tip" title="waitFor() wakes directly into pipe()—never re-running run()">
-  When `client.signal()` or `onTimeout: "retry"` wakes a parked step, Pipes skips `run()`, preserves `input` and the saved `output`, and enters `pipe()` with `signalName`/`signalData` (or `timedOutSignal`) set. Chained `waitFor()` calls inside `pipe()` continue preserving `input` and `output`. For pure wait gates with no setup side effect, omit `run` altogether and define only `pipe`.
-</Aside>
-
-### `waitFor` options
-
-| Option | Default | Behavior |
-| --- | --- | --- |
-| **`patch`** | `undefined` | Optional [`StatePatch`](/docs/reference/directives/) committed before entering `waiting`. |
-| **`meta`** | `undefined` | JSON-serializable metadata stored on `run.waiting.meta` (for approval prompts or UI links). Enforces [`state_not_serializable`](/docs/reference/errors/). |
-| **`timeoutMs`** | `1_209_600_000` (14 days) | Positive finite duration up to 100 years. Sets `run.waiting.expiresAt`. |
-| **`onTimeout`** | `"fail"` | [`WaitTimeoutPolicy`](/docs/reference/directives/): `"fail"`, `"retry"`, or `{ goto: stepId }` (checked at compile time by `defineWorkflow`). |
-
-While parked, `run.status` is `"waiting"`, `run.waiting` holds [`WaitInfo`](/docs/reference/runs/#piperun) (`{ signal, stepId, waitKey, meta?, requestedAt, expiresAt }`), worker concurrency consumption is zero, and any `overlap: "queue"` entity lock is released.
-
-## Declarative cross-node signal schemas
-
-Declare signal schemas statically on [`defineWorkflow({ signals })`](/docs/reference/workflows/) or [`defineStep({ signals })`](/docs/reference/steps/). Both workflow-level and step-level schemas feed [`PipeClient.signal()`](/docs/reference/pipe-client/) and [`InferSignalPayload`](/docs/reference/pipe-client/#type-inference-helpers) compile-time typing automatically:
-
-```ts
-import { defineWorkflow } from "@we-are-singular/pipes"
-
 const EscalatedDecision = ManagerDecision.extend({ directorId: z.string().min(1) })
 
 export const expenseFlow = defineWorkflow({
   id: "expense-claim",
   state: ClaimState,
-  signals: {
-    manager_decision: ManagerDecision,
-  },
+  // Workflow-wide signal schema
+  signals: { manager_decision: ManagerDecision },
   steps: ({ step }) => [
-    step("verify", {
-      pipe: ({ next }) => next(),
-    }),
     step("approve", {
-      pipe: ({ signalName, signalData, waitFor, next, fail }) => {
-        if (signalName !== "manager_decision") return waitFor("manager_decision")
-        // Narrowed automatically from workflow-level `signals.manager_decision`:
+      // `run()` executes once; signal wakeups skip `run()` and re-enter `pipe()` directly
+      run: ({ state, ctx }) => ctx.notifier.requestApproval(state.claimId),
+      pipe: ({ output, signalName, signalData, waitFor, next, fail }) => {
+        // Always check `signalName` (not `!signalData`) so empty or falsy payloads never loop
+        if (signalName !== "manager_decision") {
+          return waitFor("manager_decision", {
+            meta: { requestId: output.requestId },
+            timeoutMs: 7 * 24 * 60 * 60 * 1000,
+            onTimeout: { goto: "escalate" },
+          })
+        }
         return signalData.approved
-          ? next({ approved: true })
+          ? next({ approved: true, reviewerNote: signalData.note })
           : fail("Declined", { code: "claim_declined", patch: { approved: false } })
       },
     }),
-    // Step-scoped override for a signal on one specific step:
     step("escalate", {
-      signals: {
-        manager_decision: EscalatedDecision,
-      },
-      pipe: ({ signalName, signalData, waitFor, next, fail }) => {
-        // Always check `signalName`, never `!signalData` — omitted payloads default to `null`.
+      // Pure wait step (omits `run`); step-level override adds `directorId` here only
+      signals: { manager_decision: EscalatedDecision },
+      pipe: ({ signalName, signalData, waitFor, done }) => {
         if (signalName !== "manager_decision") return waitFor("manager_decision")
-        // Narrowed automatically from step-level `EscalatedDecision` (including `signalData.directorId`):
-        return signalData.approved
-          ? next({ approved: true, reviewerNote: `Escalated by ${signalData.directorId}` })
-          : fail("Declined on escalation", { code: "claim_declined", patch: { approved: false } })
+        return done({
+          approved: signalData.approved,
+          reviewerNote: `Escalated by ${signalData.directorId}`,
+        })
       },
-    }),
-    step("payout", {
-      pipe: ({ done }) => done(),
     }),
   ],
 })
 ```
 
-Why check `signalName` instead of `if (!signalData)`?
-
-- [`client.signal()`](/docs/reference/pipe-client/) defaults omitted `data` to `null`. Checking `if (!signalData)` loops forever on `null`, `false`, `0`, or `""` payloads.
-- When `signals` schemas are declared on the step or enclosing inline workflow (with step schemas overriding workflow schemas for the same signal name), [`StepPipeContext`](/docs/reference/steps/) types `signalName` and `signalData` as a discriminated union. Checking `if (signalName === "manager_decision")` narrows `signalData` automatically in TypeScript with zero casts. Steps with no declared `signals` fall back to `{ signalName: string | undefined; signalData: unknown }`.
-
-Schema lookup order on resume:
+### Schema lookup order on resume
 
 1. `step.signals[signalName]`
 2. `workflow.signals[signalName]`
-3. Unvalidated JSON payload (if neither declares a schema)
+3. Unvalidated plain JSON (if neither declares a schema)
 
-Signal names must be non-empty with no leading or trailing whitespace (enforced at definition time with [`definition_error`](/docs/reference/errors/)).
-
-<Aside type="caution" title="Validate at your API edge to avoid failing parked runs">
-  Declarative `signals` schemas run on the **worker on resume**, not inside `client.signal()` (which checks only JSON serializability). An invalid payload consumes the signal and **fails the run terminally** (`code: "signal_validation_failed"`). For user forms and webhooks that expect HTTP `400` without failing the run, validate with the same schema in your HTTP/BFF route before calling `client.signal()`.
+<Aside type="caution" title="Validate user input at your HTTP route too">
+  Declarative `signals` schemas run on the **worker on resume**, not inside `client.signal()` (which checks JSON serializability). An invalid signal consumes the event and **fails the run** with `signal_validation_failed`. If an approval form or webhook should return HTTP `400` without failing the run, validate with the same schema in your API route before calling `client.signal()`. If a bad signal does fail a run, recover it with [`client.retry()`](/docs/cancellation/#recovering-failed-or-canceled-runs-with-clientretry).
 </Aside>
 
-<Aside type="note" title="Inline waitFor(name, { schema }) is deprecated">
-  Inline `{ schema }` inside `waitFor()` cannot serialize across restarts and is ignored at runtime. Declare schemas on `defineWorkflow({ signals })` or `step({ signals })`.
-</Aside>
+## Race-free buffered delivery
 
-## Race-free delivery
-
-Sending a signal right after `trigger()`—before the worker parks—never loses the signal:
+Calling `client.signal()` right after `trigger()`, even before the worker reaches `waitFor()`, never loses the signal.
 
 <SignalProtocolDiagram />
 
-- **Durable buffer first:** `client.signal()` validates JSON serializability (`400` [`signal_invalid`](/docs/reference/errors/)), rejects terminal runs (`410` [`run_finished`](/docs/reference/errors/)), and persists the signal before returning a [`SignalReceipt`](/docs/reference/pipe-client/).
-- **`receipt.status`:** `"delivered"` (`delivered: true`) means the run was parked and woke immediately; `"pending"` (`delivered: false`) means the signal buffered safely until the run parks on that signal name.
-- **No lost wakes:** Before parking on `waitFor(name)`, the worker drains the oldest buffered signal for `(runId, name)` immediately—and checks buffered signals before declaring `wait_timeout`.
+- **Buffered first:** `client.signal()` checks JSON serializability (`400 signal_invalid`), rejects terminal runs (`410 run_finished`), and saves the signal in the database before returning a `SignalReceipt`.
+- **Receipt status:** `receipt.status === "delivered"` (`delivered: true`) means the run was waiting and woke immediately. `receipt.status === "pending"` (`delivered: false`) means the signal is buffered FIFO until the run reaches `waitFor(name)`.
+- **No lost wakeups:** Before parking on `waitFor(name)` (and before declaring `wait_timeout`), the worker checks for any buffered signal matching `(runId, name)` and consumes the oldest one immediately.
 
 ## Sending signals with `client.signal()`
 
-In-process [`server.client`](/docs/reference/pipe-client/), direct-database [`PipeClient.open`](/docs/reference/pipe-client/#pipeclientopen), and remote [`PipeClient.http`](/docs/reference/pipe-client/#pipeclienthttp) share the exact same typed signature:
+In-process `server.client`, `PipeClient.open()`, and remote `PipeClient.http()` all share the same method:
 
 ```ts
 const receipt = await client.signal(
@@ -168,165 +107,108 @@ const receipt = await client.signal(
   "manager_decision",
   { approved: true, note: "Looks good" },
   {
-    idempotencyKey: `approval-${approvalEventId}`,
+    idempotencyKey: `approval-${eventId}`, // Safe against webhook/button retries
     patch: { reviewerId: "mgr-7" },
     note: "Approved via Slack button",
   }
 )
-
-console.log(receipt)
-// {
-//   id: "...",
-//   runId: "...",
-//   name: "manager_decision",
-//   status: "delivered" | "pending",
-//   createdAt: "...",
-//   delivered: true,
-//   duplicate: false
-// }
 ```
 
-### [`SignalOptions`](/docs/reference/pipe-client/)
+### `SignalOptions`
 
-- **`idempotencyKey`:** Guarantees at-most-once delivery across retries and webhook replays. Matching `(runId, name, idempotencyKey)` replays return the original `SignalReceipt` with `duplicate: true` (even after the run finishes); mismatched content throws `409` [`idempotency_conflict`](/docs/reference/errors/).
-- **`patch`:** Plain JSON object (not an Immer callback) merged into `state` and validated against `workflow.state` on consume. Invalid patches fail the run with [`state_validation_failed`](/docs/reference/errors/).
-- **`goto`:** Target step ID to jump to instead of resuming the parked step's `pipe()`. Payload validation still uses the **parked** step's `signals` schema. Every explicit `goto` (including self-`goto`) increments `visit`, enforces `maxVisits`, and runs the target step from `run()`.
-- **`note`:** Audit note recorded on the `signal_received` [`TransitionRecord`](/docs/reference/runs/#transitionrecord).
+| Option | Type | Purpose |
+| --- | --- | --- |
+| **`idempotencyKey`** | `string` | Deduplicates retries for `(runId, signalName, idempotencyKey)`. Replays return a receipt with `duplicate: true` and the signal's **current** status (`delivered` once consumed, or `expired` if the run ended before consuming it), even after the run finishes. Different payloads with the same key throw `409 idempotency_conflict`. |
+| **`patch`** | Plain JSON object | Merged into `state` and validated against `workflow.state` when consumed. Invalid patches fail the run with `state_validation_failed`. |
+| **`goto`** | Step ID | Jumps to another step instead of resuming the parked step's `pipe()`. Validates the payload against the parked step's schema, increments `visit`, checks `maxVisits`, and starts the target step at `run()`. Only the target step's `pipe()` receives `signalName` and `signalData`; `run()` does not. |
+| **`note`** | `string` | Audit note stored on the `signal_received` transition record. |
 
-### Webhook callback pattern
+### Correlating webhooks
 
-Correlate asynchronous callbacks (Stripe, GitHub, DocuSign) by setting `externalKey` on `trigger()` (or passing `run.id` in provider metadata), then forwarding the provider delivery ID as `idempotencyKey`:
+Tag runs with `externalKey` on `trigger()` (or store `run.id` in your provider's metadata), look up the run, and pass the provider's delivery ID as `idempotencyKey`. Omit `status: "waiting"` from `listRuns()` so webhooks that arrive while the run is still `pending` or `running` are buffered instead of dropped. Because `listRuns()` returns runs newest-first, `runs[0]` is the latest run for that key:
 
 ```ts
-// Inside your verified webhook HTTP route:
 const { data: runs } = await client.listRuns(
-  {
-    workflowId: "invoice-payment",
-    externalKey: event.invoiceId,
-    status: "waiting",
-  },
+  { workflowId: "invoice-payment", externalKey: event.invoiceId },
   { limit: 1 }
 )
-const run = runs[0]
-if (run) {
-  await client.signal(run.id, "payment_settled", parsedPayload, {
+if (runs[0]) {
+  await client.signal(runs[0].id, "payment_settled", parsedPayload, {
     idempotencyKey: `webhook:${event.deliveryId}`,
   })
 }
 ```
 
-See [Webhooks](/docs/cookbook/webhooks/) for a complete runnable callback recipe, and [Delays & timeouts](/docs/cookbook/delays-and-timeouts/) for reminder timeout patterns.
-
-### Reading signal data in the resumed `pipe()`
-
-Without `goto`, the parked step resumes directly into `pipe()` with `attempt = 1`, `infraAttempt = 1`, preserved `input` and `output`, `signalName`, and `signalData`, while `run.stepVisits[stepId]` remains `1`. A `waitFor()` + `signal()` cycle persists two [`StepAttemptRecord`](/docs/reference/runs/#stepattemptrecord) rows in `listSteps()`: the first row records `status: "waiting"` and `directive: "wait"` when parking, and the second records `status: "succeeded"` (or `"failed"` on `fail()`) on resume. Both `signalName` and `signalData` clear on the next transition—persist values later steps need into `state` via `next({ ... })` or `patch`.
-
-## Handling wait timeouts (`onTimeout`)
-
-| `onTimeout` policy | Outcome | State-machine behavior |
-| --- | --- | --- |
-| **`"fail"` (default)** | `wait_timeout` | Fails the run with [`wait_timeout`](/docs/reference/errors/) and marks the attempt failed. |
-| **`"retry"`** | `wait_timeout` | Resumes the **same** step's `pipe()` directly (without re-running `run()`) with `attempt = 1`, unchanged `visit`, preserved `input`/`output`, `signalName = undefined`, `signalData = undefined`, and `timedOutSignal` set to the timed-out signal name. Counts against `maxTransitions`. |
-| **`{ goto: stepId }`** | `wait_timeout` | Jumps to `stepId` (executing `run` + `pipe`) with `timedOutSignal` set to the timed-out signal name, incrementing `visit` and enforcing `maxVisits` and `maxTransitions`. |
-
-[`StepPipeContext.timedOutSignal`](/docs/reference/steps/) (`string | undefined`) is `undefined` on initial entry, normal transitions, and after a real signal arrives, and is set to the timed-out signal name when `onTimeout: "retry"` or `onTimeout: { goto }` fires. That lets single-wait `onTimeout: "retry"` steps branch directly on timeout without synthetic state flags:
+If your provider supports custom metadata (such as Stripe `PaymentIntent.metadata`), store `run.id` there and signal the run directly without a lookup:
 
 ```ts
-const awaitApproval = step({
-  id: "await_approval",
-  signals: { approval: ManagerDecision },
-  pipe: ({ signalName, signalData, timedOutSignal, waitFor, next, fail }) => {
-    if (signalName === "approval") {
-      return signalData.approved
-        ? next({ approved: true })
-        : fail("Declined", { code: "claim_declined", patch: { approved: false } })
-    }
-
-    if (timedOutSignal === "approval") {
-      // Atomically persist a timeout note to state and fail the run in one transition.
-      return fail("Approval timed out", {
-        code: "approval_timeout",
-        note: "Approval timed out",
-        patch: draft => {
-          draft.notes.push("Timed out waiting for approval")
-        },
-      })
-    }
-
-    return waitFor("approval", {
-      timeoutMs: 24 * 60 * 60 * 1000,
-      onTimeout: "retry",
-    })
-  },
+const runId = event.data.object.metadata.runId
+await client.signal(runId, "payment_settled", parsedPayload, {
+  idempotencyKey: `stripe:${event.id}`,
 })
 ```
 
-To **retry a wait once and fail (or escalate) on the second timeout** without synthetic state flags, arm `onTimeout: "retry"` on the first wait and `onTimeout: "fail"` (or `onTimeout: { goto: "escalate" }`) when `timedOutSignal` is set:
+See the [Webhooks cookbook](/docs/cookbook/webhooks/) for a complete annotated implementation.
+
+## Handling wait timeouts (`onTimeout` and `timedOutSignal`)
+
+Every `waitFor()` defaults to a 14-day timeout (`1_209_600_000ms`) with `onTimeout: "fail"`. You can customize `onTimeout`:
+
+| `onTimeout` | Behavior on expiry |
+| --- | --- |
+| **`"fail"`** *(default)* | Fails the run with `code: "wait_timeout"`. |
+| **`"retry"`** | Re-enters the same step's `pipe()` directly (without re-running `run()`) with `timedOutSignal` set to the signal name. Counts against `maxTransitions`. |
+| **`{ goto: stepId }`** | Jumps to `stepId`, executing `run()` then `pipe()`. Only `pipe()` receives `timedOutSignal`; `run()` does not. Increments `visit` and checks `maxVisits` and `maxTransitions`. |
+
+To allow one reminder window and fail on the second timeout without extra state flags, branch on `timedOutSignal`:
 
 ```ts
-const awaitApproval = step({
-  id: "await_approval",
-  signals: { approval: ManagerDecision },
-  pipe: ({ signalName, signalData, timedOutSignal, waitFor, next, done }) => {
-    if (signalName === "approval") {
-      return signalData.approved ? next({ approved: true }) : done({ approved: false })
-    }
-
-    if (timedOutSignal === "approval") {
-      // First window timed out: park one final time and fail (or `{ goto: "escalate" }`) if it times out again.
-      return waitFor("approval", {
-        timeoutMs: 24 * 60 * 60 * 1000,
-        onTimeout: "fail",
-      })
-    }
-
-    return waitFor("approval", {
-      timeoutMs: 24 * 60 * 60 * 1000,
-      onTimeout: "retry",
-    })
-  },
-})
+pipe: ({ signalName, signalData, timedOutSignal, waitFor, next, done }) => {
+  if (signalName === "approval") {
+    return signalData.approved ? next({ approved: true }) : done({ approved: false })
+  }
+  if (timedOutSignal === "approval") {
+    // Second and final window: fail (or `{ goto: "escalate" }`) if it times out again
+    return waitFor("approval", { timeoutMs: 24 * 60 * 60 * 1000, onTimeout: "fail" })
+  }
+  return waitFor("approval", { timeoutMs: 24 * 60 * 60 * 1000, onTimeout: "retry" })
+}
 ```
 
-When sending three or more reminders across repeated `onTimeout: "retry"` cycles (where `visit` stays unchanged and `attempt` resets to `1`), combine `timedOutSignal` with a reminder counter patched onto `state` via `waitFor(name, { patch })`.
+For three or more reminders, combine `timedOutSignal` with a counter updated via `waitFor("approval", { patch: s => { s.reminders += 1 } })`. Each `onTimeout: "retry"` wakeup counts toward `workflow.maxTransitions` (default `25`, max `300`), so raise `maxTransitions` for multi-day reminder loops. Note that `step.timeoutMs` only limits active `run()` and `pipe()` execution time, not the duration spent parked in `waitFor()`. See [Delays & SLA timeouts](/docs/cookbook/delays-and-timeouts/).
 
-## Durable delays with `delayMs` and cancellation
+## Durable delays with `delayMs`
 
-Use optional `delayMs` (finite, `>= 0`) on [`next()`](/docs/reference/directives/), [`goto()`](/docs/reference/directives/), or [`retry()`](/docs/reference/directives/) to sleep durably at zero worker slots before moving the cursor:
+To sleep for a fixed duration instead of waiting for a signal, pass `delayMs` to [`next()`](/docs/directives/next/), [`goto()`](/docs/directives/goto/), or [`retry()`](/docs/directives/retry/):
 
 ```ts
 const cooldown = step({
   id: "cooldown",
   pipe: ({ next }) =>
-    next(
-      { reminderQueued: true },
-      { delayMs: 24 * 60 * 60 * 1000, note: "Wait 24h before sending reminder" }
-    ),
+    next({ reminderQueued: true }, { delayMs: 24 * 60 * 60 * 1000, note: "Wait 24h" }),
 })
 ```
 
-- `next(patch, { delayMs })` commits `patch`, records `StepAttemptRecord.status = "succeeded"` with the step's validated `output`, sets `run.status = "sleeping"` (with `run.currentStep` already pointing at the destination `steps[i + 1]`, or staying on the final step when delaying completion), frees the worker slot and any entity lock, and executes `steps[i + 1]` (or completes on the final step) once `delayMs` elapses.
-- Use `goto(target, { delayMs, input?, patch? })` to sleep before jumping to another step, or `retry({ delayMs, input?, patch? })` to sleep before re-running the current step.
-- [`client.cancel(runId)`](/docs/reference/pipe-client/) cancels a `waiting` or `sleeping` run immediately; future signals reject with `410 run_finished` and expired timers do nothing.
+Calling [`client.cancel(runId)`](/docs/cancellation/) commits `"canceled"` to the database immediately, so future signals reject with `410 run_finished`. Local workers abort at once; remote PostgreSQL workers abort via `LISTEN`/`NOTIFY` (or on the `15_000ms` `worker.cancelCheckMs` fallback poll).
 
-<Aside type="note" title="Timer sweep cadence (~1s)">
-  Both `wait_timeout` expiry and `delayMs` wakeups—as well as idle `PipeServer.stop()` drains—follow [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s ~1s background sweep loop. Sub-second timeouts or delays fire on the next ~1s sweep tick rather than with millisecond precision.
+<Aside type="note" title="Timer precision (~1 second)">
+  Wait timeouts and `delayMs` sleeps are checked on OpenWorkflow's ~1-second background sweep. Sub-second delays fire on the next ~1s tick rather than with millisecond precision.
 </Aside>
 
 <CardGrid>
   <LinkCard
+    title="waitFor() directive"
+    href="/docs/directives/wait-for/"
+    description="Parameter-by-parameter drill-down for waitFor()."
+  />
+  <LinkCard
     title="Webhooks recipe"
     href="/docs/cookbook/webhooks/"
-    description="Runnable webhook correlation and idempotent signal delivery pattern."
+    description="Correlate provider webhooks and deliver idempotent signals."
   />
   <LinkCard
-    title="Delays & timeouts recipe"
+    title="Delays & SLA timeouts"
     href="/docs/cookbook/delays-and-timeouts/"
-    description="Use delayMs sleeps, timedOutSignal, and onTimeout policies for reminder flows."
-  />
-  <LinkCard
-    title="Errors & retries"
-    href="/docs/errors-and-retries/"
-    description="How fail(), retry(), step.retryPolicy, and NonRetriableError interact."
+    description="Build multi-step reminders and escalation paths."
   />
 </CardGrid>

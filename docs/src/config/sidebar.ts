@@ -2,7 +2,7 @@ import type { StarlightUserConfig } from "@astrojs/starlight/types"
 
 /**
  * Three top-level Starlight documentation areas rendered by DocsSidebar's area switcher:
- * Learn, Adapters, and Reference (55 documentation slugs).
+ * Learn, Adapters, and Reference.
  */
 export const docsSidebar: NonNullable<StarlightUserConfig["sidebar"]> = [
   {
@@ -22,9 +22,29 @@ export const docsSidebar: NonNullable<StarlightUserConfig["sidebar"]> = [
       {
         label: "Building workflows",
         items: [
-          { label: "Workflows & state", slug: "docs/workflows" },
-          { label: "Steps", slug: "docs/steps" },
-          { label: "Directives & loops", slug: "docs/directives" },
+          { label: "Context & dependencies", slug: "docs/context" },
+          { label: "Workflows", slug: "docs/workflows" },
+          { label: "State & patches", slug: "docs/state-and-patches" },
+          {
+            label: "Steps",
+            items: [
+              { label: "Steps overview", slug: "docs/steps" },
+              { label: "The run() handler", slug: "docs/steps/run" },
+              { label: "The pipe() handler", slug: "docs/steps/pipe" },
+            ],
+          },
+          {
+            label: "Directives",
+            items: [
+              { label: "Overview & loop limits", slug: "docs/directives" },
+              { label: "next()", slug: "docs/directives/next" },
+              { label: "done()", slug: "docs/directives/done" },
+              { label: "goto()", slug: "docs/directives/goto" },
+              { label: "retry()", slug: "docs/directives/retry" },
+              { label: "waitFor()", slug: "docs/directives/wait-for" },
+              { label: "fail()", slug: "docs/directives/fail" },
+            ],
+          },
           { label: "Signals & waits", slug: "docs/signals" },
           { label: "Scheduling", slug: "docs/scheduling" },
           { label: "Errors & retries", slug: "docs/errors-and-retries" },

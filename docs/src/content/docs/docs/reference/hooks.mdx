@@ -5,158 +5,156 @@ description: Reference for PipeHooks, RunEvent, StepEvent, TransitionEvent, Wait
 
 import { Aside } from "@astrojs/starlight/components"
 
-Pipes uses `hookable` to expose 14 typed lifecycle hooks on [`PipeServer.hooks`](/docs/reference/pipe-server/#lifecycle-methods-and-properties) (or via [`PipeServerOptions.hooks`](/docs/reference/pipe-server/#pipeserveroptions)). Every run, step, transition, and wait event carries `workflowId` and `externalKey` so you can tag OpenTelemetry spans, record Prometheus/StatsD metrics, push real-time UI updates, or fire pager alerts without extra database lookups. All hook types on this page are exported from `@we-are-singular/pipes`. See [Lifecycle hooks](/docs/deploying/hooks/) and [Telemetry & metrics](/docs/deploying/telemetry/) for end-to-end observability recipes.
+Pipes exposes 15 typed lifecycle hooks via `hookable` on [`PipeServer.hooks`](/docs/reference/pipe-server/#lifecycle-methods-and-properties) and [`PipeServerOptions.hooks`](/docs/reference/pipe-server/#pipeserveroptions). Every run, step, transition, and wait payload includes `workflowId` and `externalKey` so you can attach traces, metrics, alerts, and UI updates without extra database reads.
+
+All hook types on this page are exported from `@we-are-singular/pipes`. For production recipes, see [Lifecycle hooks](/docs/deploying/hooks/) and [Telemetry & metrics](/docs/deploying/telemetry/).
 
 ## `PipeHooks`
 
-Register handlers either in `new PipeServer({ hooks })` (required to catch `"server:ready"`) or dynamically on `server.hooks`. Every handler may be synchronous or `async`, and `server.hooks.hook(...)` returns an unsubscribe function.
+Register handlers in `new PipeServer({ hooks })` (required to catch `"server:ready"`) or anytime on `server.hooks`. Handlers may be sync or `async`. `server.hooks.hook(...)` returns an unsubscribe function.
 
 ```ts
 import { PipeServer, type PipeHooks } from "@we-are-singular/pipes"
 
-// 1. Register at construction time (captures "server:ready")
 const server = new PipeServer({
   workflows: [orderWorkflow],
   hooks: {
     "server:ready": () => metrics.gauge("worker.ready", 1),
-    "workflow:fail": async event => {
-      await alerts.notify(
-        `[${event.workflowId}] Run ${event.runId} (${event.externalKey ?? "no-key"}) failed at ${event.currentStep}: ${event.error?.code}`
-      )
-    },
-    "wait:parked": async event => {
-      await notifications.sendApprovalTask({
-        workflowId: event.workflowId,
-        externalKey: event.externalKey,
-        runId: event.runId,
-        signal: event.waiting.signal,
-        meta: event.waiting.meta,
-      })
-    },
+    "workflow:fail": async e => alerts.notify(`[${e.workflowId}] ${e.runId} failed: ${e.error?.code}`),
+    "wait:parked": async e => notifications.sendTask({ runId: e.runId, signal: e.waiting.signal, meta: e.waiting.meta }),
   },
 })
 
-// 2. Register anytime after construction (returns an unsubscribe function)
+// Dynamic subscription (returns unsubscribe function)
 const off = server.hooks.hook("step:after", event => {
-  console.log(event.workflowId, event.externalKey, event.runId, event.stepId, event.outcome.kind)
+  if (event.outcome.kind !== "directive") return
+  console.log(event.workflowId, event.runId, event.stepId, event.outcome.directive.kind)
 })
 
-// 3. Extract a standalone handler with explicit hook typing
-const onStepError: PipeHooks["step:error"] = event => {
-  metrics.increment("pipes.step.errors", {
-    workflow: event.workflowId,
-    step: event.stepId,
-    code: event.error.code,
-  })
+// Standalone typed handler
+const onStepError: PipeHooks["step:error"] = e => {
+  metrics.increment("pipes.step.errors", { workflow: e.workflowId, step: e.stepId, code: e.error.code })
 }
 server.hooks.hook("step:error", onStepError)
 ```
 
 <Aside type="tip" title='Typing "step:after" handlers cleanly'>
-  Let TypeScript infer the event parameter inline (`server.hooks.hook("step:after", event => { ... })`), or annotate an extracted handler with `const onStepAfter: PipeHooks["step:after"] = event => { ... }`.
+  Let TypeScript infer `event` inline (`server.hooks.hook("step:after", event => { ... })`), or annotate an extracted handler with `PipeHooks["step:after"]`.
 </Aside>
 
 ## Event types
 
-Workflow, step, transition, and wait hooks share six exported read-only payload types. Every event carries `workflowId: string` and `externalKey: string | null` for routing, metric tagging, and UI push channels. Treat hook payloads as immutable snapshots — never mutate `event.state` inside a hook handler.
+Workflow, step, transition, and wait hooks share six read-only payload types. Every payload includes `workflowId: string` and `externalKey: string | null`. Treat payloads as immutable and never mutate `event.state`.
 
 ```ts
-// Track active spans across step:before / step:after / step:error using StepEvent.stepKey
 const activeSpans = new Map<string, Span>()
 
-server.hooks.hook("step:before", event => {
-  // StepEvent: { runId, workflowId, externalKey, stepId, stepKey, visit, attempt, infraAttempt }
-  activeSpans.set(event.stepKey, tracer.startSpan(`${event.workflowId}:${event.stepId}`, {
-    attributes: {
-      runId: event.runId,
-      workflowId: event.workflowId,
-      externalKey: event.externalKey ?? "",
-      visit: event.visit,
-      attempt: event.attempt,
-    },
+function finishSpan(stepKey: string, outcome: string) {
+  const span = activeSpans.get(stepKey)
+  if (!span) return
+  span.setAttribute("outcome", outcome)
+  span.end()
+  activeSpans.delete(stepKey)
+}
+
+server.hooks.hook("step:before", e => {
+  activeSpans.set(e.stepKey, tracer.startSpan(`${e.workflowId}:${e.stepId}`, {
+    attributes: { runId: e.runId, visit: e.visit, attempt: e.attempt },
   }))
 })
 
-server.hooks.hook("step:after", event => {
-  // StepEvent + { outcome: DurableStepOutcome }
-  const span = activeSpans.get(event.stepKey)
-  span?.setAttribute("outcome", event.outcome.kind)
-  span?.end()
-  activeSpans.delete(event.stepKey)
+server.hooks.hook("step:after", e => finishSpan(e.stepKey, e.outcome.kind))
+// Also clean up on thrown errors and run cancellation so spans never leak
+server.hooks.hook("step:error", e => finishSpan(e.stepKey, e.error.code))
+server.hooks.hook("workflow:cancel", e => {
+  for (const key of activeSpans.keys()) {
+    if (key.startsWith(`${e.runId}:`)) finishSpan(key, "canceled")
+  }
 })
 
-server.hooks.hook("step:transition", event => {
-  // TransitionEvent: TransitionRecord minus database id, plus workflowId and externalKey
-  auditStream.publish({
-    workflowId: event.workflowId,
-    externalKey: event.externalKey,
-    runId: event.runId,
-    seq: event.seq,
-    route: `${event.fromStep ?? "start"} -> ${event.toStep ?? "end"}`,
-    outcome: event.outcome,
-    patchCount: event.patches?.length ?? 0,
-  })
-})
-
-server.hooks.hook("workflow:complete", event => {
-  // RunEvent: PipeRun snapshot using runId instead of id (includes input & output; omits timestamps and workflowVersion)
-  metrics.histogram("pipes.run.duration_ms", event.metrics.durationMs, {
-    workflowId: event.workflowId,
-    transitions: String(event.totalTransitions),
-  })
+server.hooks.hook("workflow:complete", e => {
+  metrics.histogram("pipes.run.duration_ms", e.metrics.durationMs, { workflowId: e.workflowId })
 })
 ```
 
 | Payload type | Used by | Exact fields |
 | --- | --- | --- |
 | `RunEvent` | `"workflow:start"`, `"workflow:complete"`, `"workflow:stop"`, `"workflow:fail"`, `"workflow:cancel"` | `{ runId, workflowId, externalKey, retriedFromRunId, scheduleId, stopAfter, status, currentStep, state, input, output, waiting, error, metrics, totalTransitions, stepVisits, transitionSeq }` (same as [`PipeRun`](/docs/reference/runs/#piperun) with `runId` instead of `id` and without `workflowVersion` or ISO timestamps). |
-| `StepEvent` | `"step:before"`, `"step:after"` (`+ { outcome }`), `"step:error"` (`+ { error }`) | `{ runId, workflowId, externalKey, stepId, stepKey, visit, attempt, infraAttempt }` — `workflowId: string`, `externalKey: string \| null`, and `stepKey` uniquely pairs `"step:before"` with `"step:after"` or `"step:error"`. |
-| `TransitionEvent` | `"step:transition"` | `{ runId, workflowId, externalKey, seq, stepKey, fromStep, toStep, fromStatus, toStatus, outcome, visit, attempt, patches, note, metrics, createdAt }` — same as [`TransitionRecord`](/docs/reference/runs/#transitionrecord) without database `id`, plus `workflowId: string` and `externalKey: string \| null`. |
-| `WaitParkedEvent` | `"wait:parked"` | `{ runId, workflowId, externalKey, waiting }` (`workflowId: string`, `externalKey: string \| null`, `waiting:` [`WaitInfo`](/docs/reference/runs/#piperun)). |
-| `WaitResolvedEvent` | `"wait:resolved"` | `{ runId, workflowId, externalKey, signal, data }` (`workflowId: string`, `externalKey: string \| null`, `signal: string`, `data: unknown`). |
-| `WaitTimeoutEvent` | `"wait:timeout"` | `{ runId, workflowId, externalKey, signal, stepId }` (`workflowId: string`, `externalKey: string \| null`, `signal: string`, `stepId: string`). |
+| `StepEvent` | `"step:before"`, `"step:after"` (`+ { outcome }`), `"step:error"` (`+ { error }`) | `{ runId, workflowId, externalKey, stepId, stepKey, visit, attempt, infraAttempt }`. `stepKey` uniquely pairs `"step:before"` with `"step:after"` or `"step:error"`. |
+| `TransitionEvent` | `"step:transition"` | `{ runId, workflowId, externalKey, seq, stepKey, fromStep, toStep, fromStatus, toStatus, outcome, visit, attempt, patches, note, metrics, createdAt }` (same as [`TransitionRecord`](/docs/reference/runs/#transitionrecord) without `id`, plus `workflowId` and `externalKey`). |
+| `WaitParkedEvent` | `"wait:parked"` | `{ runId, workflowId, externalKey, waiting }` (`waiting:` [`WaitInfo`](/docs/reference/runs/#piperun)). |
+| `WaitResolvedEvent` | `"wait:resolved"` | `{ runId, workflowId, externalKey, signal, data }` (`signal: string`, `data: unknown`). |
+| `WaitTimeoutEvent` | `"wait:timeout"` | `{ runId, workflowId, externalKey, signal, stepId }`. |
+
+(`PipeHookName` is the union of all 15 hook names; `PipeHookRegistry` is the `server.hooks` registry type.)
+
+`DurableStepOutcome` (used on `"step:after"`'s `event.outcome`, though not re-exported by name from `@we-are-singular/pipes`) is a 5-variant union discriminated on `kind`:
+
+- `"directive"` (`{ kind, phase, directive, input?, output?, state, patches, metrics }`): step returned a branded directive (`next`, `goto`, `retry`, `wait`, `done`, or `fail`).
+- `"infra_retry"` (`{ kind, phase?, input?, output?, delayMs, error, metrics }`): retriable error or `step_timeout` scheduled under `step.retryPolicy`.
+- `"shutdown_yield"` (`{ kind, phase?, input?, metrics }`): worker yielded during `PipeServer.stop()`.
+- `"aborted"` (`{ kind, phase?, input?, reason: "cancel" | "lease_lost", metrics }`): attempt aborted due to cancel or lost lease.
+- `"failed"` (`{ kind, phase?, input?, output?, error, metrics }`): fatal step failure.
+
+`"step:after"` only fires for `"directive"` outcomes, so narrow `event.outcome` before reading `directive`, `state`, or `patches`:
+
+```ts
+server.hooks.hook("step:after", event => {
+  if (event.outcome.kind !== "directive") return
+  metrics.increment("pipes.directive", { kind: event.outcome.directive.kind })
+})
+```
 
 ## All 15 lifecycle hooks
 
 | Hook name | Handler payload | Timing |
 | --- | --- | --- |
-| `"server:ready"` | *(none)* | After [`PipeServer.start()`](/docs/reference/pipe-server/#lifecycle-methods-and-properties) opens the database, worker, cancel subscription, and optional HTTP listener. Register via `options.hooks` to receive it. |
-| `"server:stopping"` | *(none)* | At the start of `PipeServer.stop()`, after closing attached HTTP servers and before draining active runs. |
-| `"server:stopped"` | *(none)* | At the end of `PipeServer.stop()`, after draining runs, closing connections, and flushing logs. |
-| `"workflow:start"` | `RunEvent` | When the first step of a run (`transitionSeq === 0`) begins execution, right before `"step:before"`. |
-| `"workflow:complete"` | `RunEvent` | After a transition commits terminal status `"completed"` (natural `done()` or final-step `next()`, with final `output` populated). |
+| `"server:ready"` | None | After [`PipeServer.start()`](/docs/reference/pipe-server/#lifecycle-methods-and-properties) opens the database, worker, cancel subscription, and optional HTTP listener. Register in `options.hooks` to receive it. |
+| `"server:stopping"` | None | At the start of `PipeServer.stop()`, after closing attached HTTP servers and before draining active runs. |
+| `"server:stopped"` | None | At the end of `PipeServer.stop()`, after draining runs, closing connections, and flushing logs. |
+| `"workflow:start"` | `RunEvent` | When a run's first step (`transitionSeq === 0`) begins, right before `"step:before"`. |
+| `"workflow:complete"` | `RunEvent` | After a transition commits terminal status `"completed"` (`done()` or final-step `next()`, with `output` populated). |
 | `"workflow:stop"` | `RunEvent` | After a `stopAfter` boundary intercepts an outgoing `next()` or `goto()` and commits terminal status `"stopped"` (with the stopped step's `output` populated). |
 | `"workflow:fail"` | `RunEvent` | After a transition commits terminal status `"failed"`, or after an unrecovered execution failure marks the run failed. |
-| `"workflow:cancel"` | `RunEvent` | After [`client.cancel()`](/docs/reference/pipe-client/#method-semantics) durably cancels a run, and on any worker node that aborts an actively running step due to a remote cancel. |
-| `"step:before"` | `StepEvent` | Right after the step attempt row is recorded and before [`ctx` resolution](/docs/reference/context/) and step execution begin. |
-| `"step:after"` | `StepEvent & { outcome: DurableStepOutcome }` | After a directive step outcome commits (including `next`, `goto`, `retry`, `waitFor`, `done`, and `fail`). |
-| `"step:error"` | `StepEvent & { error: RunError }` | After a retriable infrastructure error (`infra_retry`) or fatal step failure commits. |
-| `"step:transition"` | `TransitionEvent` | After any committed run transition (including signal resume, timeout, delayed final-step sleep, exhaustion, `fail()`, or completion). |
-| `"wait:parked"` | `WaitParkedEvent` | After an explicit [`waitFor()`](/docs/reference/directives/#pause-directive) directive commits and parks the run in `"waiting"`. Does **not** fire for [`onExhausted: { waitFor }`](/docs/reference/directives/#exhaustedpolicy). |
-| `"wait:resolved"` | `WaitResolvedEvent` | After a buffered or live signal wakes a parked wait and commits its transition. |
-| `"wait:timeout"` | `WaitTimeoutEvent` | After a parked wait expires and commits its [`onTimeout`](/docs/reference/directives/#waittimeoutpolicy) transition. |
+| `"workflow:cancel"` | `RunEvent` | After [`client.cancel()`](/docs/reference/pipe-client/#method-semantics) durably cancels a run, and on any worker node aborting an actively running step due to a remote cancel. |
+| `"step:before"` | `StepEvent` | After the step attempt row is recorded and before [`ctx` resolution](/docs/reference/context/) and step execution start. |
+| `"step:after"` | `StepEvent & { outcome: DurableStepOutcome }` | After a directive outcome commits (`next`, `goto`, `retry`, `waitFor`, `done`, or `fail`). |
+| `"step:error"` | `StepEvent & { error: RunError }` | After an `infra_retry` or fatal step failure commits. Does not fire on `wait_timeout` or `signal_validation_failed`. |
+| `"step:transition"` | `TransitionEvent` | After any committed transition (directive, signal resume, timeout, delayed final-step sleep, exhaustion, `stopAfter`, `fail()`, or completion). |
+| `"wait:parked"` | `WaitParkedEvent` | After a committed transition parks the run in `"waiting"`, including both explicit [`waitFor()`](/docs/reference/directives/#pause-directive) directives and [`onExhausted: { waitFor }`](/docs/reference/directives/#exhaustedpolicy). |
+| `"wait:resolved"` | `WaitResolvedEvent` | After a signal wakes a parked wait and commits its transition (fires before `"step:transition"`). |
+| `"wait:timeout"` | `WaitTimeoutEvent` | After a parked wait expires and commits its [`onTimeout`](/docs/reference/directives/#waittimeoutpolicy) transition (fires before `"step:transition"` and `"workflow:fail"`). |
 
 ### Commit ordering per step
 
-Step and transition hooks fire **only after** the matching database commit succeeds — never when a canceled or fenced execution loses its write race. After a step commits, hooks fire in this order:
+Step, wait, and transition hooks fire only after the database commit succeeds, never when a canceled or fenced attempt loses a write race.
+
+After a step attempt commits, hooks fire in this order:
 
 1. `"step:transition"`
-2. `"wait:parked"` *(only for an explicit `waitFor()` directive)*
-3. `"step:after"` *(on a directive)* **or** `"step:error"` *(on `infra_retry` or fatal failure)*
-4. `"workflow:complete"` *(if `"completed"`)*, `"workflow:stop"` *(if `"stopped"`)*, **or** `"workflow:fail"` *(if `"failed"`)*
+2. `"wait:parked"` *(whenever `status === "waiting"`, from explicit `waitFor()` or `onExhausted: { waitFor }`)*
+3. `"step:after"` *(directive)* or `"step:error"` *(`infra_retry` or fatal step failure)*
+4. `"workflow:complete"` (`"completed"`), `"workflow:stop"` (`"stopped"`), or `"workflow:fail"` (`"failed"`)
+
+After a parked wait resolves or times out, hooks fire in this order:
+
+1. `"wait:resolved"` *(signal)* or `"wait:timeout"` *(timeout)*
+2. `"step:transition"`
+3. `"wait:parked"` *(if the wait transition parks again, for example via `onExhausted: { waitFor }`)*
+4. `"workflow:fail"` *(if `onTimeout: "fail"`, exhaustion, or `signal_validation_failed` failed the run; `"step:error"` does not fire)*
 
 ## Delivery guarantees and error isolation
 
-- **At-least-once delivery:** Hooks run on the node that performs the work. A process crash around commit or replay boundaries can deliver a hook more than once, so side-effecting handlers must be idempotent.
-- **Sequential execution & error isolation:** Handlers registered for a hook execute sequentially in registration order and are awaited. If a handler throws or rejects, Pipes catches the error, logs a warning (`logger.warn`), runs all remaining handlers, and never fails the workflow run.
+- **At-least-once delivery:** Hooks fire on the node that performs the work. A crash near a commit or replay boundary can fire a hook more than once, so keep side-effecting handlers idempotent.
+- **Sequential execution and isolation:** Handlers run sequentially in registration order and are awaited. If a handler throws or rejects, Pipes logs a warning (`logger.warn`), runs the remaining handlers, and never fails the workflow run.
 
 ## Split-node cancel behavior
 
-In a split API + worker deployment ([`PipeApi.open()`](/docs/reference/pipe-api/#pipeapi) or [`PipeClient.open()`](/docs/reference/pipe-client/#pipeclientopen) separate from [`PipeServer`](/docs/reference/pipe-server/)):
+In a split API and worker setup ([`PipeApi.open()`](/docs/reference/pipe-api/#pipeapi) or [`PipeClient.open()`](/docs/reference/pipe-client/#pipeclientopen) separate from [`PipeServer`](/docs/reference/pipe-server/)):
 
-- Calling `client.cancel(runId)` emits `"workflow:cancel"` on the **canceling API/client node** (if `hooks` were configured there — `"workflow:cancel"` is the only hook `PipeClient.open()` and `PipeApi.open()` can ever emit).
-- On a remote `PipeServer` worker node, `"workflow:cancel"` emits **only when that worker has an actively executing step** for `runId` that is aborted by the cancel signal.
-- If a run is `"pending"`, `"waiting"`, or `"sleeping"` when canceled from a separate API node, `"workflow:cancel"` fires on the API node and does **not** fire on idle worker nodes.
-- In a single-process `PipeServer` calling `server.client.cancel(runId)`, `"workflow:cancel"` emits once on `server.hooks`.
+- Calling `client.cancel(runId)` fires `"workflow:cancel"` on the canceling API or client node if `hooks` are configured there. `"workflow:cancel"` is the only hook `PipeClient.open()` and `PipeApi.open()` can emit.
+- On a remote `PipeServer` worker, `"workflow:cancel"` fires only if that worker aborts an actively running step for `runId`.
+- Canceling a `"pending"`, `"waiting"`, or `"sleeping"` run from a separate API node fires `"workflow:cancel"` on the API node and not on idle workers.
+- In a single-process `PipeServer` calling `server.client.cancel(runId)`, `"workflow:cancel"` fires once on `server.hooks`.
 
-For testing hook deliveries deterministically, see [`recordedHooks()`, `hooksOf()`, and `waitForHook()`](/docs/reference/testing/#testpipeserver) in `@we-are-singular/pipes/testing`.
+For deterministic hook assertions in tests, see [`recordedHooks()`, `hooksOf()`, and `waitForHook()`](/docs/reference/testing/#testpipeserver) in `@we-are-singular/pipes/testing`.

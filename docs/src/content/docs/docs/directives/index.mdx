@@ -1,0 +1,134 @@
+---
+title: Directives & loops
+description: Control workflow flow from pipe() with six directives (next, done, goto, retry, waitFor, fail), durable delayMs sleeps, and hard loop limits.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+import IllustrationFigure from "../../../../components/docs/IllustrationFigure.astro"
+
+Every step's [`pipe()`](/docs/steps/pipe/) handler returns a **directive** that tells Pipes how to update state and where to move next. If you omit `pipe()`, Pipes calls `next()` automatically.
+
+Because every jump and retry is explicit and capped, workflow paths stay auditable and cannot loop forever.
+
+<IllustrationFigure
+  src="/illustrations/directives-switchyard.jpg"
+  alt="Green warp-pipe switchyard hub with a forward pipe, an underneath red loop-back pipe, a top brass pause valve with steam, and a red relief cap."
+  eyebrow="Directive Switchyard"
+  caption="Every transition chooses an explicit route: advance, loop back, pause for a signal, or terminate."
+/>
+
+## Choosing a directive
+
+Directives fall into three groups: **Move** (`next`, `goto`, `retry`), **Pause** (`waitFor`), and **Terminate** (`done`, `fail`).
+
+| Directive | Signature | Use when you want to… | Guide |
+| --- | --- | --- | --- |
+| **`next`** | `next(patch?, { delayMs?, note? }?)` | Move to the next step in `steps[]` (or finish on the last step). | [`next()`](/docs/directives/next/) |
+| **`done`** | `done(patch?, { note? }?)` | Finish the run immediately from any step. | [`done()`](/docs/directives/done/) |
+| **`goto`** | `goto(stepId, { input?, patch?, delayMs?, note? }?)` | Jump forward or backward to another step by ID. | [`goto()`](/docs/directives/goto/) |
+| **`retry`** | `retry({ input?, patch?, delayMs?, note? }?)` | Re-run the current step (`run()` + `pipe()`) because its output missed business criteria. | [`retry()`](/docs/directives/retry/) |
+| **`waitFor`** | `waitFor(signal, { patch?, meta?, timeoutMs?, onTimeout? }?)` | Pause without holding a worker until an external signal arrives. | [`waitFor()`](/docs/directives/wait-for/) |
+| **`fail`** | `fail(message, { code?, patch?, note? }?)` | Stop the run as `"failed"` while committing a state patch and audit note. | [`fail()`](/docs/directives/fail/) |
+
+Invalid directive arguments (or returning anything other than a directive from `pipe()`) fail the run immediately with `NonRetriableError` (`code: "invalid_directive"`).
+
+## Durable delays with `delayMs`
+
+All three Move directives (`next`, `goto`, `retry`) accept an optional `delayMs` option (a finite number `>= 0`):
+
+```ts
+// Commit the state patch now, free the worker, and run the next step in 5 seconds
+return next({ queued: true }, { delayMs: 5_000, note: "Wait for cache refresh" })
+```
+
+- When `delayMs > 0`, Pipes saves the step's output as `"succeeded"`, commits `patch`, sets `run.status = "sleeping"`, frees the worker slot, and releases any `overlap: "queue"` lock until the timer fires.
+- On the **final** step, `next(patch, { delayMs })` parks in `"sleeping"` and emits a transition to `"completed"` once the timer elapses.
+- When `delayMs` is omitted or `0`, Pipes advances immediately without sleeping.
+
+## Loop limits (`maxAttempts`, `maxVisits`, `maxTransitions`)
+
+Three layered caps guarantee every `retry()` and `goto()` loop terminates:
+
+| Limit | Configured on | Default | What it counts | When exceeded |
+| --- | --- | --- | --- | --- |
+| **`maxAttempts`** | Step or `workflow.defaults` | `3` | Total semantic attempts in one visit (`1` initial run + retries via `retry()`) | Runs the step's `onExhausted` policy (`attempts_exhausted`) |
+| **`maxVisits`** | Step or `workflow.defaults` | `5` | Total entries into this step (including the initial run and `goto()` revisits) | Runs `targetStep`'s `onExhausted` policy (`cycle_limit_exceeded`) |
+| **`maxTransitions`** | Workflow | `25` (max `300`) | Total committed transitions in the run (parking on `waitFor()` costs `0`; waking costs `1`; `fail()` costs `1` and is never blocked by `maxTransitions`) | **Always fails** with `cycle_limit_exceeded` (hard ceiling) |
+
+### Configuring `onExhausted`
+
+Set `onExhausted` per step or in `workflow.defaults` to decide what happens when `maxAttempts` or `maxVisits` is reached:
+
+| Value | Behavior |
+| --- | --- |
+| **`"fail"`** *(default)* | Fails the run immediately (`attempts_exhausted` or `cycle_limit_exceeded`). |
+| **`{ waitFor: "signal_name", meta? }`** | Parks in `"waiting"` (fixed 14-day timeout, `onTimeout: "fail"`), merging `{ ...meta, exhausted: true, reason }` into `run.waiting.meta` (overwriting `exhausted`/`reason`). Resuming resets `attempt = 1` on `maxAttempts`. |
+| **`{ goto: "fallback_step" }`** | Jumps once to `fallback_step` with re-escalation disabled (replays `fallback_step`'s last saved input; fails with `step_input_missing` if it requires input and never ran). Still enforces `fallback_step.maxVisits` and `maxTransitions`. |
+
+When `onExhausted: { waitFor }` triggers on `maxVisits` (for example `canary -> goto("build")` hitting `build.maxVisits`), the run stays on `canary` with `waiting.stepId = "build"`, resumes `canary`'s `pipe()` when signaled, and does not reset `build`'s visit counter.
+
+```ts
+export const contentPipeline = defineWorkflow({
+  id: "content-pipeline",
+  state: PipelineState,
+  maxTransitions: 20,
+  defaults: { maxAttempts: 3, maxVisits: 4, onExhausted: "fail" },
+  steps: ({ step }) => [
+    step("draft", {
+      // 2 total attempts (1 initial run + 1 semantic retry); a 2nd `retry()` escalates to `escalate`
+      maxAttempts: 2,
+      onExhausted: { goto: "escalate" },
+      run: ({ state, ctx }) => ctx.checkContent(state.docId),
+      pipe: ({ output, next, retry }) =>
+        output.ready ? next() : retry({ delayMs: 2_000, note: "Waiting for content check" }),
+    }),
+    step("review", {
+      // Mid-array terminal branch: call `done()` explicitly so it does not fall into `escalate`.
+      // Because `review` omits `run()`, `run.output` will be `null`.
+      pipe: ({ done }) => done(),
+    }),
+    step("escalate", {
+      pipe: ({ done }) => done({ escalated: true }),
+    }),
+  ],
+})
+```
+
+### Where to put `maxVisits` in backward `goto()` loops
+
+`maxVisits` and `onExhausted` are checked on the **target** step being entered, not on the step calling `goto()`. In a backward loop (`build -> canary -> goto("build")`), put `maxVisits` and `onExhausted` on `build` (the loop entry target) so the cap triggers right when `canary` jumps back instead of running `build` an extra time.
+
+## Drill down by directive
+
+<CardGrid>
+  <LinkCard
+    title="next()"
+    href="/docs/directives/next/"
+    description="Advance linearly to the next step with optional state patches and durable delayMs."
+  />
+  <LinkCard
+    title="done()"
+    href="/docs/directives/done/"
+    description="Complete a run immediately from any step without falling through."
+  />
+  <LinkCard
+    title="goto()"
+    href="/docs/directives/goto/"
+    description="Jump forward or backward to named steps, replaying or overriding inputs."
+  />
+  <LinkCard
+    title="retry()"
+    href="/docs/directives/retry/"
+    description="Re-run the current step within the same visit under maxAttempts and onExhausted."
+  />
+  <LinkCard
+    title="waitFor()"
+    href="/docs/directives/wait-for/"
+    description="Pause runs without holding workers, attach UI metadata, and handle timeouts."
+  />
+  <LinkCard
+    title="fail()"
+    href="/docs/directives/fail/"
+    description="Fail runs cleanly with atomic state patches, error codes, and preserved step output."
+  />
+</CardGrid>

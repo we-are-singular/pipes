@@ -1,0 +1,182 @@
+---
+title: Context & dependencies
+description: Pass services, database clients, and AI SDKs into workflow steps with defineContext(), ambient PipeRegister types, and automatic async cleanup.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Workflow state must stay plain JSON so Pipes can save and replay it across restarts. Keep everything else—database pools, HTTP clients, AI SDKs, browsers, and internal services—in **context** (`ctx`) using [`defineContext()`](/docs/reference/context/).
+
+You wire `ctx` once, register its type on `PipeRegister`, and pass it to `PipeServer`. Every step then receives typed `ctx` inside both [`run()`](/docs/steps/run/) and [`pipe()`](/docs/steps/pipe/).
+
+## Register `ctx` once with `PipeRegister`
+
+Put your context definition in `src/ctx.ts` and augment `PipeRegister`. Every `defineStep`, `defineWorkflow`, and `new PipeServer(...)` in your project then infers `ctx` automatically without repeating type parameters.
+
+```ts title="src/ctx.ts"
+import { type InferContext, defineContext } from "@we-are-singular/pipes"
+
+export const ctx = defineContext(({ signal }) => ({
+  mailer: {
+    send: async (to: string, body: string) => {
+      // Forward `signal` so timeouts and cancellations abort outbound calls
+      await fetch("https://mail.internal/send", {
+        method: "POST",
+        body: JSON.stringify({ to, body }),
+        signal,
+      })
+    },
+  },
+}))
+
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<typeof ctx>
+  }
+}
+```
+
+When `PipeRegister` declares `ctx`, TypeScript requires `ctx` on `new PipeServer({ workflows, ctx, ... })`. If you never augment `PipeRegister`, `ctx` stays optional on `PipeServer`.
+
+<Aside type="caution" title="Keep src/ctx.ts in tsconfig.json">
+  TypeScript applies `declare module "@we-are-singular/pipes"` only when `src/ctx.ts` is part of your compilation unit (for example `"include": ["src"]` in `tsconfig.json`). For standalone scripts outside that graph, add `import type {} from "./ctx.ts"` at the top of the file.
+</Aside>
+
+## Choose one of three context lifecycles
+
+`defineContext()` accepts three shapes depending on how long your dependencies should live. It rejects primitives and `null` with `definition_error`, and static object mode excludes bare functions, class constructors, and `PromiseLike` values (wrap callable clients inside a plain object like `{ client }`).
+
+| Shape | Created when | Disposed when | Best for |
+| --- | --- | --- | --- |
+| **Static object** | Once, when you create `ctx` | On `server.stop()` | Stateless clients, shared HTTP helpers, test fakes |
+| **Per-step factory** | Before each executed step attempt | After `pipe()` finishes (`finally`) | Request-scoped clients, `AbortSignal`-bound SDKs, browser tabs |
+| **Two-tier closure** | Outer lazily on the first executed step attempt; inner per step attempt | Inner after each attempt; outer on `server.stop()` | Shared DB/SDK pools that open cheap per-step sessions |
+
+A single per-step `ctx` instance spans both `run()` and `pipe()` of one attempt, disposes right after `pipe()` returns, and is created fresh again when a `waitFor()` pause resumes. Pipes never holds per-step handles open while a run is paused in `waitFor()` or sleeping on `delayMs`.
+
+### 1. Static object
+
+Pass a plain object when services are safe to share across all runs and steps:
+
+```ts
+export const ctx = defineContext({
+  mailer: new Mailer(),
+  clock: { now: () => Date.now() },
+})
+```
+
+Pipes never disposes a static object after individual steps. If it defines `[Symbol.asyncDispose]()`, `server.stop()` awaits it once during shutdown.
+
+### 2. Per-step factory
+
+Pass a function `(info) => ({ ... })` to create fresh, step-scoped handles for each attempt:
+
+```ts
+export const ctx = defineContext(({ runId, stepId, signal, logger }) => ({
+  billing: createBillingClient({ traceId: `${runId}:${stepId}`, signal, logger }),
+}))
+```
+
+### 3. Two-tier closure (server pool + per-step session)
+
+Return a function from an outer factory when you need a shared pool initialized once per server lifecycle plus lightweight per-step sessions. Attach server-level `[Symbol.asyncDispose]()` to the **returned inner function** via `Object.assign` so `server.stop()` closes the shared pool:
+
+```ts
+import { type PipeCtxInfo, defineContext } from "@we-are-singular/pipes"
+
+export const ctx = defineContext(async ({ logger }) => {
+  // Runs lazily once on the first executed step attempt (`logger` is `server.logger`)
+  const pool = await openSharedBillingPool({ logger })
+
+  // Returned inner function runs once per executed step attempt
+  return Object.assign(
+    async ({ runId, signal }: PipeCtxInfo) => {
+      const session = await pool.openSession({ runId, signal })
+      return {
+        session,
+        async [Symbol.asyncDispose]() {
+          await session.close() // Runs after every step attempt
+        },
+      }
+    },
+    {
+      async [Symbol.asyncDispose]() {
+        await pool.close() // Runs once on server.stop()
+      },
+    }
+  )
+})
+```
+
+<Aside type="caution" title="Do not read per-step fields in the outer function">
+  In a two-tier closure, the outer function should only use `logger` (`server.logger`). Reading per-step properties (`signal`, `runId`, `stepId`, `workflowId`, or `externalKey`) during outer setup throws `PipeError` (`code: "definition_error"`) once the outer function returns its inner factory so one step's `AbortSignal` never leaks across runs. Because outer initialization is lazy, pool connection failures surface on the first executed step (following that step's `retryPolicy`), not during `server.start()`.
+</Aside>
+
+## Properties passed to context factories (`PipeCtxInfo`)
+
+Per-step factories and two-tier inner functions receive a [`PipeCtxInfo`](/docs/reference/context/) object:
+
+| Property | Type | Description |
+| --- | --- | --- |
+| `runId` | `string` | Unique ID of the active run. |
+| `workflowId` | `string` | ID of the workflow being executed. |
+| `stepId` | `string` | ID of the current step. |
+| `externalKey` | `string \| null` | Business correlation key for the run, or `null`. |
+| `signal` | `AbortSignal` | Same `AbortSignal` passed to `run()` and `pipe()`. Fires on timeout, cancel, shutdown, or lease loss. |
+| `logger` | `PipeLogger` | Step-scoped child logger pre-bound with `{ workflowId, stepId, runId, externalKey, attempt, visit }` (in outer two-tier setup, `server.logger`). |
+
+## Automatic cleanup with `[Symbol.asyncDispose]()`
+
+Pipes checks `[Symbol.asyncDispose]()` **only on the top-level object** returned for a step attempt (or on the static object / returned inner function during `server.stop()`). It does not walk nested properties automatically.
+
+When your step context bundles multiple resources, forward disposal from the top-level method:
+
+```ts
+export const ctx = defineContext(async ({ runId, stepId, signal, logger }) => {
+  const fulfillment = await createFulfillmentClient({ runId, signal })
+  const browser = await openBrowserSession({ stepId, signal, logger })
+
+  return {
+    fulfillment,
+    browser,
+    async [Symbol.asyncDispose]() {
+      await Promise.allSettled([fulfillment[Symbol.asyncDispose]?.(), browser.close()])
+    },
+  }
+})
+```
+
+### Error and disposal rules
+
+- **Cleanup runs in `finally`:** Per-step disposal runs after every attempt, even if the step threw, timed out, or was canceled.
+- **Disposal errors never hide step results:** If `[Symbol.asyncDispose]()` throws, Pipes logs a warning and keeps the step's original result or error.
+- **Factory errors follow step retry rules:** Exceptions thrown while resolving `ctx` follow the step's `retryPolicy` and `NonRetriableError` rules. Close partially opened handles before throwing.
+
+## Typed workflow and step metadata (`meta` / `stepMeta`)
+
+Register optional typed metadata shapes on `PipeRegister` alongside `ctx`:
+
+```ts
+declare module "@we-are-singular/pipes" {
+  interface PipeRegister {
+    ctx: InferContext<typeof ctx>
+    meta: { ownerTeam: string; slaMinutes?: number }
+    stepMeta: { kind: "agent" | "gate" | "io" }
+  }
+}
+```
+
+Once registered, `meta` on `defineWorkflow`, `meta` on `defineStep`, `toGraph()`, and `client.listWorkflows()` all enforce those types.
+
+<CardGrid>
+  <LinkCard
+    title="Steps overview"
+    href="/docs/steps/"
+    description="See how steps read ctx inside run() and pipe()."
+  />
+  <LinkCard
+    title="Context reference"
+    href="/docs/reference/context/"
+    description="Complete TypeScript signatures for defineContext, InferContext, PipeRegister, and PipeCtxInfo."
+  />
+</CardGrid>

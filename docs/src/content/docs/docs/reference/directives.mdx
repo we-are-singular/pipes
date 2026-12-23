@@ -5,113 +5,72 @@ description: Reference for the six step directives (next, goto, retry, waitFor, 
 
 import { Aside } from "@astrojs/starlight/components"
 
-Steps route execution and commit durable state mutations by returning one of six branded directives from `step.pipe()`, constructed via the helpers on [`StepPipeContext`](/docs/reference/steps/#stepruncontext-and-steppipecontext). Always construct directives through these helpers rather than plain objects — Pipes tags each directive with an internal brand (`Symbol.for("pipes/directive")`) to distinguish control directives from plain data. All symbols on this page are exported from `@we-are-singular/pipes`.
+Steps route execution and patch durable state by returning one of six branded directives from `step.pipe()`. Build directives with the helpers on [`StepPipeContext`](/docs/reference/steps/#stepruncontext-and-steppipecontext) so Pipes attaches the internal `Symbol.for("pipes/directive")` brand.
+
+All symbols on this page are exported from `@we-are-singular/pipes`. For guides, see [`next()`](/docs/directives/next/), [`done()`](/docs/directives/done/), [`goto()`](/docs/directives/goto/), [`retry()`](/docs/directives/retry/), [`waitFor()`](/docs/directives/wait-for/), [`fail()`](/docs/directives/fail/), and [State & patches](/docs/state-and-patches/).
 
 ## `StepHelpers`
 
-Every `step.pipe()` handler receives six directive constructors grouped into **Move** (`next`, `goto`, `retry`), **Pause** (`waitFor`), and **Terminate** (`done`, `fail`). Durable zero-slot delays use optional `delayMs` directly on Move directives (`next`, `goto`, `retry`) instead of a separate delay directive.
+Every `step.pipe()` handler receives six directive constructors:
+
+- **Move:** `next`, `goto`, `retry` (all accept optional `delayMs` for durable zero-slot delays)
+- **Pause:** `waitFor`
+- **Terminate:** `done`, `fail`
 
 ```ts
 export const reviewOrder = step({
   id: "review",
   input: z.object({ orderId: z.string(), totalCents: z.number() }),
-  output: z.object({
-    autoApprove: z.boolean(),
-    needsRevision: z.boolean(),
-    quotaAvailable: z.boolean(),
-    rejectedReason: z.string().nullable(),
-  }),
-  signals: {
-    approval: z.object({ approved: z.boolean() }),
-  },
-  async run({ input, ctx }) {
-    return ctx.reviewer.evaluate(input.orderId, input.totalCents)
-  },
+  signals: { approval: z.object({ approved: z.boolean() }) },
+  run: ({ input, ctx }) => ctx.reviewer.evaluate(input.orderId, input.totalCents),
   pipe({ input, output, signalName, signalData, next, goto, retry, waitFor, done, fail }) {
-    // Move — 1. Advance to steps[i + 1] (forwarding output), optionally patching state and sleeping delayMs
-    if (output.autoApprove) {
-      return next({ status: "validated" }, { delayMs: 5_000, note: "Cooldown before dispatch" })
-    }
+    if (output.autoApprove) return next({ status: "validated" }, { delayMs: 5_000 })
+    if (output.needsRevision) return goto("draft", { input: { orderId: input.orderId }, patch: { feedback: "Add detail" } })
+    if (!output.quotaAvailable) return retry({ delayMs: 5_000, note: "Waiting for upstream quota" })
+    if (output.rejectedReason) return fail(output.rejectedReason, { code: "order_rejected", patch: { status: "rejected" } })
 
-    // Move — 2. Jump forward or backward to any step ID (target + input checked at compile time)
-    if (output.needsRevision) {
-      return goto("draft", {
-        input: { orderId: input.orderId, reason: "Add itemized breakdown" },
-        patch: { feedback: "Add more detail" },
-        delayMs: 1_000,
-        note: "Returned by reviewer",
-      })
-    }
-
-    // Move — 3. Semantic retry of the current step (re-runs run + pipe on attempt + 1)
-    if (!output.quotaAvailable) {
-      return retry({
-        patch: { lastError: "Rate limited" },
-        delayMs: 5_000,
-        note: "Waiting for upstream quota",
-      })
-    }
-
-    // Terminate — 4. Intentional non-retriable failure with atomic state patch & preserved run() output
-    if (output.rejectedReason) {
-      return fail(output.rejectedReason, {
-        code: "order_rejected",
-        patch: { status: "rejected" },
-        note: "Blocked by automated policy",
-      })
-    }
-
-    // Pause — 5. Park in "waiting" (0 worker slots); wakes directly into pipe() with saved input & output
     if (signalName !== "approval") {
-      return waitFor("approval", {
-        patch: { pendingReview: true },
-        meta: { assignee: "alice@example.com" }, // exposed on run.waiting.meta
-        timeoutMs: 24 * 60 * 60 * 1000,          // default: 14 days (DEFAULT_WAIT_TIMEOUT_MS)
-        onTimeout: { goto: "escalate" },         // "fail" (default) | "retry" | { goto }
-      })
+      return waitFor("approval", { meta: { assignee: "alice@example.com" }, onTimeout: { goto: "escalate" } })
     }
-
-    // Terminate — 6. Complete the run immediately from any step, persisting output as run.output
-    // `signalData` narrows automatically to `{ approved: boolean }` from `signals.approval`.
-    return signalData.approved ? next({ status: "approved" }) : done({ status: "closed_no_ship" }, { note: "Closed early" })
+    return signalData.approved ? next({ status: "approved" }) : done({ status: "closed_no_ship" })
   },
 })
 ```
 
 ### Move directives
 
-Move directives commit an optional [`StatePatch`](#statepatch), mark the current step attempt `"succeeded"` with its validated `output` (so `history.last(step)` sees `{ ok: true, output }`), and optionally park the run in `"sleeping"` at 0 worker slots when `delayMs > 0` before advancing.
+Move directives commit an optional [`StatePatch`](#statepatch), mark the attempt `"succeeded"` with its validated `output`, and park in `"sleeping"` at zero worker slots when `delayMs > 0`.
 
-| Helper | `kind` | Signature & options | Behavior |
+| Helper | `kind` | Signature | Behavior |
 | --- | --- | --- | --- |
-| `next` | `"next"` | `next(patch?, { delayMs?, note? }?)` | Commits `patch`, optionally sleeps `delayMs` (setting `run.status = "sleeping"` with `run.currentStep` already pointing at `steps[i + 1]`, releasing any `overlap: "queue"` entity lock while sleeping), and executes `steps[i + 1]` forwarding `output`. On the final step, completes the run (`status: "completed"`, persisting `output` as `run.output`) after any `delayMs` elapses. |
-| `goto` | `"goto"` | `goto(to, { input?, patch?, delayMs?, note? }?)` | Commits `patch`, optionally sleeps `delayMs`, and jumps forward or backward to `to` (including self-jumps as a new visit). Passes explicit `{ input }` when supplied, or replays `to`'s last recorded `input` from history when omitted. Literal `to` and explicit `{ input }` are verified at compile time by [`defineWorkflow`](/docs/reference/workflows/#compile-time-graph-verification). Enforces `maxVisits` on `to` and `maxTransitions`. |
-| `retry` | `"retry"` | `retry({ input?, patch?, delayMs?, note? }?)` | Commits `patch`, optionally sleeps `delayMs`, and re-executes the current step (`run` + `pipe`) on the same visit (`attempt + 1`, resetting `infraAttempt = 1`). Preserves current `input` unless `{ input }` overrides it. Triggers [`onExhausted`](#exhaustedpolicy) when `attempt + 1 > maxAttempts`. |
+| `next` | `"next"` | `next(patch?, { delayMs?, note? }?)` | Commits `patch`, optionally sleeps `delayMs` (releasing `overlap: "queue"` locks with `currentStep` set to `steps[i + 1]`), and runs `steps[i + 1]` forwarding `output`. On the final step, completes the run (`status: "completed"`, `run.output = output`) after any `delayMs`. See [`next()`](/docs/directives/next/). |
+| `goto` | `"goto"` | `goto(to, { input?, patch?, delayMs?, note? }?)` | Commits `patch`, optionally sleeps `delayMs`, and jumps to `to` (including self-jumps as a new visit). Uses explicit `{ input }` or replays `to`'s last input from `history`. Literal `to` and `{ input }` are checked at compile time by [`defineWorkflow`](/docs/reference/workflows/#compile-time-graph-verification). Enforces `maxVisits` and `maxTransitions`. See [`goto()`](/docs/directives/goto/). |
+| `retry` | `"retry"` | `retry({ input?, patch?, delayMs?, note? }?)` | Commits `patch`, optionally sleeps `delayMs`, and re-runs the current step (`run` + `pipe`) on `attempt + 1` with `infraAttempt = 1`. Keeps current `input` unless `{ input }` overrides it. Triggers [`onExhausted`](#exhaustedpolicy) when `attempt + 1 > maxAttempts`. See [`retry()`](/docs/directives/retry/). |
 
 ### Pause directive
 
-| Helper | `kind` | Signature & options | Behavior |
+| Helper | `kind` | Signature | Behavior |
 | --- | --- | --- | --- |
-| `waitFor` | `"wait"` | `waitFor(signal, { patch?, meta?, timeoutMs?, onTimeout? }?)` | Commits `patch`, trims `signal`, persists [`WaitInfo`](/docs/reference/runs/#piperun) (`meta`, `requestedAt`, `expiresAt`), releases any `overlap: "queue"` entity lock, and parks in `"waiting"` (0 worker slots) while preserving `input` and `output`. Waking via `client.signal()` or `onTimeout: "retry"` re-enters **`pipe()` directly** without re-running `run()`. Defaults `timeoutMs` to [`DEFAULT_WAIT_TIMEOUT_MS`](/docs/reference/workflows/#exported-default-constants) (14 days); accepts any positive finite value up to 100 years (`3_153_600_000_000` ms). |
+| `waitFor` | `"wait"` | `waitFor(signal, { patch?, meta?, timeoutMs?, onTimeout? }?)` | Commits `patch`, trims `signal`, persists [`WaitInfo`](/docs/reference/runs/#piperun), releases `overlap: "queue"` locks, and parks in `"waiting"` (0 worker slots) while preserving `input` and `output`. Waking via `client.signal()` or `onTimeout: "retry"` enters `pipe()` directly without re-running `run()`. Defaults `timeoutMs` to [`DEFAULT_WAIT_TIMEOUT_MS`](/docs/reference/workflows/#exported-default-constants) (14 days); max 100 years (`3_153_600_000_000` ms). See [Wait for signals](/docs/directives/wait-for/). |
 
 ### Terminate directives
 
-| Helper | `kind` | Signature & options | Behavior |
+| Helper | `kind` | Signature | Behavior |
 | --- | --- | --- | --- |
-| `done` | `"done"` | `done(patch?, { note? }?)` | Commits `patch` and optional `note`, persists `output` (or `null` if `void`) as `run.output`, and immediately marks the run `"completed"` from any step. |
-| `fail` | `"fail"` | `fail(message, { code?, patch?, note? }?)` | Commits `patch` and `note` atomically, preserves `run()`'s validated `output` on the `StepAttemptRecord` row (`status: "failed"`, `directive: "fail"`), increments `totalTransitions`, and immediately marks the run `"failed"` (`retryable: false`, bypassing `step.retryPolicy`). Defaults `code` to `"step_failed"`. |
+| `done` | `"done"` | `done(patch?, { note? }?)` | Commits `patch` and optional `note`, saves `output` (or `null` if `void`) to `run.output`, and marks the run `"completed"` from any step. See [`done()`](/docs/directives/done/). |
+| `fail` | `"fail"` | `fail(message, { code?, patch?, note? }?)` | Commits `patch` and `note` atomically, keeps `run()`'s validated `output` on `StepAttemptRecord`, increments `totalTransitions`, and marks the run `"failed"` (`retryable: false`, skipping `step.retryPolicy`). Defaults `code` to `"step_failed"`. See [Failing runs](/docs/directives/fail/). |
 
 ### Unified `delayMs` rules
 
-- `delayMs` is supported on `next`, `goto`, and `retry`.
-- `delayMs` must be a non-negative finite number; `NaN`, `Infinity`, or `< 0` throws [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) (`code: "invalid_directive"`).
-- Omitting `delayMs` or passing `delayMs: 0` advances immediately without parking in `"sleeping"`.
-- When `delayMs > 0`, the worker releases its execution slot and any `overlap: "queue"` entity lock while `PipeRun.status` is `"sleeping"`.
-- Both `delayMs` wakeups and `wait_timeout` expiry (as well as idle `PipeServer.stop()` drains) follow [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s ~1s background sweep loop, so sub-second durations fire on the next ~1s tick.
+- `next`, `goto`, and `retry` accept optional `delayMs`.
+- `delayMs` must be a non-negative finite number. `NaN`, `Infinity`, or negative values throw [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) with `code: "invalid_directive"`.
+- Omitting `delayMs` or passing `0` advances immediately without entering `"sleeping"`.
+- When `delayMs > 0`, the worker releases its execution slot and any `overlap: "queue"` lock while `PipeRun.status` is `"sleeping"`.
+- Delayed wakeups and `wait_timeout` checks run on [OpenWorkflow](https://github.com/openworkflowdev/openworkflow)'s ~1-second sweep loop, so sub-second delays fire on the next ~1-second tick.
 
 ## `StepDirective` and `StepDirectiveKind`
 
-`StepDirective<TState, TAllowedStepId, TGoto, TGotoInput>` is the discriminated union of all six directive interfaces (`NextDirective`, `GotoDirective`, `RetryDirective`, `WaitDirective`, `DoneDirective`, `FailDirective`), keyed by `kind: StepDirectiveKind` (`"next" | "done" | "goto" | "retry" | "wait" | "fail"`). Use these types when writing shared routing helpers called from `step.pipe()`.
+`StepDirective<TState, TAllowedStepId, TGoto, TGotoInput>` is the discriminated union of all six directive interfaces (`NextDirective`, `GotoDirective`, `RetryDirective`, `WaitDirective`, `DoneDirective`, `FailDirective`). It discriminates on `kind: StepDirectiveKind` (`"next" | "done" | "goto" | "retry" | "wait" | "fail"`).
 
 ```ts
 import type { StepDirective, StepHelpers } from "@we-are-singular/pipes"
@@ -126,7 +85,7 @@ function routeByScore(
 
 ## `isPipeDirective`
 
-Runtime type guard returning `true` when `value` is a branded directive produced by `StepHelpers` (`Symbol.for("pipes/directive") === true` and a valid `kind`). Useful in unit tests or wrapper helpers that inspect `step.pipe()` return values directly:
+Runtime type guard that returns `true` when `value` carries `Symbol.for("pipes/directive") === true` and a valid `kind`. Use it in unit tests or helpers that inspect `step.pipe()` results:
 
 ```ts
 import { isPipeDirective } from "@we-are-singular/pipes"
@@ -139,92 +98,87 @@ if (isPipeDirective(result) && result.kind === "goto") {
 
 ## `StatePatch`
 
-Every directive helper accepts an optional `StatePatch<TState>` (also exported as `SliceStatePatch<TStepState>`) to update immutable workflow state inside `step.pipe()`:
+Every directive helper accepts an optional `StatePatch<TState>` (also exported as `SliceStatePatch<TStepState>`) to update workflow state in `step.pipe()`:
 
 ```ts
-// 1. Shallow partial object: copies keys onto state; setting a key to undefined deletes it
-return next({
-  status: "approved",
-  draftNote: undefined, // deletes draftNote from state
-})
+// 1. Shallow partial object: copies keys onto state; undefined deletes a key
+return next({ status: "approved", draftNote: undefined })
 
-// 2. Immer draft mutator: mutate nested objects/arrays in place and return undefined (void)
+// 2. Immer draft mutator: mutate nested fields in place and return undefined
 return next(draft => {
   draft.items.push({ sku: "A-1", qty: 2 })
   draft.totals.count += 1
 })
 ```
 
-Draft functions must mutate `draft` in place and return `undefined` (implicit block-body void) — returning a replacement root object is rejected at both compile time and runtime so structural state-slice steps never overwrite keys outside their slice. Both patch forms record RFC-6902 Immer patches in [`TransitionRecord.patches`](/docs/reference/runs/#transitionrecord), enforce [JSON state rules](/docs/reference/workflows/#json-state-rules) (`state_not_serializable`), and run `workflow.state` Standard Schema validation (`state_validation_failed`).
+Draft functions must mutate `draft` in place and return `undefined`. Returning a replacement root object is rejected at compile time and runtime so slice steps cannot overwrite keys outside their slice.
+
+Both patch forms:
+
+- Record Immer patches (array `path`, `op: "add" | "replace" | "remove"`) in [`TransitionRecord.patches`](/docs/reference/runs/#transitionrecord).
+- Enforce [JSON state rules](/docs/reference/workflows/#json-state-rules) (`state_not_serializable`).
+- Validate the resulting state against `workflow.state` (`state_validation_failed`).
+
+See [State & patches](/docs/state-and-patches/) for patch patterns.
 
 ## `ExhaustedPolicy`
 
-Controls what happens when a step hits its semantic `maxAttempts` limit (via `retry()`) or its `maxVisits` limit (via `next`, `goto`, or signal `goto`). Configure a default on [`workflow.defaults.onExhausted`](/docs/reference/workflows/#workflowoptions-and-workflowdefaults) or override per step on `step.onExhausted` (default: `"fail"`). `maxTransitions` is always a hard fail cap and never escalates.
+`ExhaustedPolicy` defines what happens when a step hits `maxAttempts` (via `retry()`) or `maxVisits` (via `next`, `goto`, or signal `goto`). Set a workflow default on [`defaults.onExhausted`](/docs/reference/workflows/#workflowoptions-and-workflowdefaults) or override per step on `step.onExhausted` (default: `"fail"`). `maxTransitions` is always a hard failure and never escalates.
 
 ```ts
-// Escalate to human review when automated retries run out
 const verify = step({
   id: "verify",
   maxAttempts: 3,
-  onExhausted: {
-    waitFor: "manual_override",
-    meta: { queue: "tier-2" }, // optional; merged with { exhausted: true, reason }
-  },
+  onExhausted: { waitFor: "manual_override", meta: { queue: "tier-2" } },
   pipe: ({ retry }) => retry({ note: "Confidence below threshold" }),
 })
 
-// Or jump to a fallback step (target checked at compile time by defineWorkflow)
 const enrich = step({
   id: "enrich",
   maxVisits: 2,
-  onExhausted: { goto: "fallback" },
+  onExhausted: { goto: "fallback" }, // target checked at compile time
   pipe: ({ next }) => next(),
 })
 ```
 
 | Policy | Behavior |
 | --- | --- |
-| `"fail"` | Fails the run with transition `outcome: "exhausted"` and [`RunError.code`](/docs/reference/runs/#piperun) set to [`attempts_exhausted`](/docs/reference/errors/#step-and-run-execution-errors) (`maxAttempts` exceeded) or [`cycle_limit_exceeded`](/docs/reference/errors/#step-and-run-execution-errors) (`maxVisits` or `maxTransitions` exceeded). |
-| `{ waitFor, meta? }` | Parks the run in `"waiting"` on trimmed `waitFor` with `timeoutMs: DEFAULT_WAIT_TIMEOUT_MS` (14 days), `onTimeout: "fail"`, transition `outcome: "exhausted"`, and `waiting.meta` merged with `{ ...meta, exhausted: true, reason }`. |
-| `{ goto }` | Enters the target step with transition `outcome: "exhausted"` and re-escalation disabled so exhaustion loops terminate deterministically if the target also exceeds `maxVisits`. |
+| `"fail"` | Fails the run with transition `outcome: "exhausted"` and [`RunError.code`](/docs/reference/runs/#piperun) set to [`attempts_exhausted`](/docs/reference/errors/#step-and-run-execution-errors) (`maxAttempts`) or [`cycle_limit_exceeded`](/docs/reference/errors/#step-and-run-execution-errors) (`maxVisits` or `maxTransitions`). |
+| `{ waitFor, meta? }` | Parks in `"waiting"` on trimmed `waitFor` with `timeoutMs: DEFAULT_WAIT_TIMEOUT_MS` (14 days), `onTimeout: "fail"`, transition `outcome: "exhausted"`, and `waiting.meta` set to `{ ...meta, exhausted: true, reason }`. |
+| `{ goto }` | Enters the target step with transition `outcome: "exhausted"` and re-escalation disabled so chains terminate deterministically. |
 
-- **Final exhausting `patch` is committed:** When the final `retry({ patch })` attempt (`attempt === maxAttempts`) triggers `onExhausted` (or when a `next`/`goto` with a `patch` triggers `maxVisits` exhaustion), the validated `patch` is **committed to `run.state` and recorded on the `"exhausted"` [`TransitionRecord`](/docs/reference/runs/#transitionrecord)** before failing, parking in `"waiting"`, or jumping via `{ goto }`.
+When an exhausting directive includes a `patch`, Pipes commits that validated `patch` to `run.state` and records it on the `"exhausted"` [`TransitionRecord`](/docs/reference/runs/#transitionrecord) before failing, parking, or jumping.
 
 <Aside type="note" title="Hook behavior for onExhausted: { waitFor }">
-  When `onExhausted: { waitFor }` parks a run in `"waiting"`, [`"step:transition"`](/docs/reference/hooks/#all-15-lifecycle-hooks) fires with `outcome: "exhausted"` and `toStatus: "waiting"`, but **`"wait:parked"` does not fire**. Only explicit `waitFor()` directives emit `"wait:parked"`.
+  When `onExhausted: { waitFor }` parks a run, [`"step:transition"`](/docs/reference/hooks/#all-15-lifecycle-hooks) fires with `outcome: "exhausted"` and `toStatus: "waiting"`, followed by `"wait:parked"` and `"step:after"`.
 </Aside>
 
 ## `WaitTimeoutPolicy`
 
-Controls what happens when `waitFor(signal, { timeoutMs, onTimeout })` expires without a matching signal arriving (default: `"fail"`). When `onTimeout` is `"retry"` or `{ goto }`, the resumed step receives `timedOutSignal` set to the expired signal name:
+`WaitTimeoutPolicy` defines what happens when `waitFor(signal, { timeoutMs, onTimeout })` expires without a signal (default: `"fail"`). Under `"retry"` or `{ goto }`, the resumed step receives `timedOutSignal` set to the expired signal name.
 
 ```ts
 export const awaitApproval = step({
   id: "await_approval",
   pipe({ signalName, timedOutSignal, waitFor, next, fail }) {
     if (timedOutSignal === "approval") {
-      return fail("Approval window expired", { code: "approval_timed_out", patch: { status: "timed_out" } })
+      return fail("Approval expired", { code: "approval_timed_out", patch: { status: "timed_out" } })
     }
-    if (signalName === "approval") {
-      return next({ status: "approved" })
-    }
-    return waitFor("approval", {
-      timeoutMs: 3_600_000,
-      onTimeout: "retry", // "fail" (default) | "retry" | { goto: "escalate" }
-    })
+    if (signalName === "approval") return next({ status: "approved" })
+    return waitFor("approval", { timeoutMs: 3_600_000, onTimeout: "retry" })
   },
 })
 ```
 
 | Policy | Behavior |
 | --- | --- |
-| `"fail"` | Fails the run with transition `outcome: "wait_timeout"` and `RunError` `{ code: "wait_timeout", stepId, retryable: false }`. Finalizes the parked step attempt as `"failed"`. |
-| `"retry"` | Re-enters **`pipe()` only** (skipping `run()`) in the same visit with preserved `input` and `output`, `attempt = 1`, `infraAttempt = 1`, `waitEpoch + 1`, `signalName = undefined`, `signalData = undefined`, `timedOutSignal = signal`, and `totalTransitions + 1` (subject to `maxTransitions`). |
-| `{ goto }` | Enters the target step as a new visit (`visit = prev + 1`, `attempt = 1`, `infraAttempt = 1`, `timedOutSignal = signal`, `totalTransitions + 1`), replaying target's last recorded `input` from history and running `run()` + `pipe()`. Subject to `maxVisits` and `maxTransitions`. |
+| `"fail"` | Fails the run with transition `outcome: "wait_timeout"` and `RunError` `{ code: "wait_timeout", stepId, retryable: false }`. Marks the parked attempt `"failed"`. |
+| `"retry"` | Re-enters `pipe()` only (skips `run()`) in the same visit with saved `input` and `output`, `attempt = 1`, `infraAttempt = 1`, `waitEpoch + 1`, `signalName = undefined`, `signalData = undefined`, `timedOutSignal = signal`, and `totalTransitions + 1`. |
+| `{ goto }` | Enters the target step as a new visit (`visit = prev + 1`, `attempt = 1`, `infraAttempt = 1`, `timedOutSignal = signal`, `totalTransitions + 1`), replaying its last input from `history` and running `run()` + `pipe()`. Subject to `maxVisits` and `maxTransitions`. |
 
 ## Directive validation rules
 
-Helper constructors and step execution reject malformed directives as [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) with `code: "invalid_directive"` (or `step_input_invalid` for non-JSON directive inputs):
+Invalid directives throw [`NonRetriableError`](/docs/reference/errors/#nonretriableerror) with `code: "invalid_directive"` (or `step_input_invalid` for non-JSON inputs):
 
 | Trigger | Behavior |
 | --- | --- |
@@ -232,45 +186,49 @@ Helper constructors and step execution reject malformed directives as [`NonRetri
 | `waitFor(signal, opts)` where `signal.trim()` is empty | Throws `NonRetriableError` (`invalid_directive`). |
 | `waitFor(signal, { timeoutMs })` with `NaN`, `<= 0`, infinite, or `> 3_153_600_000_000` (100 years) | Throws `NonRetriableError` (`invalid_directive`). |
 | `fail(message, { code })` where `code.trim()` is empty | Throws `NonRetriableError` (`invalid_directive`). |
-| `step.run()` returns a branded directive | Fails the step with `NonRetriableError` (`invalid_directive`). |
-| `step.pipe()` returns a non-directive value | Fails the step with `NonRetriableError` (`invalid_directive`). |
-| `goto(target, { input })` or `retry({ input })` passes non-JSON `input` | Fails the step with `NonRetriableError` (`step_input_invalid`). |
-| `goto(target)` or signal `goto` names an undeclared step ID | Rejected at compile time by `defineWorkflow` for literal step IDs; fails at runtime with `RunError` `{ code: "invalid_directive", retryable: false }` for dynamic strings. |
+| `step.run()` returns a branded directive | Fails with `NonRetriableError` (`invalid_directive`). |
+| `step.pipe()` returns a non-directive value | Fails with `NonRetriableError` (`invalid_directive`). |
+| `goto(target, { input })` or `retry({ input })` passes non-JSON `input` | Fails with `NonRetriableError` (`step_input_invalid`). |
+| `goto(target)` or signal `goto` names an undeclared step ID | Fails at compile time for literals; fails at runtime with `RunError` `{ code: "invalid_directive", retryable: false }` for dynamic strings. |
 
 <Aside type="caution" title="Deprecated inline waitFor({ schema })">
-  The inline `waitFor(name, { schema })` option is **deprecated and ignored at runtime**. Standard Schema functions cannot be serialized across durable replay boundaries or multi-node restarts. Declare signal schemas on `defineWorkflow({ signals })` or `step({ signals })` instead (step schemas override workflow schemas for the same signal name). Passing an inline `schema` without a matching declarative schema logs a warning and skips inline validation.
+  The inline `waitFor(name, { schema })` option is deprecated and ignored at runtime because schema functions cannot survive durable replay. Declare signal schemas on `defineWorkflow({ signals })` or `step({ signals })` instead. Passing an inline `schema` without a declarative schema logs a warning and skips validation.
 </Aside>
 
 ## Counter transition table
 
-Run creation initializes `transitionSeq = 0` (`outcome: "created"`). Every subsequent committed transition increments `transitionSeq` by `+1` and appends a [`TransitionRecord`](/docs/reference/runs/#transitionrecord). Waking from a delayed `next`/`goto`/`retry` (when advancing to a step), waking from an `infra_retry` backoff, or yielding during [`PipeServer.stop()`](/docs/reference/pipe-server/#lifecycle-methods-and-properties) emits no extra transition record; completing after a delayed final-step `next(..., { delayMs })` emits `"sleep"` when parking and `"next"` on completion.
+Run creation initializes `transitionSeq = 0` (`outcome: "created"`), and each committed transition increments `transitionSeq` by `1` and appends a [`TransitionRecord`](/docs/reference/runs/#transitionrecord).
+
+- Waking from a delayed step hop, waking from `infra_retry`, or yielding on [`PipeServer.stop()`](/docs/reference/pipe-server/#lifecycle-methods-and-properties) appends no extra row.
+- Completing after a delayed final-step `next(..., { delayMs })` records `"sleep"` when parking and `"next"` on completion.
 
 | Transition | Resulting [`status`](/docs/reference/runs/#piperun) | `visit` (target step) | `attempt` | `infraAttempt` | `waitEpoch` | `totalTransitions` | Active `input` | Re-runs `run()`? |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `created` (initial / `startAt`) | `pending` → `running` | `1` | `1` | `1` | `0` | `0` | `run.input` (or `retry.input`) | Yes |
 | `next` (to next step, with or without `delayMs`) | `running` (or `sleeping` if `delayMs > 0`) | `prev + 1` | `1` | `1` | `0` | `+1` | previous step's `output` | Yes |
-| `next` (after final step) / `done` | `completed` (`sleeping` → `completed` if `delayMs > 0`) | terminal | terminal | terminal | terminal | `+1` | terminal (`run.output` saved) | — |
+| `next` (after final step) / `done` | `completed` (`sleeping` → `completed` if `delayMs > 0`) | terminal | terminal | terminal | terminal | `+1` | terminal (`run.output` saved) | No |
+| `stopAfter` boundary (on outgoing `next` / `goto`) | `stopped` | terminal | terminal | terminal | terminal | `+1` | terminal (`run.output` saved) | No |
 | `goto(target)` (with or without `delayMs`) | `running` (or `sleeping` if `delayMs > 0`) | `prev + 1` (on `target`) | `1` | `1` | `0` | `+1` | explicit `{ input }` or last in history | Yes |
 | `retry()` (semantic, below `maxAttempts`) | `running` (or `sleeping` if `delayMs > 0`) | unchanged | `+1` | `1` | unchanged | `+1` | explicit `{ input }` or preserved | Yes |
 | `infra_retry` (thrown error / `step_timeout`, below `retryPolicy.maximumAttempts`) | `sleeping` → `running` | unchanged | unchanged | `+1` | unchanged | unchanged | preserved | Yes (or `pipe` if resumed) |
-| `waitFor(signal)` (entering `waiting`) | `waiting` | unchanged | unchanged | unchanged | `+1` | unchanged | preserved (saved `output` kept) | — |
+| `waitFor(signal)` (entering `waiting`) | `waiting` | unchanged | unchanged | unchanged | `+1` | unchanged | preserved (saved `output` kept) | No |
 | `signal_received` (same step, no `goto`) | `running` | unchanged | `1` | `1` | unchanged (already `+1`) | `+1` | preserved (saved `output` kept) | **No** (`pipe` only) |
 | `signal_received` with `goto(target)` | `running` | `prev + 1` (on `target`) | `1` | `1` | `0` | `+1` | last in history for `target` | Yes |
-| `wait_timeout` with `onTimeout: "fail"` | `failed` | terminal | terminal | terminal | terminal | unchanged | terminal | — |
+| `wait_timeout` with `onTimeout: "fail"` | `failed` | terminal | terminal | terminal | terminal | unchanged | terminal | No |
 | `wait_timeout` with `onTimeout: "retry"` | `running` | unchanged | `1` | `1` | unchanged (already `+1`) | `+1` | preserved (saved `output` kept) | **No** (`pipe` only) |
 | `wait_timeout` with `onTimeout: { goto }` | `running` | `prev + 1` (on `target`) | `1` | `1` | `0` | `+1` | last in history for `target` | Yes |
-| `fail(message, opts?)` | `failed` | terminal | terminal | terminal | terminal | `+1` | terminal (`output` kept on attempt) | — |
-| `onExhausted: "fail"` (or `maxTransitions` exceeded) | `failed` | terminal | terminal | terminal | terminal | unchanged | terminal | — |
-| `onExhausted: { waitFor }` | `waiting` | unchanged | unchanged | unchanged | `+1` | unchanged | preserved | — |
+| `fail(message, opts?)` | `failed` | terminal | terminal | terminal | terminal | `+1` | terminal (`output` kept on attempt) | No |
+| `onExhausted: "fail"` (or `maxTransitions` exceeded) | `failed` | terminal | terminal | terminal | terminal | unchanged | terminal | No |
+| `onExhausted: { waitFor }` | `waiting` | unchanged | unchanged | unchanged | `+1` | unchanged | preserved | No |
 | `onExhausted: { goto }` | `running` | `prev + 1` (on `target`) | `1` | `1` | `0` | `+1` | last in history for `target` | Yes |
-| `failed` (non-retriable error, exhausted `retryPolicy`, invalid input/output/directive/signal) | `failed` | terminal | terminal | terminal | terminal | unchanged | terminal | — |
+| `failed` (non-retriable error, exhausted `retryPolicy`, invalid input/output/directive/signal) | `failed` | terminal | terminal | terminal | terminal | unchanged | terminal | No |
 | `shutdown_yield` (`PipeServer.stop()`) | unchanged (`execEpoch + 1`) | unchanged | unchanged | unchanged | unchanged | unchanged | preserved | Yes (or `pipe` if resumed) |
-| `aborted` (run canceled or lease lost) | `canceled` (cancel) or unchanged (lease loss) | unchanged | unchanged | unchanged | unchanged | unchanged | preserved on lease loss | — |
+| `aborted` (run canceled or lease lost) | `canceled` (cancel) or unchanged (lease loss) | unchanged | unchanged | unchanged | unchanged | unchanged | preserved on lease loss | No |
 
 ### Key invariants
 
-- **Semantic vs. infrastructure retries:** Semantic `retry()` increments `attempt` and `totalTransitions`, resets `infraAttempt = 1`, re-runs `run` + `pipe`, and counts toward `maxAttempts`. Infrastructure errors (`infra_retry`) increment `infraAttempt`, preserve `attempt`, `totalTransitions`, and `signalData`, and count only toward [`step.retryPolicy.maximumAttempts`](/docs/reference/steps/#stepretrypolicy).
-- **Signal delivery scope:** `signalData` and `signalName` are available only on the `pipe()` invocation immediately woken by `signal_received` (plus any `infra_retry` or graceful shutdown resume of that attempt). Any subsequent `next()`, `goto()`, semantic `retry()`, or `waitFor()` clears them.
-- **Wait resume resets `attempt`:** Waking from `waitFor()` (via `signal_received` or `onTimeout: "retry"`) resets `attempt` to `1` in the new `waitEpoch`; `maxVisits` and `maxTransitions` bound repeated cycles.
-- **Self-`goto` on signals:** Calling [`client.signal(runId, name, data, { goto: currentStep })`](/docs/reference/pipe-client/#pipeclient-interface) enters `currentStep` as a fresh visit, incrementing `stepVisits[currentStep]`, enforcing `maxVisits`, and running `run()` + `pipe()`. Omitting `goto` resumes `pipe()` directly on the current visit without incrementing `stepVisits` or re-running `run()`.
-- **Bare `goto(target)` input replay:** Calling `goto("target")` without `{ input }` replays the most recent recorded input for `"target"` from `history`. If `"target"` declares a required `input` schema and has never run in this run, execution fails terminally with [`step_input_missing`](/docs/reference/errors/#step-and-run-execution-errors).
+- **Semantic vs. infrastructure retries:** Semantic `retry()` increments `attempt` and `totalTransitions`, resets `infraAttempt = 1`, re-runs `run` + `pipe`, and counts toward `maxAttempts`. Infrastructure retries (`infra_retry`) increment `infraAttempt`, keep `attempt`, `totalTransitions`, and `signalData`, and count only toward [`step.retryPolicy.maximumAttempts`](/docs/reference/steps/#stepretrypolicy).
+- **Signal delivery scope:** `signalData` and `signalName` exist only on the `pipe()` call woken by `signal_received` (plus any `infra_retry` or shutdown resume of that attempt). Any subsequent `next()`, `goto()`, semantic `retry()`, or `waitFor()` clears them.
+- **Wait resume resets `attempt`:** Waking from `waitFor()` via `signal_received` or `onTimeout: "retry"` resets `attempt` to `1` in the new `waitEpoch`. `maxVisits` and `maxTransitions` bound repeated cycles.
+- **Self-`goto` on signals:** Calling [`client.signal(runId, name, data, { goto: currentStep })`](/docs/reference/pipe-client/#pipeclient-interface) starts a fresh visit on `currentStep`, increments `stepVisits[currentStep]`, checks `maxVisits`, and runs `run()` + `pipe()`. Omitting `goto` resumes `pipe()` on the current visit without re-running `run()`.
+- **Bare `goto(target)` input replay:** Calling `goto("target")` without `{ input }` replays `"target"`'s last input from `history`. If `"target"` requires input and has never run, execution fails with [`step_input_missing`](/docs/reference/errors/#step-and-run-execution-errors).

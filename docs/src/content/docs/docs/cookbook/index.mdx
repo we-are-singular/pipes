@@ -1,6 +1,6 @@
 ---
 title: Durable workflow recipes in TypeScript
-description: Build durable Pipes workflows with runnable recipes for webhooks, delays and SLA timeouts, Vercel AI SDK, OpenCode SDK, multi-stage agents, Fastify with SQLite, multi-node PostgreSQL workers, and Vitest testing.
+description: Build durable Pipes workflows with runnable recipes for webhooks, scheduled crons, delays and SLA timeouts, Vercel AI SDK, OpenCode SDK, AML agents, Fastify with SQLite, multi-node PostgreSQL workers, and Vitest testing.
 sidebar:
   label: Recipe index
 ---
@@ -8,37 +8,37 @@ sidebar:
 import { Aside, Badge } from "@astrojs/starlight/components"
 
 <div class="cookbook-intro">
-  <p>Build durable workflows one production pattern at a time: start from a single-process service, an inbound webhook pipeline, or an AI agent workflow, then scale out to multi-node PostgreSQL workers and deterministic Vitest suites.</p>
+  <p>Follow step-by-step recipes for common production patterns. Start with a single-file SQLite script or an AI workflow, then scale to multi-node PostgreSQL workers and deterministic Vitest suites.</p>
 </div>
 
 <Aside type="tip" title="Where to start">
-  Pick [Webhooks](/docs/cookbook/webhooks/) or [Delays & SLA timeouts](/docs/cookbook/delays-and-timeouts/) for single-file, copy-pasteable recipes with zero external services. Pick [Fastify + SQLite service](/docs/cookbook/fastify-sqlite/) for an HTTP service and embedded worker in one Node process.
+  Start with [Webhooks](/docs/cookbook/webhooks/) or [Delays and SLA timeouts](/docs/cookbook/delays-and-timeouts/) for single-file recipes that need no external services. Pick [Fastify + SQLite service](/docs/cookbook/fastify-sqlite/) to run HTTP routes and a worker in one Node process.
 </Aside>
 
 ## Prerequisites
 
-See [Quick Start](/docs/getting-started/) for basic authoring and [Recommended project layout](/docs/project-layout/) for single-file and multi-file workflow structure across the examples.
+Read [Quick Start](/docs/getting-started/) for basic workflow authoring and [Recommended project layout](/docs/project-layout/) for multi-file folder structure.
 
-- **Runtime & imports:** Node.js 26+ with `"type": "module"` in `package.json`. Recipes use `.ts` relative import specifiers so files run directly with `node` on Node 26 (and compile cleanly to `dist/` when `tsconfig.json` sets `"allowImportingTsExtensions": true` and `"rewriteRelativeImportExtensions": true`).
-- **Schemas:** Recipes use `zod` (v4); any [Standard Schema v1](/docs/workflows/) validator (Valibot, ArkType) works identically.
+- **Runtime and imports:** Use Node.js 26+ with `"type": "module"` in `package.json`. Single-file recipes use `.ts` relative import specifiers so `node` runs them directly. To compile them to `dist/`, set `"allowImportingTsExtensions": true` and `"rewriteRelativeImportExtensions": true` in `tsconfig.json`.
+- **Schemas:** Recipes use `zod` v4. Any [Standard Schema v1](/docs/workflows/) validator (such as Valibot or ArkType) works the same way.
 - **Testing subpath:** [`@we-are-singular/pipes/testing`](/docs/reference/testing/) ships inside `@we-are-singular/pipes`.
-- **Local `examples/`:** Example packages link to the root package via `"file:../.."`. Build the root library first.
+- **Repository examples:** Packages under `examples/` link to the root package with `"file:../.."`. Build the root library first.
 
 ## Recipes
 
-| Recipe | Stack | What it builds |
+| Recipe | Stack | What you build |
 | --- | --- | --- |
-| [Webhooks](/docs/cookbook/webhooks/) | <Badge text="Node HTTP" variant="note" /> <Badge text="SQLite" variant="note" /> | Verify signed vendor webhooks, reject malformed payloads with HTTP 400, deliver idempotent signals, and fan out non-blocking completion hooks. |
-| [Scheduled workflows](/docs/cookbook/scheduled-workflows/) | <Badge text="SQLite" variant="note" /> <Badge text="Cron" variant="note" /> | Run recurring bare-string and multi-schedule crons with typed payloads, IANA timezones, `overlap: "reject"` skipping, and `scheduleId` filtering. |
-| [Delays & SLA timeouts](/docs/cookbook/delays-and-timeouts/) | <Badge text="SQLite" variant="note" /> | Run parallel pre-checks inside a step, send multi-stage SLA reminders and escalations on missed deadlines, and schedule zero-slot `delayMs` cooldowns. |
-| [Vercel AI SDK](/docs/cookbook/vercel-ai/) | <Badge text="Vercel AI SDK" variant="note" /> <Badge text="SQLite" variant="note" /> | Call structured LLM outputs via `generateText` with Pipes-owned retries, permanent error classification, cancellation, and token rollups. |
-| [OpenCode SDK](/docs/cookbook/opencode/) | <Badge text="OpenCode" variant="note" /> <Badge text="SQLite" variant="note" /> | Drive programmable coding-agent sessions with per-step disposal, extended timeouts, remote abort propagation, and cost telemetry. |
-| [Agent workflows with AML](/docs/cookbook/support-triage-aml/) | <Badge text="AML" variant="note" /> <Badge text="SQLite" variant="note" /> | Orchestrate multi-stage JSX agent triage, drafting, and QA review with structural state slices, typed `history.last()`, bounded retries, and human specialist escalation. |
-| [Fastify + SQLite service](/docs/cookbook/fastify-sqlite/) | <Badge text="Fastify" variant="note" /> <Badge text="SQLite" variant="note" /> | Host domain API routes, the authenticated Pipes control plane, and an embedded worker over one WAL SQLite file in a single Node process. |
-| [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/) | <Badge text="PostgreSQL" variant="note" /> <Badge text="Multi-node" variant="note" /> | Scale stateless HTTP API nodes separately from multiple worker replicas with per-workflow `key` + `overlap` policies, instant cancels, and crash takeover. |
-| [Testing with Vitest](/docs/cookbook/testing-workflows/) | <Badge text="Vitest" variant="note" /> <Badge text="SQLite" variant="note" /> | Test durable workflow execution, `runUntilDone`/`runUntilWaiting`, signals, wait timeouts, cancellation, authenticated HTTP control-plane flows, and restart recovery deterministically. |
+| [Webhooks](/docs/cookbook/webhooks/) | <Badge text="Node HTTP" variant="note" /> <Badge text="SQLite" variant="note" /> | Verify signed vendor webhooks, return HTTP 400 on bad payloads, deliver idempotent signals, and fan out non-blocking hooks. |
+| [Scheduled workflows](/docs/cookbook/scheduled-workflows/) | <Badge text="SQLite" variant="note" /> <Badge text="Cron" variant="note" /> | Run bare-string and multi-schedule crons with typed payloads, IANA timezones, `overlap: "reject"`, and `scheduleId` filtering. |
+| [Delays and SLA timeouts](/docs/cookbook/delays-and-timeouts/) | <Badge text="SQLite" variant="note" /> | Run parallel checks in one step, send SLA reminders and escalations on missed deadlines, and hold transitions with `delayMs`. |
+| [Vercel AI SDK](/docs/cookbook/vercel-ai/) | <Badge text="Vercel AI SDK" variant="note" /> <Badge text="SQLite" variant="note" /> | Call structured LLM outputs with `generateText`, Pipes-owned retries (`maxRetries: 0`), permanent error classification, and token rollups. |
+| [OpenCode SDK](/docs/cookbook/opencode/) | <Badge text="OpenCode" variant="note" /> <Badge text="SQLite" variant="note" /> | Run coding-agent sessions with per-step `[Symbol.asyncDispose]`, extended `timeoutMs`, remote abort handling, and cost metrics. |
+| [Agent workflows with AML](/docs/cookbook/support-triage-aml/) | <Badge text="AML" variant="note" /> <Badge text="SQLite" variant="note" /> | Build a three-stage JSX agent pipeline with state slices, `history.last()`, bounded retries, and human specialist escalation. |
+| [Fastify + SQLite service](/docs/cookbook/fastify-sqlite/) | <Badge text="Fastify" variant="note" /> <Badge text="SQLite" variant="note" /> | Serve domain routes, the authenticated Pipes control plane, and an embedded worker over one WAL SQLite file. |
+| [Multi-node PostgreSQL workers](/docs/cookbook/multi-node-postgres/) | <Badge text="PostgreSQL" variant="note" /> <Badge text="Multi-node" variant="note" /> | Scale stateless HTTP API nodes separately from worker replicas with `key` + `overlap`, instant cancels, and crash takeover. |
+| [Testing with Vitest](/docs/cookbook/testing-workflows/) | <Badge text="Vitest" variant="note" /> <Badge text="SQLite" variant="note" /> | Test durable runs, `stopAfter`, signals, wait timeouts, cancellation, authenticated HTTP routes, and restart recovery. |
 
-## Verify any repository example
+## Run a repository example
 
 Build the root library once, then run `npm run smoke` inside any directory under [`examples/`](https://github.com/we-are-singular/pipes/tree/main/examples):
 

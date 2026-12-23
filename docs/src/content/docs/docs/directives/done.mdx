@@ -1,0 +1,99 @@
+---
+title: done()
+description: Parameter guide to the done() directive—completing a workflow immediately from any step, committing a final state patch, and preventing branch fallthrough.
+---
+
+import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Use **`done()`** from [`pipe()`](/docs/steps/pipe/) to commit a final [state patch](/docs/state-and-patches/) and finish the workflow immediately (`status: "completed"`), even when later steps exist in `steps[]`.
+
+## `done(patch?, options?)`
+
+When `pipe()` returns `done()`:
+
+1. Pipes applies and validates `patch` against `workflow.state`.
+2. Pipes saves the current step's validated `output` as `run.output` (or `null` when the step omitted `run()` or returned `undefined`).
+3. Pipes marks the run `"completed"` immediately and records `1` transition.
+
+`done()` has no `delayMs` option. If you want to sleep before completing on the final step, use [`next(patch, { delayMs })`](/docs/directives/next/#delay-completion-on-the-final-step).
+
+### Parameters
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| **`patch`** | `StatePatch<TStepState>` | `undefined` | Optional partial object or synchronous Immer draft callback applied to `state`. |
+| **`options.note`** | `string` | `undefined` | Human-readable note stored on the final transition audit record. |
+
+<Aside type="note" title="run.output comes from run(), not done()">
+  The first argument to `done()` patches `workflow.state`. Final `run.output` is always the current step's `run()` return value (or `null` on a `pipe`-only step).
+</Aside>
+
+## Micro-examples
+
+### Complete early on a fast path
+
+Skip remaining steps when a check shows no further work is needed:
+
+```ts
+pipe: ({ state, next, done }) => {
+  if (state.alreadySynced) {
+    return done({ skipped: true }, { note: "Skipped because record is up to date" })
+  }
+  return next()
+}
+```
+
+### Prevent fallthrough in a mid-array terminal branch
+
+Always return `done()` explicitly on any non-final terminal step (such as `approve` placed before an `escalate` fallback step) so execution does not fall into `escalate`:
+
+```ts
+steps: ({ step }) => [
+  step("triage", {
+    run: ({ state, ctx }) => ctx.scoreClaim(state.claimId),
+    pipe: ({ output, next, goto }) =>
+      output.highRisk ? goto("escalate") : next({ riskScore: output.score }),
+  }),
+  step("approve", {
+    run: ({ state, ctx }) => ctx.issuePayout(state.claimId),
+    // Explicit done(): stops here instead of falling through into `escalate`
+    pipe: ({ output, done }) => done({ payoutId: output.payoutId, status: "paid" }),
+  }),
+  step("escalate", {
+    run: ({ state, ctx }) => ctx.openReviewTicket(state.claimId),
+    pipe: ({ output, done }) => done({ ticketId: output.ticketId, status: "escalated" }),
+  }),
+]
+```
+
+### Update nested state with an Immer draft callback
+
+```ts
+pipe: ({ output, done }) =>
+  done(
+    s => {
+      s.completedAt = output.finishedAt
+      s.auditLog.push(`Completed by ${output.actor}`)
+    },
+    { note: "Final settlement recorded" }
+  )
+```
+
+## When to use `done()` vs. `next()` or `fail()`
+
+- Use **`done()`** when the workflow succeeded and should stop right here (early exit or terminal branch).
+- Use **[`next()`](/docs/directives/next/)** for normal step-to-step progression, or on the last step if you want `delayMs`.
+- Use **[`fail()`](/docs/directives/fail/)** when the workflow stops due to a business rejection (declined card, denied approval) and should be marked `"failed"` with an error code.
+
+<CardGrid>
+  <LinkCard
+    title="next()"
+    href="/docs/directives/next/"
+    description="Advance linearly to the next step with optional delayMs."
+  />
+  <LinkCard
+    title="fail()"
+    href="/docs/directives/fail/"
+    description="End a run as failed with an atomic state patch and error code."
+  />
+</CardGrid>

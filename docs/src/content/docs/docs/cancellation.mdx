@@ -1,145 +1,117 @@
 ---
 title: Cancellation & recovery
-description: Propagate AbortSignal across steps and external I/O, cancel runs durably across nodes with client.cancel(), clean up safely on abort, and recover failed or canceled runs with client.retry().
+description: Forward AbortSignal in steps, cancel running workflows across workers with client.cancel(), and recover failed or canceled runs with client.retry().
 ---
 
 import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components"
 
-Pipes treats cancellation and recovery as first-class durable operations. Active steps receive a standard Web `AbortSignal`, `client.cancel()` fences stale workers across nodes before aborting, and `client.retry()` recovers terminal runs without mutating audit history.
+Pipes treats cancellation and recovery as durable operations. Running steps get a standard Web `AbortSignal`, `client.cancel()` stops runs safely across single or multiple workers, and `client.retry()` creates a linked replacement run without rewriting audit history.
 
-## Cooperative cancellation and `AbortSignal` (`signal`)
+## Handling `AbortSignal` (`signal`) inside steps
 
-Every `step.run()`, `step.pipe()`, and per-step [`defineContext()`](/docs/reference/context/) call receives a Web `AbortSignal` (`signal`). Forward it to `fetch()`, database drivers, and external SDK sessions. Four runtime events fire `signal`:
+Every `run()`, `pipe()`, and per-step `defineContext()` call receives an `AbortSignal` named `signal`. Pass it into `fetch()`, database drivers, and SDK calls. Four events abort `signal`:
 
-| Event | Trigger | Behavior |
+| Event | Trigger | What Pipes does |
 | --- | --- | --- |
-| **Run canceled** | [`client.cancel(runId)`](/docs/reference/pipe-client/) (local, PostgreSQL `LISTEN`/`NOTIFY`, or `cancelCheckMs`) | Marks attempt canceled and halts; run stays `canceled`. |
-| **Step timeout** | `step.timeoutMs` or [`worker.stepTimeoutMs`](/docs/reference/pipe-server/) (default `300_000ms`; `0` disables) | Classifies as `step_timeout` and applies `step.retryPolicy` (takes precedence even if aborted code throws `NonRetriableError`). |
-| **Graceful shutdown** | `server.stop()` drain | Parks the run for 1 second and resumes on the next worker claim without spending `attempt` or `infraAttempt`. |
-| **Lease lost** | Run lease or entity lock renewal failed | Halts immediately without overwriting newer state. |
-
-`signal.reason` is a [`PipeError`](/docs/reference/errors/) (`code: "run_aborted"`, `details: { reason }`) for cancel, shutdown, and lease loss, and an `Error` instance for step timeout.
+| **Run canceled** | `client.cancel(runId)` (in-process, PostgreSQL `LISTEN`/`NOTIFY`, or `worker.cancelCheckMs` poll, default `15_000ms`) | Marks the attempt `"canceled"` and stops the run. |
+| **Step timeout** | `step.timeoutMs` (must be `> 0`) or `worker.stepTimeoutMs` (default `300_000ms`; `worker.stepTimeoutMs: 0` disables) | Classifies as `step_timeout` and follows `step.retryPolicy` (even if aborted code throws `NonRetriableError`). |
+| **Graceful shutdown** | `server.stop()` drain | Pauses the run for 1s so another worker claims it without spending `attempt` or `infraAttempt`. Any in-flight work re-runs on the next worker, so keep side effects idempotent. |
+| **Lease lost** | Run lease or entity lock renewal failed | Stops the stale worker without overwriting newer state. |
 
 ```ts
-import { NonRetriableError, defineStep } from "@we-are-singular/pipes"
-
-const step = defineStep<WebhookState>()
-
 export const callWebhook = step({
   id: "call_webhook",
   timeoutMs: 15_000,
   retryPolicy: { maximumAttempts: 3 },
-  run: async ({ state, signal }) => {
-    const response = await fetch(state.webhookUrl, {
+  run: async ({ state, runId, visit, attempt, signal }) => {
+    const res = await fetch(state.webhookUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": `${runId}:call_webhook:v${visit}:a${attempt}`,
+      },
       body: JSON.stringify({ id: state.id }),
-      signal,
+      signal, // Aborts automatically on timeout, cancel, or shutdown
     })
-    if (!response.ok && response.status >= 400 && response.status < 500) {
-      throw new NonRetriableError(`Webhook rejected payload (${response.status})`, {
+    if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+      throw new NonRetriableError(`Webhook rejected payload (${res.status})`, {
         code: "webhook_rejected",
       })
     }
-    if (!response.ok) throw new Error(`Webhook transient failure (${response.status})`)
-    return { status: response.status }
+    if (!res.ok) throw new Error(`Webhook transient failure (${res.status})`)
+    return { status: res.status }
   },
   pipe: ({ next }) => next({ delivered: true }),
 })
 ```
 
-<Aside type="caution" title="Never swallow AbortError inside step.run()">
-  When catching around `fetch(..., { signal })` or an SDK call, always re-throw if `signal.aborted` is `true`. Returning a normal value after swallowing an abort prevents Pipes from classifying the timeout, cancel, or graceful shutdown yield.
+<Aside type="caution" title="Never swallow AbortError">
+  If you catch errors around `fetch(..., { signal })` or an SDK call, always re-throw when `signal.aborted` is `true`. Swallowing the abort prevents Pipes from recording a timeout, cancel, or shutdown pause.
 </Aside>
 
-## Safe cleanup on abort
+### Cleaning up resources when aborted
 
-Clean up step-scoped handles without masking `signal` aborts:
-
-1. **Prefer top-level `[Symbol.asyncDispose]()` on per-step `defineContext()` objects:** Pipes awaits `[Symbol.asyncDispose]()` in a `finally` block after every attempt—including cancel, timeout, shutdown, and lease loss—and logs disposal failures as warnings without overriding the step outcome (see [Steps](/docs/steps/)).
-2. **Use `try / finally` for local step resources:** Release temporary files, streams, or locks in `finally`, and re-throw whenever `signal.aborted` is `true`:
-
-```ts
-export const syncBatch = step({
-  id: "sync_batch",
-  timeoutMs: 30_000,
-  run: async ({ state, ctx, signal }) => {
-    const handle = await ctx.openTempHandle(state.batchId)
-    try {
-      return await handle.upload({ signal })
-    } finally {
-      await handle.release()
-    }
-  },
-  pipe: ({ output, next }) => next({ uploadedCount: output }),
-})
-```
+- **Shared handles:** Put cleanup in top-level `[Symbol.asyncDispose]()` on your per-step [`defineContext()`](/docs/context/) object. Pipes always awaits it in `finally` after `run()` settles, even after a timeout or cancel. If `run()` ignores `signal` and hangs, disposal waits until `run()` returns or throws.
+- **Step-local handles:** Release temp files or streams in `try / finally` inside `run()`, letting any abort error propagate.
 
 ## Canceling runs with `client.cancel()`
 
-[`client.cancel(runId)`](/docs/reference/pipe-client/) is durable-first and cluster-safe across single-node SQLite and multi-node PostgreSQL deployments:
+Calling `await client.cancel(runId)` works across single-node SQLite and multi-node PostgreSQL:
 
-1. **Commits durably first:** Updates `status = "canceled"` (and marks running step attempts `"canceled"`), expires pending buffered signals, and releases any `overlap: "queue"` entity lock in one transaction without appending a `pipes_transitions` row. Mid-step workers are fenced by `transition_seq` and cannot overwrite state later.
-2. **Aborts active workers across nodes:** Aborts any local worker immediately and broadcasts cancellation to remote PostgreSQL workers via `LISTEN`/`NOTIFY` (`worker.cancelCheckMs` fallback polls durable cancels if notifications are disabled or interrupted).
-3. **Emits lifecycle hooks and stops waits:** Emits [`workflow:cancel`](/docs/reference/hooks/) and stops pending `waitFor()` waits or `delayMs` sleep timers.
+1. **Commits first:** Sets `status = "canceled"`, marks running attempts `"canceled"`, expires pending buffered signals, frees `overlap: "reject"` uniqueness, and releases any `overlap: "queue"` lock in one transaction. Stale workers cannot overwrite state afterward.
+2. **Aborts active work:** Fires `signal` immediately on local workers and broadcasts to remote PostgreSQL workers via `LISTEN`/`NOTIFY` (falling back to `worker.cancelCheckMs`, default `15_000ms`).
+3. **Stops timers & notifies hooks:** Stops pending `waitFor()` waits and `delayMs` sleeps, and emits `workflow:cancel`.
 
-Idempotency and error behavior:
+### Idempotency & error rules
 
-- Canceling an already-`canceled` run is an idempotent no-op returning the [`PipeRun`](/docs/reference/runs/#piperun).
-- Canceling a `completed` or `failed` run throws `PipeError` (`409` [`run_finished`](/docs/reference/errors/)).
-- Future signals sent to a canceled run fail with `410` `run_finished`.
-
-See [Worker lifecycle & concurrency](/docs/deploying/worker-lifecycle/) for graceful shutdown drains and PostgreSQL `LISTEN`/`NOTIFY` configuration.
+- Canceling an already-`canceled` run succeeds as a no-op and returns the `PipeRun`.
+- Canceling a `completed`, `stopped`, or `failed` run throws `PipeError` (`409 run_finished`), whereas sending signals to a finished or canceled run throws `410 run_finished`. Switch on `error.code === "run_finished"` rather than `error.status` when sharing error handlers.
 
 ## Recovering failed or canceled runs with `client.retry()`
 
-Terminal runs are immutable audit records. Recover a `failed` or `canceled` run by creating a linked replacement run with [`client.retry(runId, options?)`](/docs/reference/pipe-client/):
+Terminal runs are immutable audit records. To recover a `failed` or `canceled` run, call `client.retry(runId, options?)` to start a new linked run (`retriedFromRunId = failedRun.id`):
 
 ```ts
 const retried = await client.retry(failedRun.id, {
-  // Omitted (`undefined`): resumes from `failedRun.currentStep`.
-  // `null`: restarts from step 0. Or pass any declared step ID:
-  startAt: "payout",
-  // Optional primer input override for the target step (validated eagerly against target step's `input` schema).
-  // When omitted, Pipes replays `failedRun.input` (at steps[0]) or the target step's last recorded `input`.
-  input: { claimId: "c-42", amountCents: 12_500, accountNumber: "corrected-iban-123" },
-  // Optional partial state patch validated against workflow.state.
-  patch: { accountNumber: "corrected-iban-123" },
+  startAt: "payout", // Omit to resume at `failedRun.currentStep`; `null` restarts at step 0
+  input: { claimId: "c-42", amountCents: 12_500, accountNumber: "iban-123" },
+  patch: { accountNumber: "iban-123" }, // Optional state fix before resuming
   note: "Corrected beneficiary account after bank rejection",
 })
-
-console.log(retried.id) // New run ID
-console.log(retried.retriedFromRunId) // failedRun.id
-console.log(retried.externalKey) // Inherited from failedRun.externalKey
 ```
 
-Key rules for [`RetryOptions`](/docs/reference/pipe-client/):
+### `RetryOptions`
 
-- **Only `failed` or `canceled` runs are retryable:** Active, `completed`, or `stopped` runs throw `PipeError` (`409` [`run_not_retryable`](/docs/reference/errors/)).
-- **Not idempotent:** `RetryOptions` has no `idempotencyKey`; calling `retry()` twice creates two new runs.
-- **`startAt`:** Omit (`undefined`) to resume at `failedRun.currentStep`; pass `null` to restart at `steps[0]`; or pass any declared step ID.
-- **Target step `input` replay or override:** Pass explicit `input` to override the target step's payload (validated eagerly against that step's `input` schema). When `input` is omitted, Pipes replays `failedRun.input` when starting at `steps[0]` or the target step's last recorded `input` from `pipes_step_attempts`, throwing HTTP `400` [`step_input_missing`](/docs/reference/errors/) eagerly if the target step requires input and none was ever recorded.
-- **Fresh budgets & lineage:** Copies final state (plus optional `patch` validated against `workflow.state`), resets visit/transition counts and metrics to zero, sets `retriedFromRunId`, and re-evaluates `workflow.key({ input, state })` when defined (or inherits `externalKey` otherwise), enforcing `workflow.overlap` (under `overlap: "reject"`, succeeds as long as no other active run holds that `(workflowId, externalKey)`).
+| Option | Default | Description |
+| --- | --- | --- |
+| **`startAt`** | `failedRun.currentStep` | Step ID to resume from, or `null` to restart from `steps[0]`. |
+| **`stopAfter`** | Inherits `failedRun.stopAfter` | Step ID after which outgoing transitions halt the new run with `status: "stopped"`. Omit (`undefined`) to inherit the source run's `stopAfter`, or pass `null` to clear it. |
+| **`input`** | Replays saved input | Explicit input for the target step (validated eagerly). When omitted, replays `failedRun.input` (at `steps[0]`) or the target step's last saved input (throws `400 step_input_missing` if none exists and the step requires input). |
+| **`patch`** | `undefined` | Partial state patch merged onto the source run's final state and validated against `workflow.state`. If `workflow.key()` reads patched fields, the new run's `externalKey` reflects the patched state. |
+| **`note`** | `undefined` | Audit note recorded on the new run. |
+
+### Recovery rules
+
+- **Eligible statuses:** Only `failed` and `canceled` runs can be retried. Calling `retry()` on an active, `completed`, or `stopped` run throws `409 run_not_retryable`.
+- **Not idempotent:** `retry()` does not take an `idempotencyKey`; calling it twice creates two new runs. Define `workflow.key()` with `overlap: "reject"` to guard ops retry buttons against duplicate clicks (`409 external_key_conflict`).
+- **Buffered signals are expired:** Pending buffered signals expire when a run fails or is canceled, so `client.retry()` will not see them. Resend any needed signal to the new run ID.
+- **Restarts at `phase: "run"`:** Retrying a step that failed in `phase: "pipe"` (including after a `waitFor()` wakeup) restarts that step at `phase: "run"`, re-executing `run()`. Make `run()` idempotent, or pass `startAt` for a downstream step if its side effect already ran.
+- **Fresh budgets:** Resets visit counts, transition counts, and metrics to zero, and re-evaluates `workflow.key()` and `workflow.overlap` (under `overlap: "reject"`, succeeds as long as no other active run holds that key).
 
 <CardGrid>
   <LinkCard
     title="Errors & retries"
     href="/docs/errors-and-retries/"
-    description="Separate semantic retry() loops from infrastructure step.retryPolicy and NonRetriableError."
+    description="Understand retry(), step.retryPolicy, fail(), and NonRetriableError."
   />
   <LinkCard
-    title="Worker lifecycle & concurrency"
+    title="Worker lifecycle & shutdown"
     href="/docs/deploying/worker-lifecycle/"
-    description="Configure graceful shutdown drains, leases, and cross-node cancellation."
+    description="Configure graceful shutdown drains, leases, and PostgreSQL LISTEN/NOTIFY."
   />
   <LinkCard
     title="PipeClient reference"
     href="/docs/reference/pipe-client/"
-    description="Exact TypeScript signatures for client.cancel(), client.retry(), and RetryOptions."
-  />
-  <LinkCard
-    title="Testing workflows"
-    href="/docs/testing/"
-    description="Verify AbortSignal handling, defineContext() disposal, and run cancellation in Vitest."
+    description="Full TypeScript signatures for cancel(), retry(), and RetryOptions."
   />
 </CardGrid>

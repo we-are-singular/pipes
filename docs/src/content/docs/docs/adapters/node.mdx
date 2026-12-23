@@ -1,15 +1,21 @@
 ---
 title: Node.js HTTP adapter
-description: Serve PipeApi with the built-in api.listen() TCP server, PipeServer({ http }), node:http, or node:https.
+description: Serve PipeApi with api.listen(), PipeServer({ http }), node:http, or node:https on Node.js 26+.
 ---
 
 import { Aside } from "@astrojs/starlight/components"
 
-Node.js includes built-in [`node:http`](https://nodejs.org/api/http.html) and `node:https` server modules for serving HTTP traffic with zero third-party web framework dependencies. `@we-are-singular/pipes/http/node` bridges those modules to [`PipeApi`](/docs/reference/pipe-api/)—either through the built-in TCP server (`api.listen()`, [`PipeServer({ http })`](/docs/reference/pipe-server/)) or by mounting `toNodeHandler(api)` onto an existing server.
+Serve [`PipeApi`](/docs/reference/pipe-api/) on Node.js without third-party web frameworks. You can start the built-in TCP server with `api.listen()` or [`PipeServer({ http })`](/docs/reference/pipe-server/), or mount `toNodeHandler(api)` onto an existing `node:http` or `node:https` server.
 
-## Built-in TCP server (`api.listen()` and `PipeServer({ http })`)
+**Prerequisites:** Node.js 26+ (ESM). No optional peer dependencies are required.
 
-Open a stateless [`PipeApi`](/docs/reference/pipe-api/) (passing [`defineWorkflow()`](/docs/reference/workflows/) definitions, [`DatabaseConfig`](/docs/reference/pipe-server/), and [`PipeAuth`](/docs/reference/pipe-api/)) and call `api.listen()`:
+## Built-in TCP server (`api.listen()`)
+
+Open a stateless [`PipeApi`](/docs/reference/pipe-api/) with your [`defineWorkflow()`](/docs/reference/workflows/) definitions, [`DatabaseConfig`](/docs/reference/pipe-server/), and [`PipeAuth`](/docs/reference/pipe-api/), then call `api.listen()`:
+
+<Aside type="note" title="PipeApi.open() runs no worker loop">
+  A standalone `PipeApi.open()` process accepts triggers and signals, but triggered runs stay in `pending` status until at least one `PipeServer` worker connects to the same PostgreSQL database.
+</Aside>
 
 ```ts
 import { PipeApi } from "@we-are-singular/pipes"
@@ -21,7 +27,7 @@ const api = await PipeApi.open({
   auth: { type: "bearer", token: process.env.PIPES_TOKEN! },
 })
 
-// Defaults to loopback 127.0.0.1:3000 so the API is never exposed accidentally.
+// Defaults to loopback 127.0.0.1:3000 so the control plane is not exposed by accident.
 await api.listen({
   host: process.env.HOST ?? "127.0.0.1",
   port: Number(process.env.PORT ?? 3000),
@@ -31,6 +37,7 @@ console.info(`Pipes control plane listening at ${api.address!.url}`)
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
+    // Drains in-flight HTTP requests and closes the database opened by PipeApi.open().
     api.close().then(
       () => process.exit(0),
       error => {
@@ -42,9 +49,9 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 }
 ```
 
-### Worker-managed HTTP (`PipeServer({ http })`)
+## Worker-managed HTTP (`PipeServer({ http })`)
 
-Pass `http` to [`PipeServer`](/docs/reference/pipe-server/) to manage the worker and control plane under one lifecycle. `http` accepts [`PipeApiListenOptions`](/docs/reference/pipe-api/) (`host`, `port`, `auth`, `allowUnauthenticated`, `basePath`, `maxBodyBytes`, and `logger`):
+Pass `http` to [`PipeServer`](/docs/reference/pipe-server/) to run the worker and control plane under one lifecycle. `http` accepts [`PipeApiListenOptions`](/docs/reference/pipe-api/) (`host`, `port`, `auth`, `allowUnauthenticated`, `basePath`, `maxBodyBytes`, and `logger`):
 
 ```ts
 import { PipeServer } from "@we-are-singular/pipes"
@@ -53,7 +60,7 @@ import { triageWorkflow } from "./workflows/triage.ts"
 const server = new PipeServer({
   workflows: [triageWorkflow],
   database: { sqlite: "./pipes.db" },
-  handleSignals: true,
+  handleSignals: true, // Closes HTTP, drains steps, and exits on SIGINT/SIGTERM.
   http: {
     host: "127.0.0.1",
     port: 3000,
@@ -67,23 +74,33 @@ await server.start()
 console.info(`Worker + API listening at ${server.address!.url}`)
 ```
 
-`PipeServer` binds HTTP last during `start()` (rolling back worker, control bus, and database on bind failure), sets `server.address`, and closes HTTP before draining in-flight steps on `stop()`.
+During `start()`, `PipeServer` binds HTTP last. If binding fails, it rolls back the worker, control bus, and database. During `stop()`, it closes HTTP first, then drains in-flight steps.
 
-### `PipeApiBindOptions` and lifecycle details
+<Aside type="caution" title="Do not enable handleSignals when your host app owns shutdown">
+  `handleSignals: true` installs `SIGINT` and `SIGTERM` handlers that stop `PipeServer` and call `process.exit()`. Leave `handleSignals: false` (default) when your own HTTP server or framework coordinates graceful shutdown.
+</Aside>
 
-| Option / Property | Default | Contract |
+### `PipeApiListenOptions` and lifecycle
+
+| Option or property | Default | Behavior |
 | --- | --- | --- |
-| `host` | `"127.0.0.1"` | Bind interface. Pass `"0.0.0.0"` or `"::"` explicitly behind auth and TLS for remote traffic. |
+| `host` | `"127.0.0.1"` | Bind interface. Set `"0.0.0.0"` or `"::"` explicitly behind auth and TLS for remote traffic. |
 | `port` | `3000` | TCP port. Pass `0` for an OS-assigned ephemeral port. |
+| `auth` | Required (unless `allowUnauthenticated: true`) | `{ type: "bearer", token }` or `{ verify(request) }`. |
+| `allowUnauthenticated` | `false` | Disables auth checks when set to `true` without `auth`. |
+| `basePath` | `"/v1"` | Path prefix before every route (set `"/"` for root routes). |
+| `maxBodyBytes` | `1_048_576` | Positive integer byte limit for request bodies (`1 MiB`). |
+| `logger` | `PipeServer` logger | Custom [`PipeLogger`](/docs/reference/pipe-server/) for HTTP errors and readiness probe logs. |
 | `api.address` / `server.address` | `null` | `{ host, port, url }` (`http://<host>:<port><basePath>`, IPv6 bracketed) while listening; `null` otherwise. |
-| `api.close()` | — | Idempotent. Closes idle sockets, drains in-flight requests, and closes the DB if `PipeApi.open()` created it. |
+| `api.close()` | Idempotent | Closes idle sockets, drains in-flight requests, and closes the database if `PipeApi.open()` created it. |
 
-- **Atomic bind failure:** On failure (e.g., `EADDRINUSE`), `listen()` closes the socket, keeps `api.address === null`, and throws [`PipeError`](/docs/reference/errors/) (`code: "http_listen_failed"`, `details: { host, port, code }`).
-- **Post-bind error logging:** After bind, runtime `node:http` errors log through [`PipeLogger`](/docs/reference/pipe-server/) instead of crashing the process.
+- **Bind failure:** On `EADDRINUSE` or `EADDRNOTAVAIL`, `listen()` closes the socket, leaves `api.address` as `null`, and throws [`PipeError`](/docs/reference/errors/) (`code: "http_listen_failed"`, `details: { host, port, code }`).
+- **Duplicate listen:** Calling `listen()` twice on the same `PipeApi` throws `PipeError` (`code: "invalid_config"`).
+- **Post-bind errors:** Runtime `node:http` errors after bind log through [`PipeLogger`](/docs/reference/pipe-server/) instead of crashing the process.
 
-## Mounting inside `node:http` with `toNodeHandler()`
+## Mount on an existing `node:http` server
 
-Await `server.start()` before calling `server.api(...)`, and close the HTTP server before `server.stop()` on shutdown:
+Await `server.start()` before calling `server.api(...)`. On shutdown, close the HTTP server before calling `server.stop()`:
 
 ```ts
 import { createServer } from "node:http"
@@ -93,7 +110,7 @@ import { triageWorkflow } from "./workflows/triage.ts"
 
 const server = new PipeServer({
   workflows: [triageWorkflow],
-  database: { sqlite: "./pipes.db" }, // create parent directory first if using a subfolder like .pipes/
+  database: { sqlite: "./pipes.db" }, // Create parent folders first if using a path like .pipes/pipes.db.
 })
 await server.start()
 
@@ -107,22 +124,20 @@ httpServer.listen(3000, "127.0.0.1")
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
     httpServer.close(() => {
-      server.stop().then(
+      void server.stop().then(
         () => process.exit(0),
-        error => {
-          console.error(error)
-          process.exit(1)
-        }
+        error => { console.error(error); process.exit(1) }
       )
     })
+    // Drop idle keep-alive sockets so httpServer.close() finishes promptly.
     httpServer.closeIdleConnections()
   })
 }
 ```
 
-### Mounting under a prefix alongside custom routes
+### Mount under a path prefix
 
-Strip the mount prefix with `toWebRequest` and `answerWith` before forwarding to `api.fetch()`:
+To serve Pipes alongside other routes, strip the mount prefix with `toWebRequest` and `answerWith` before calling `api.fetch()`. With default `basePath: "/v1"`, this serves `/pipes/v1/...`; set `basePath: "/"` on `server.api({ basePath: "/", ... })` if you want `/pipes/...`:
 
 ```ts
 import { createServer, type RequestListener } from "node:http"
@@ -144,8 +159,9 @@ function createAppHandler(api: FetchHandler): RequestListener {
         const init: StreamingRequestInit = {
           method: webReq.method,
           headers: webReq.headers,
+          signal: webReq.signal,
           ...(webReq.body ? { body: webReq.body } : {}),
-          duplex: "half",
+          duplex: "half", // Required by Node Fetch when forwarding a ReadableStream body.
         }
         return api.fetch(new Request(url, init))
       })
@@ -162,7 +178,7 @@ createServer(createAppHandler(api)).listen(3000, "127.0.0.1")
 
 ## Direct TLS with `node:https`
 
-`toNodeHandler(api)` works directly with `node:https`; `requestHead()` derives `https://` URLs from the encrypted socket:
+Pass `toNodeHandler(api)` directly to `node:https`. `requestHead()` detects the encrypted socket and builds `https://` request URLs automatically:
 
 ```ts
 import { readFileSync } from "node:fs"
@@ -183,26 +199,28 @@ httpsServer.listen(8443, "0.0.0.0")
 ## Reverse proxy and TLS headers
 
 <Aside type="caution" title="X-Forwarded-* headers are not trusted automatically">
-  `requestHead()` derives scheme strictly from `incoming.socket.encrypted` and host from `incoming.headers.host` (fallback `"localhost"`). It ignores `X-Forwarded-Proto` and `X-Forwarded-Host` to prevent origin spoofing.
+  `requestHead()` derives the URL scheme only from `incoming.socket.encrypted` and the host from `incoming.headers.host` (fallback `"localhost"`). It ignores `X-Forwarded-Proto` and `X-Forwarded-Host` to prevent origin spoofing.
 </Aside>
 
-Behind a TLS-terminating proxy (nginx, Envoy, Caddy, or a cloud load balancer):
+When you deploy behind nginx, Envoy, Caddy, or a cloud load balancer:
 
 - Bind Node to loopback (`127.0.0.1`) or a private VPC interface.
-- Keep [`PipeAuth`](/docs/reference/pipe-api/) enabled unless the proxy enforces auth and you explicitly set `allowUnauthenticated: true`.
-- Read your proxy's trusted forwarded headers explicitly inside custom `auth.verify(request)` hooks if needed.
+- Keep [`PipeAuth`](/docs/reference/pipe-api/) enabled unless the proxy enforces auth and you set `allowUnauthenticated: true`.
+- Read trusted forwarded headers explicitly inside your custom `auth.verify(request)` function when needed.
 
 ## Low-level primitives
 
-`@we-are-singular/pipes/http/node` exports the primitives underlying `toNodeHandler` for custom Node adapters:
+Use these exports when you build custom `node:http` routers, prefix strippers, or third-party framework adapters without reimplementing Web Standard request streaming or response header forwarding.
+
+`@we-are-singular/pipes/http/node` exports the building blocks used by `toNodeHandler`:
 
 | Export | Kind | Purpose |
 | --- | --- | --- |
-| `toNodeHandler(fetcher)` | Function | `node:http` `RequestListener` combining `toWebRequest()` and `answerWith()`. |
+| `toNodeHandler(fetcher)` | Function | `node:http` `RequestListener` that combines `toWebRequest()` and `answerWith()`. |
 | `toWebRequest(incoming)` | Function | Builds a Web Standard `Request` using RFC 9112 empty-body rules (`hasWireBody`) and `duplex: "half"` streaming (`Readable.toWeb`). |
-| `answerWith(outgoing, respond)` | Function | Streams a Web Standard `Response` onto `ServerResponse` (preserving multi-value `Set-Cookie`). Answers with empty `500`—or destroys the socket if headers were sent—on unexpected failure. |
-| `requestHead(incoming)` | Function | Extracts normalized `Headers` and `URL` (`http:` / `https:` from socket TLS) from `IncomingMessage`. |
-| `hasWireBody(incoming)` | Function | Returns `true` when `IncomingMessage` may carry a body per RFC 9112 (`false` for `GET`, `HEAD`, and bodyless `POST` such as `/cancel`). |
+| `answerWith(outgoing, respond)` | Function | Streams a Web Standard `Response` onto `ServerResponse`, preserving multi-value `Set-Cookie` headers. Sends an empty `500` on unexpected failure, or destroys the socket if headers were already sent. |
+| `requestHead(incoming)` | Function | Extracts normalized `Headers` and a `URL` (`http:` or `https:` from socket TLS) from `IncomingMessage`. |
+| `hasWireBody(incoming)` | Function | Returns `true` when `IncomingMessage` may carry a body per RFC 9112 (`false` for `GET`, `HEAD`, and bodyless `POST` requests such as `/cancel`). |
 | `FetchHandler` | Interface | `{ fetch(request: Request): Response \| Promise<Response> }`, satisfied by `PipeApi` and `Hono`. |
 | `StreamingRequestInit` | Interface | `RequestInit` with `readonly duplex: "half"` for Node Fetch body streaming. |
 
@@ -210,12 +228,12 @@ Behind a TLS-terminating proxy (nginx, Envoy, Caddy, or a cloud load balancer):
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| [`PipeError`](/docs/reference/errors/) `server_not_started` | `server.api()` called before `await server.start()`. | Await `server.start()` first. |
-| `PipeError` `http_listen_failed` | Port in use (`EADDRINUSE`) or invalid interface (`EADDRNOTAVAIL`). | Inspect `error.details` (`host`, `port`, `code`); use `port: 0` in tests. |
-| `PipeError` `invalid_config` on `listen()` | `listen()` called twice on one `PipeApi`. | Call `api.close()` first or check `api.address !== null`. |
-| Empty `500` before `PipeApi` | Malformed `Host` header rejected by `new URL()`, or unhandled throw outside `PipeApi`. | Check proxy `Host` forwarding and server logs. |
+| [`PipeError`](/docs/reference/errors/) `server_not_started` | You called `server.api()` before `await server.start()`. | Await `server.start()` first. |
+| `PipeError` `http_listen_failed` | Port is in use (`EADDRINUSE`) or the bind interface is invalid (`EADDRNOTAVAIL`). | Inspect `error.details` (`host`, `port`, `code`). Use `port: 0` in tests. |
+| `PipeError` `invalid_config` on `listen()` | You called `listen()` twice on one `PipeApi`. | Call `api.close()` first or check `api.address !== null`. |
+| Empty `500` before `PipeApi` runs | A malformed `Host` header failed `new URL()`, or code threw outside `PipeApi`. | Check proxy `Host` forwarding and server logs. |
 | Remote clients get connection refused | Default `host` is `"127.0.0.1"`. | Set `host: "0.0.0.0"` with `auth` configured. |
-| `request.url` is `http://` behind HTTPS proxy | Proxy terminated TLS before Node. | Read trusted `X-Forwarded-Proto` in `auth.verify()`, or terminate TLS in `node:https`. |
+| `request.url` is `http://` behind an HTTPS proxy | The proxy terminated TLS before Node. | Read trusted `X-Forwarded-Proto` in `auth.verify()`, or terminate TLS in `node:https`. |
 
 ## References
 
