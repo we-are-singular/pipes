@@ -1,3 +1,5 @@
+import { mkdirSync } from "node:fs"
+import { dirname } from "node:path"
 import { PaymentGateway } from "./adapters/gateway.js"
 import { startApp } from "./server.js"
 
@@ -10,10 +12,14 @@ if (!configuredToken && !LOOPBACK_HOSTS.has(host.toLowerCase())) {
   process.exit(2)
 }
 const token = configuredToken || "dev-token"
+const sqlitePath = process.env.PIPES_DATABASE ?? ".pipes/claims.db"
+if (sqlitePath !== ":memory:") {
+  mkdirSync(dirname(sqlitePath), { recursive: true })
+}
 
 const expense = await startApp({
   // A file, so claims survive a restart. `":memory:"` would keep them only while the process lives.
-  database: { sqlite: process.env.PIPES_DATABASE ?? ".pipes/claims.db" },
+  database: { sqlite: sqlitePath },
   token,
   gateway: new PaymentGateway(),
 })
